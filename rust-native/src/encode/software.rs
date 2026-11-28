@@ -5,7 +5,8 @@ use std::thread;
 use bytes::Bytes;
 use openh264::OpenH264API;
 use openh264::encoder::{
-    BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Level, RateControlMode,
+    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Level,
+    RateControlMode,
 };
 use openh264::formats::YUVSource;
 use openh264_sys2::{
@@ -119,6 +120,11 @@ impl SoftwareBackend {
             .rate_control_mode(RateControlMode::Bitrate)
             .intra_frame_period(IntraFramePeriod::from_num_frames(profile.fps() as u32))
             .level(openh264_level(width, height, profile.fps(), ceiling_bps))
+            // 软编是「没有硬件编码器」的兜底路径，CPU 预算优先于码率：
+            // Low 把宏块模式决策的代价从 SATD 换成 SAD、帧内细分改用方差启发式，
+            // 运动搜索 / 熵编码 / 去块 / 参考结构都不变。录屏回放实测编码段
+            // -12~14%，代价是同画质多 5~15% 码率
+            .complexity(Complexity::Low)
             .num_threads(n as u16);
 
         let api = load_api()?;
