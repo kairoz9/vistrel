@@ -114,6 +114,12 @@ impl SoftwareBackend {
         let ceiling_bps = calculate_dynamic_bitrate(width, height, profile.fps(), MAX_BPP, codec)
             .max(profile.bitrate());
 
+        // openh264 只在多 slice 时才真正开线程：`SM_SINGLE_SLICE` 下 `InitSliceSettings`
+        // 把 `iMultipleThreadIdc` 压回 1，`num_threads` 于是完全失效（默认配置正是单 slice）。
+        // 按 CBR 每帧字节预算切出约 8 个 slice，一帧就能喂满线程池；上下限防止极小帧
+        // 退化成单 slice、极大帧碎出过多 NAL
+        let slice_bytes = (profile.bitrate() / profile.fps().max(1) / 64).clamp(1024, 8192) as u32;
+
         let config = EncoderConfig::new()
             .bitrate(BitRate::from_bps(profile.bitrate() as u32))
             .max_frame_rate(FrameRate::from_hz(profile.fps() as f32))
@@ -125,6 +131,7 @@ impl SoftwareBackend {
             // 运动搜索 / 熵编码 / 去块 / 参考结构都不变。录屏回放实测编码段
             // -12~14%，代价是同画质多 5~15% 码率
             .complexity(Complexity::Low)
+            .max_slice_len(slice_bytes)
             .num_threads(n as u16);
 
         let api = load_api()?;
@@ -540,6 +547,8 @@ pub(crate) fn init_api_for_tests() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use openh264::decoder::{Decoder, DecoderConfig};
+
     use super::*;
 
     #[test]
@@ -582,6 +591,61 @@ mod tests {
             .expect("Should encode 720p frame");
         assert!(!nalu720.is_empty(), "Encoded NALU should not be empty");
         assert!(is_keyframe720, "OpenH264 首帧必须是 IDR 关键帧");
+    }
+
+    /// 多 slice 是软编真并行的前提：openh264 在单 slice 下把 `iMultipleThreadIdc`
+    /// 压回 1，内部线程池根本不会创建。这里同时钉住两点——确实切出多个 VCL NAL，
+    /// 以及多 slice 码流仍然可解码（去块滤波在 slice 边界会关闭，切碎了会花屏）
+    #[test]
+    fn test_encoded_frame_is_multi_slice_and_decodable() {
+        if !init_api_for_tests() {
+            eprintln!("跳过：openh264 测试库不可用");
+            return;
+        }
+        let (w, h) = (1280usize, 720usize);
+        let profile = StreamingProfile::new(w, h, 60, 7_000_000);
+        let mut enc = SoftwareBackend::new(profile, crate::encode::VideoCodec::H264)
+            .expect("Should create encoder");
+
+        // 必须是真的有内容才花得掉码率：均匀填充会被压成几十字节，
+        // 连带只切出一个 slice——那样的输入证明不了并行前提
+        let mut nv12 = vec![0u8; w * h * 3 / 2];
+        for (i, px) in nv12.iter_mut().enumerate() {
+            *px = (i * 37 % 251) as u8;
+        }
+
+        let (nalu, is_keyframe) = enc.encode_nv12(&nv12).expect("编码应成功");
+        assert!(is_keyframe, "首帧必须是 IDR");
+        let vcl = vcl_nal_count(&nalu);
+        assert!(
+            vcl > 1,
+            "单 slice 会让 openh264 退回单线程，实际 VCL NAL 数 {vcl}"
+        );
+
+        let api = load_api().expect("加载 openh264");
+        let mut decoder = Decoder::with_api_config(api, DecoderConfig::new()).expect("建解码器");
+        let frame = decoder
+            .decode(&nalu)
+            .expect("多 slice 码流必须可解码")
+            .expect("应解出一帧");
+        assert_eq!(frame.dimensions(), (w, h));
+    }
+
+    /// 统计 Annex-B 码流里的 VCL NAL（1 = 非 IDR 分片，5 = IDR 分片）
+    fn vcl_nal_count(stream: &[u8]) -> usize {
+        let (mut count, mut i) = (0usize, 0usize);
+        while i + 3 <= stream.len() {
+            if stream[i] == 0 && stream[i + 1] == 0 && stream[i + 2] == 1 {
+                let nal_type = stream[i + 3] & 0x1f;
+                if nal_type == 1 || nal_type == 5 {
+                    count += 1;
+                }
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        count
     }
 
     /// 升 / 降码率都必须被 openh264 接受，且初始化之前收到的码率要能延后补发。
