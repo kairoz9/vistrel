@@ -132,6 +132,12 @@ impl SoftwareBackend {
             // -12~14%，代价是同画质多 5~15% 码率
             .complexity(Complexity::Low)
             .max_slice_len(slice_bytes)
+            // 软编不自己做丢帧：openh264 的码控会在 VBV 越界时把整帧标成
+            // `videoFrameTypeSkip` 并输出零个 NAL，而它的触发条件是**码率**不是算力
+            // ——1080p 目标 0.8 Mbps 时实测丢 18% 的帧，而那一刻编码器只跑到 533 fps，
+            // CPU 远未饱和。丢帧点只留帧池那一处（池空即丢，逐帧可观测）；码率不够
+            // 就让 QP 顶上去，代价是目标不可达时总量最多超出约 30%
+            .skip_frames(false)
             .num_threads(n as u16);
 
         let api = load_api()?;
