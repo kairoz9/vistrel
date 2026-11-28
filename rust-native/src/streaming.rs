@@ -321,7 +321,7 @@ impl StreamingEngine {
 /// 结合内容快照与硬件探测产出初始定档请求（几何与画质）
 ///
 /// 探测条目由调用方注入（生产读全局快照，单测注入假结果）；无条目即软编：
-/// 请求几何先钳进 `min(Content Resolution, 1080p) @ 60` 只缩不放——放大发的是假细节。
+/// 请求几何先钳进 `min(Content Resolution, 1080p)` 只缩不放——放大发的是假细节。
 /// codec 不在此解析（见 [`resolve_codec`]）：它是协商产物，派生本身发生在
 /// Actor 的定档命令处理里，这里只产出请求
 fn resolve_initial_request(
@@ -718,11 +718,11 @@ mod tests {
         let r = resolve_initial_request(1920, 1080, 60, None, Some(&av1_probe));
         assert_eq!((r.width, r.height, r.fps), (1920, 1080, 60));
 
-        // 软编钳制只缩不放：大内容缩进 1080p，小内容原样保留
+        // 软编钳制只缩不放：大内容缩进 1080p，小内容原样保留，帧率透传
         let r = resolve_initial_request(3840, 2160, 240, None, None);
-        assert_eq!((r.width, r.height, r.fps), (1920, 1080, 60));
+        assert_eq!((r.width, r.height, r.fps), (1920, 1080, 240));
         let r = resolve_initial_request(800, 600, 90, None, None);
-        assert_eq!((r.width, r.height, r.fps), (800, 600, 60));
+        assert_eq!((r.width, r.height, r.fps), (800, 600, 90));
 
         // offer 携带的 bpp 进入请求
         let r = resolve_initial_request(1920, 1080, 60, Some(0.2), Some(&av1_probe));

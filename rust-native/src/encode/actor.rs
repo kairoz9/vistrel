@@ -595,7 +595,7 @@ impl EncoderActor {
         ControlStatus::Ok
     }
 
-    /// 软编请求顶格：`min(Content Resolution, 1080p) @ 60`，只缩不放、保留 bpp。
+    /// 软编请求顶格：`min(Content Resolution, 1080p)`，只缩不放、保留 bpp 与帧率。
     /// 钳制发生在派生之前：derive 的预算与码率模型消费的是顶格后的请求
     fn software_ceiling_request(request: TierRequest) -> TierRequest {
         let (w, h, f) =
