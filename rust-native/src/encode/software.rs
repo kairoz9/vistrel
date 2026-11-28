@@ -7,7 +7,7 @@ use openh264::OpenH264API;
 use openh264::encoder::{
     BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Level, RateControlMode,
 };
-use openh264::formats::YUVSlices;
+use openh264::formats::YUVSource;
 use openh264_sys2::{
     ENCODER_OPTION, ENCODER_OPTION_BITRATE, ENCODER_OPTION_MAX_BITRATE, SBitrateInfo,
     SPATIAL_LAYER_0, SPATIAL_LAYER_ALL,
@@ -94,7 +94,6 @@ pub struct SoftwareBackend {
     pending_bitrate: Option<u32>,
     /// 是否已成功编码过至少一帧，等价于底层编码器已执行 `Initialize`
     initialized: bool,
-    y_plane: Vec<u8>,
     u_plane: Vec<u8>,
     v_plane: Vec<u8>,
     #[cfg(test)]
@@ -126,7 +125,6 @@ impl SoftwareBackend {
         let encoder = Encoder::with_api_config(api, config)
             .map_err(|e| format!("Failed to create openh264 encoder: {:?}", e))?;
 
-        let y_len = width * height;
         let uv_len = (width / 2) * (height / 2);
 
         Ok(Self {
@@ -136,7 +134,6 @@ impl SoftwareBackend {
             applied_bitrate: profile.bitrate() as u32,
             pending_bitrate: None,
             initialized: false,
-            y_plane: vec![0u8; y_len],
             u_plane: vec![0u8; uv_len],
             v_plane: vec![0u8; uv_len],
             #[cfg(test)]
@@ -223,12 +220,12 @@ impl SoftwareBackend {
         Ok(())
     }
 
-    /// 将 NV12（Y 平面 + 交织 UV）拆成 I420 三平面后编码
+    /// 把 NV12 的交织 UV 解到 U/V 两个暂存平面
     ///
-    /// 采集侧已按 BT.709 有限范围转好，
-    /// 这里只做平面拆分、不做色彩换算，所以先掉的是整段 CSC 开销。
-    /// openh264 只收 I420（其高级封装写死 `videoFormatI420`），故无法直接喂 NV12。
-    fn encode_nv12(&mut self, nv12: &[u8]) -> Result<(Vec<u8>, bool), String> {
+    /// Y 平面不需要动：NV12 的 Y 与 I420 的 Y 逐字节同构，编码时由 [`Nv12Source`] 直接借用。
+    /// openh264 的编码入口只接受 `videoFormatI420`（C 侧硬判，NV12 仅解码器输出支持），
+    /// 且 `YUVSource` 要求 Y/U/V 各自连续——交织 UV 无法零拷贝拆开，解交织是固有成本。
+    fn deinterleave_uv(&mut self, nv12: &[u8]) -> Result<(), String> {
         let width = self.width;
         let height = self.height;
         let y_len = width * height;
@@ -241,51 +238,44 @@ impl SoftwareBackend {
             ));
         }
 
-        self.y_plane[..y_len].copy_from_slice(&nv12[..y_len]);
         let uv = &nv12[y_len..y_len + uv_len];
-        let (pairs, _) = uv.as_chunks::<2>();
-        for (pair, (u, v)) in pairs
-            .iter()
-            .zip(self.u_plane.iter_mut().zip(self.v_plane.iter_mut()))
+
+        #[cfg(target_arch = "x86_64")]
         {
-            *u = pair[0];
-            *v = pair[1];
+            if is_x86_feature_detected!("ssse3") {
+                // SAFETY: 长度校验已在上方完成，`u_plane`/`v_plane` 各为 `uv.len()/2`，
+                // 由构造不变式（`uv_len = 2 * (w/2) * (h/2)`）保证；两个目标平面互不重叠，
+                // 也与源 `uv` 不重叠（源在调用方的帧缓冲里）
+                unsafe { deinterleave_uv_ssse3(uv, &mut self.u_plane, &mut self.v_plane) };
+                return Ok(());
+            }
         }
 
-        self.encode_planes()
+        deinterleave_uv_scalar(uv, &mut self.u_plane, &mut self.v_plane);
+        Ok(())
     }
 
-    /// 三平面已就位的编码尾部：两条输入路径共用
-    fn encode_planes(&mut self) -> Result<(Vec<u8>, bool), String> {
-        let width = self.width;
-        let height = self.height;
-
-        // 独立作用域：`yuv_slices` 借 `self.y_plane`、`bitstream` 借 `self.encoder`，
-        // 都要在下面的 `&mut self` 调用之前结束
-        let (nalu, is_keyframe) = {
-            let yuv_slices = YUVSlices::new(
-                (&self.y_plane, &self.u_plane, &self.v_plane),
-                (width, height),
-                (width, width / 2, width / 2),
-            );
-
-            #[cfg(test)]
-            let encode_start = std::time::Instant::now();
-            let bitstream = self
-                .encoder
-                .encode(&yuv_slices)
-                .map_err(|e| format!("Encode error: {:?}", e))?;
-            #[cfg(test)]
-            {
-                self.benchmark_stages.encode_ns = encode_start.elapsed().as_nanos() as u64;
-            }
-            let is_keyframe = matches!(
-                bitstream.frame_type(),
-                openh264::encoder::FrameType::IDR | openh264::encoder::FrameType::I
-            );
-            let output = bitstream.to_vec();
-            (output, is_keyframe)
+    /// 拆分 UV 后交给 openh264 编码
+    ///
+    /// 采集侧已按 BT.709 有限范围转好，这里只做平面拆分、不做色彩换算，
+    /// 所以先掉的是整段 CSC 开销。
+    fn encode_nv12(&mut self, nv12: &[u8]) -> Result<(Vec<u8>, bool), String> {
+        self.deinterleave_uv(nv12)?;
+        let source = Nv12Source {
+            nv12,
+            width: self.width,
+            height: self.height,
+            u: &self.u_plane,
+            v: &self.v_plane,
         };
+
+        #[cfg(test)]
+        let encode_start = std::time::Instant::now();
+        let (nalu, is_keyframe) = encode_i420(&mut self.encoder, &source)?;
+        #[cfg(test)]
+        {
+            self.benchmark_stages.encode_ns = encode_start.elapsed().as_nanos() as u64;
+        }
 
         // 首帧编码成功后底层才真正 Initialize，也才能接受 SetOption
         self.initialized = true;
@@ -293,6 +283,114 @@ impl SoftwareBackend {
 
         Ok((nalu, is_keyframe))
     }
+}
+
+/// 标量回退：逐对拆交织，覆盖非 x86_64 与无 SSSE3 的机器
+///
+/// `u`、`v` 必须各为 `uv.len() / 2`；长度不足时只拆到最短的那个，不报错。
+fn deinterleave_uv_scalar(uv: &[u8], u: &mut [u8], v: &mut [u8]) {
+    for (pair, (u, v)) in uv
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(u.iter_mut().zip(v.iter_mut()))
+    {
+        *u = pair[0];
+        *v = pair[1];
+    }
+}
+
+/// 交织 UV → 两个连续平面（SSSE3 `pshufb`）
+///
+/// 每轮消费 16 字节 UV，产出 8 字节 U + 8 字节 V：两次 `pshufb` 分别把偶数位、
+/// 奇数位压到低 8 字节，再用 64 位存储写进目标平面。尾部不足 16 字节走标量。
+///
+/// # Safety
+///
+/// `uv.len()` 必须为偶数且等于 `u.len() * 2`、`v.len() * 2`；`u`、`v` 互不重叠，
+/// 也不与 `uv` 重叠。SSSE3 支持由调用方用 `is_x86_feature_detected!` 校验
+/// （`target_feature` 只声明编译期可能性）。
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn deinterleave_uv_ssse3(uv: &[u8], u: &mut [u8], v: &mut [u8]) {
+    use std::arch::x86_64::*;
+
+    // SAFETY: 整块循环只读写 `uv.len() / 16` 个 16 字节块，对应 `u`/`v` 各自的
+    // 前 `chunks * 8` 字节；尾部按对补齐其余部分。长度匹配与不重叠由 # Safety 保证
+    unsafe {
+        let even = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 0, 0, 0, 0, 0, 0, 0, 0);
+        let odd = _mm_setr_epi8(1, 3, 5, 7, 9, 11, 13, 15, 0, 0, 0, 0, 0, 0, 0, 0);
+
+        let chunks = uv.len() / 16;
+        let mut sp = uv.as_ptr();
+        let mut up = u.as_mut_ptr();
+        let mut vp = v.as_mut_ptr();
+
+        for _ in 0..chunks {
+            let x = _mm_loadu_si128(sp.cast());
+            _mm_storel_epi64(up.cast(), _mm_shuffle_epi8(x, even));
+            _mm_storel_epi64(vp.cast(), _mm_shuffle_epi8(x, odd));
+            sp = sp.add(16);
+            up = up.add(8);
+            vp = vp.add(8);
+        }
+
+        let done = chunks * 8;
+        for (i, pair) in uv[chunks * 16..].as_chunks::<2>().0.iter().enumerate() {
+            u[done + i] = pair[0];
+            v[done + i] = pair[1];
+        }
+    }
+}
+
+/// NV12 帧的零拷贝 I420 视图：Y 平面直接借用，U/V 由调用方预先解交织
+///
+/// NV12 的 Y 平面与 I420 的 Y 平面逐字节同构（行距均为帧宽），只有交织 UV 需要拆分。
+/// `YUVSource` 是纯借用契约：三个切片指针原样交给 C 编码器，Rust 侧不再拼接。
+struct Nv12Source<'a> {
+    nv12: &'a [u8],
+    width: usize,
+    height: usize,
+    u: &'a [u8],
+    v: &'a [u8],
+}
+
+impl YUVSource for Nv12Source<'_> {
+    fn dimensions(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    fn strides(&self) -> (usize, usize, usize) {
+        (self.width, self.width / 2, self.width / 2)
+    }
+
+    fn y(&self) -> &[u8] {
+        &self.nv12[..self.width * self.height]
+    }
+
+    fn u(&self) -> &[u8] {
+        self.u
+    }
+
+    fn v(&self) -> &[u8] {
+        self.v
+    }
+}
+
+/// 一次 I420 编码：openh264 本体 + 关键帧判定
+///
+/// 自由函数而非方法：`Nv12Source` 借 `u_plane`/`v_plane` 的同时还要可变借用
+/// `encoder`，字段级拆分借用只在同一函数体内成立。
+fn encode_i420<S: YUVSource>(encoder: &mut Encoder, source: &S) -> Result<(Vec<u8>, bool), String> {
+    let bitstream = encoder
+        .encode(source)
+        .map_err(|e| format!("Encode error: {e:?}"))?;
+    let is_keyframe = matches!(
+        bitstream.frame_type(),
+        openh264::encoder::FrameType::IDR | openh264::encoder::FrameType::I
+    );
+    let output = bitstream.to_vec();
+    Ok((output, is_keyframe))
 }
 
 /// [`VideoEncodeBackend`] 落点：软编作为第三后端接入统一门面。
@@ -519,5 +617,33 @@ mod tests {
 
         let (nalu, _) = enc.encode_nv12(&dummy).expect("改码率后仍应能编码");
         assert!(!nalu.is_empty(), "改码率后编码产物不应为空");
+    }
+
+    /// SSSE3 拆分必须与标量回退逐字节一致，含不足 16 字节的尾部
+    #[test]
+    fn test_deinterleave_uv_matches_scalar() {
+        // 162 = 10 个整块 + 1 对尾部；其余长度覆盖整块与零尾部的边界
+        for len in [2usize, 16, 30, 32, 162, 1024, 1920 * 1080 / 2] {
+            let uv: Vec<u8> = (0..len).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+            let mut slow_u = vec![0u8; len / 2];
+            let mut slow_v = vec![0u8; len / 2];
+            deinterleave_uv_scalar(&uv, &mut slow_u, &mut slow_v);
+
+            let mut fast_u = vec![0u8; len / 2];
+            let mut fast_v = vec![0u8; len / 2];
+            #[cfg(target_arch = "x86_64")]
+            {
+                if is_x86_feature_detected!("ssse3") {
+                    // SAFETY: 三个缓冲长度分别为 len、len/2、len/2 且互不重叠，
+                    // len 为偶数；SSSE3 已运行时检测
+                    unsafe { deinterleave_uv_ssse3(&uv, &mut fast_u, &mut fast_v) };
+                    assert_eq!(fast_u, slow_u, "len={len}: U 平面与标量实现不一致");
+                    assert_eq!(fast_v, slow_v, "len={len}: V 平面与标量实现不一致");
+                    continue;
+                }
+            }
+            // 无 SSSE3 的机器上没有快速路径可对比
+            let _ = (fast_u, fast_v);
+        }
     }
 }
