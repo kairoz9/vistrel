@@ -134,6 +134,20 @@ Modrinth 与 BBSMC 都**不按版本号去重**：同一 tag 整组重跑会产�
 
 **必须打 annotated tag 并写明变更要点**：该 annotation 同时是 GitHub Release 正文和各平台每个 jar 的 changelog 正文（由 `.github/scripts/compose-changelog.sh` 统一生成）。lightweight tag 无 annotation，会回落到只含链接的默认正文，不满足 CF Fair Play「Files must include a change log describing the changes from the previous version」。首次发布（0.1.0）自动附加 `Initial release.`。`--cleanup=whitespace` 不可省，否则默认清理会剥掉 `#` 开头的 Markdown 标题。
 
+**多语言 changelog**：annotation 用 HTML 注释分段，标记之前的内容（标题）在所有语言里保留：
+
+```text
+## Vistrel 0.1.1
+
+<!-- changelog:en -->
+- Fixed an issue ...
+
+<!-- changelog:zh -->
+- 修复了 ...
+```
+
+CurseForge 与 Modrinth 只取 `en`（平台要求英文在前），BBSMC 取 `zh`。GitHub Release 显示完整正文，HTML 注释在渲染时不可见。没有标记的旧 tag 整篇正文原样使用。
+
 ```bash
 git tag -a v0.1.0 --cleanup=whitespace -m "## Vistrel 0.1.0
 

@@ -55,7 +55,8 @@ jobs:
           bash .github/scripts/compose-changelog.sh \
             "${{ inputs.version }}" \
             meta/release-body.md \
-            "changelog-${{ matrix.mc }}-${{ matrix.loader }}.md"
+            "changelog-${{ matrix.mc }}-${{ matrix.loader }}.md" \
+            en
 
       - name: Publish to Modrinth
         uses: Kira-NT/mc-publish@v3
