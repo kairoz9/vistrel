@@ -1,7 +1,7 @@
 version: 2
 
 updates:
-  # 只跟进 GitHub Actions：发布链路里持有平台 token 的 action 固定到 commit SHA，
+  # GitHub Actions：发布链路里持有平台 token 的 action 固定到 commit SHA，
   # 这里负责把 SHA 与版本注释一起升级
   - package-ecosystem: github-actions
     directory: "/"
@@ -11,3 +11,16 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
+
+  # Rust 依赖：patch / minor 汇总成一个 PR（openh264 与 openh264-sys2 必须同版本，
+  # 分组可避免拆成两个 PR 时中间态编译失败）；major 单独成 PR，需人工看 changelog 与真机验证。
+  # ash 是 git 依赖，Dependabot 不处理，rev 由人工跟进。
+  - package-ecosystem: cargo
+    directory: "/rust-native"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor:
+        applies-to: version-updates
+        update-types: ["minor", "patch"]
