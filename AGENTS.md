@@ -118,9 +118,9 @@ cd rust-native && cargo build --release
 
 ### 4.3 发布
 
-推 `v*` tag 触发 `release.yml`。tag 必须与 `gradle.properties` / `rust-native/Cargo.toml` / `web/package.json` 三处版本一致（workflow 自动校验）。产物为 GitHub Release（10 个 jar + SHA256SUMS）。
+推 `v*` tag 触发 `release.yml`：tag 必须与 `gradle.properties` / `rust-native/Cargo.toml` / `web/package.json` 一致（workflow 校验），产物为 GitHub Release（10 个 jar + SHA256SUMS）。
 
-三个分发平台各有独立 job，凭据缺省即整组跳过，互不连累：
+三个平台各一个可复用工作流，由 `release.yml` 调用（不单独监听 tag），仓库变量缺省即整组跳过：
 
 | 平台 | 仓库变量 | Secret | 实现 |
 | --- | --- | --- | --- |
@@ -128,13 +128,11 @@ cd rust-native && cargo build --release
 | Modrinth | `MODRINTH_PROJECT_ID` | `MODRINTH_TOKEN` | `publish-modrinth.yml` |
 | BBSMC | `BBSMC_PROJECT_ID` | `BBSMC_TOKEN` | `publish-bbsmc.yml`（`POST /v3/version` multipart，无 action 支持） |
 
-每个平台的工作流只声明 `workflow_call`，由 `release.yml` 调用（与 `build.yml` 同一模式），不单独监听 tag，避免绕过构建链路重复发布。三者共用 `.github/scripts/compose-changelog.sh` 生成 per-version changelog。
+版本矩阵只在 `.github/release-matrix.json` 维护，`.github/scripts/release-matrix.sh <platform>` 派生各平台 `matrix.include`；产物下载与 changelog 生成统一走 `.github/actions/prepare-publish`。BBSMC 上传在 `.github/scripts/publish-bbsmc.mjs`，支持 `--dry-run`。
 
-Modrinth 与 BBSMC 都**不按版本号去重**：同一 tag 整组重跑会产生重复 version，重跑前先查已有版本，或只重跑失败的矩阵腿。BBSMC 的 `game-versions` 必须写精确版本数组，不能用 Maven 区间。
+Modrinth 与 BBSMC **不按版本号去重**：重跑前先查已有 version，或只重跑失败的矩阵腿。BBSMC 的 `game-versions` 必须是精确版本数组，不能用 Maven 区间。
 
-**必须打 annotated tag 并写明变更要点**：该 annotation 同时是 GitHub Release 正文和各平台每个 jar 的 changelog 正文（由 `.github/scripts/compose-changelog.sh` 统一生成）。lightweight tag 无 annotation，会回落到只含链接的默认正文，不满足 CF Fair Play「Files must include a change log describing the changes from the previous version」。首次发布（0.1.0）自动附加 `Initial release.`。`--cleanup=whitespace` 不可省，否则默认清理会剥掉 `#` 开头的 Markdown 标题。
-
-**多语言 changelog**：annotation 用 HTML 注释分段，标记之前的内容（标题）在所有语言里保留：
+**changelog 取自 annotated tag 的正文**，同时用于 GitHub Release 与各平台 jar。lightweight tag 没有正文，会回落到只含链接的默认正文，不满足 CF Fair Play「Files must include a change log」。`--cleanup=whitespace` 不可省，否则默认清理会剥掉 `#` 开头的 Markdown 标题。annotation 用 HTML 注释分语言，标记前的内容（标题）各语言共用；CurseForge 与 Modrinth 取 `en`，BBSMC 取 `zh`：
 
 ```text
 ## Vistrel 0.1.1
@@ -146,8 +144,6 @@ Modrinth 与 BBSMC 都**不按版本号去重**：同一 tag 整组重跑会产�
 - 修复了 ...
 ```
 
-CurseForge 与 Modrinth 只取 `en`（平台要求英文在前），BBSMC 取 `zh`。GitHub Release 显示完整正文，HTML 注释在渲染时不可见。没有标记的旧 tag 整篇正文原样使用。
-
 ```bash
 git tag -a v0.1.0 --cleanup=whitespace -m "## Vistrel 0.1.0
 
@@ -156,13 +152,12 @@ git tag -a v0.1.0 --cleanup=whitespace -m "## Vistrel 0.1.0
 " && git push origin v0.1.0
 ```
 
-**发布闸门**：默认只构建不发布。真实发布需仓库变量 `RELEASE_PUBLISH_ENABLED=true`，否则推 tag 只产出 artifact 与 SHA256SUMS，跳过 Release 与三个平台的上传。
+**发布闸门**：默认只构建不发布，需仓库变量 `RELEASE_PUBLISH_ENABLED=true`；`dry_run` 优先级高于变量。
 
 ```bash
 gh variable set RELEASE_PUBLISH_ENABLED --body true   # 开启真实发布
-gh variable delete RELEASE_PUBLISH_ENABLED            # 关闭，回到只构建
+gh variable delete RELEASE_PUBLISH_ENABLED            # 回到只构建
 
-# 手动验证产物（dry_run 优先级高于变量）
 gh workflow run release.yml -f tag=v0.1.0 -f dry_run=true
-gh run download <run-id> -n distributable-jars -D /tmp/test   # 检查 10 个 jar、Forge refmap、原生库、元数据
+gh run download <run-id> -n distributable-jars -D /tmp/test   # 检查 jar、Forge refmap、原生库
 ```

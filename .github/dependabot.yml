@@ -1,0 +1,13 @@
+version: 2
+
+updates:
+  # 只跟进 GitHub Actions：发布链路里持有平台 token 的 action 固定到 commit SHA，
+  # 这里负责把 SHA 与版本注释一起升级
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns: ["*"]

@@ -24,7 +24,7 @@ on:
       - "rust-native/tools/**"
       - "rust-native/scripts/**"
   workflow_dispatch:
-  # 发布链路（release.yml）以可复用工作流调用本文件；push/PR 仍是纯检查门，不产生 jar 产物
+  # 发布链路以 workflow_call 调用；push/PR 只检查，不上传 jar
   workflow_call:
     inputs:
       upload_jars:
@@ -32,8 +32,7 @@ on:
         type: boolean
         default: false
 
-# 同分支连续推送（amend 强推 / 连续提交）只保留最新一次运行，旧运行自动取消。
-# -build 后缀：workflow_call 下 github.workflow 取调用方名称，避免与 release 主运行同组
+# 同分支只留最新一次运行；-build 后缀避免 workflow_call 下与 release 主运行同组
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-build
   cancel-in-progress: true
@@ -191,11 +190,11 @@ jobs:
         run: chmod +x gradlew
 
       - name: Build all versions with check gates
-        # 前端已由 build-web job 预构建，-x webAssets 避免本 job 依赖 pnpm
+        # 前端由 build-web 预构建，-x webAssets 免于依赖 pnpm
         run: ./gradlew buildAndCollect -x webAssets --no-daemon
 
       - name: Stage distributable jars
-        # 发布产物扁平化：只收玩家 jar（build/libs/），sources jar 不随 Release 分发
+        # 只收玩家 jar，sources 不随 Release 分发
         if: inputs.upload_jars
         run: |
           mkdir dist

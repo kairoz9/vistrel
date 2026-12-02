@@ -1,0 +1,48 @@
+name: Prepare publish
+description: 下载发布产物并生成该矩阵腿的 per-version changelog
+
+inputs:
+  version:
+    description: 发布版本号（不含 v 前缀）
+    required: true
+  mc:
+    description: 游戏版本线
+    required: true
+  loader:
+    description: 加载器
+    required: true
+  language:
+    description: changelog 语言（en / zh / both）
+    required: true
+
+outputs:
+  changelog:
+    description: 工作区根目录下生成的 changelog 文件名
+    value: ${{ steps.compose.outputs.changelog }}
+
+runs:
+  using: composite
+  steps:
+    - name: Download distributable jars
+      uses: actions/download-artifact@v8
+      with:
+        name: distributable-jars
+        path: dist
+
+    - name: Download release metadata
+      uses: actions/download-artifact@v8
+      with:
+        name: release-meta
+        path: meta
+
+    - name: Compose per-file changelog
+      id: compose
+      shell: bash
+      run: |
+        file="changelog-${{ inputs.mc }}-${{ inputs.loader }}.md"
+        bash .github/scripts/compose-changelog.sh \
+          "${{ inputs.version }}" \
+          meta/release-body.md \
+          "$file" \
+          "${{ inputs.language }}"
+        echo "changelog=$file" >> "$GITHUB_OUTPUT"
