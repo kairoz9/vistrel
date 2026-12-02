@@ -1,8 +1,7 @@
 name: Release
 
 on:
-  # 推 tag 默认只构建、不发布：真实发布需先置仓库变量 RELEASE_PUBLISH_ENABLED=true。
-  # 这样「推 tag 验证产物」与「正式发版」是同一入口，靠变量区分，无需临时取消运行。
+  # 推 tag 默认只构建；真实发布需 RELEASE_PUBLISH_ENABLED=true
   push:
     tags: [ 'v*' ]
   workflow_dispatch:
@@ -12,15 +11,15 @@ on:
         type: string
         required: false
       dry_run:
-        description: 只构建并生成 SHA256SUMS，不创建 Release、不上传 CurseForge
+        description: 只构建并生成 SHA256SUMS，不创建 Release、不上传各平台
         type: boolean
         required: false
         default: false
 
-# tag 推送与手动重跑同 ref 只保留最新一次运行
+# 不取消进行中的运行：半途取消会在各平台留下半套已上传的 version
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -36,9 +35,7 @@ jobs:
     steps:
       - name: Resolve publish gate
         id: gate
-        # 发布需同时满足：非 dry_run 且仓库变量 RELEASE_PUBLISH_ENABLED 为 true。
-        # 推 tag 走 push 事件，inputs.dry_run 为空（≠ true），故真实发布由变量唯一决定；
-        # 手动 dispatch 时 dry_run=true 直接压过变量，两条路径语义一致。
+        # 非 dry_run 且 RELEASE_PUBLISH_ENABLED=true 才发布；push 事件下 inputs.dry_run 为空
         env:
           DRY_RUN: ${{ inputs.dry_run }}
           ENABLED: ${{ vars.RELEASE_PUBLISH_ENABLED }}
@@ -56,7 +53,7 @@ jobs:
 
       - name: Resolve and validate tag
         id: tag
-        # tag 经环境变量传入而非直接内插，杜绝 workflow_dispatch 输入的脚本注入
+        # 经环境变量传入而非内插，避免 dispatch 输入被当作脚本执行
         env:
           TAG_INPUT: ${{ inputs.tag || github.ref_name }}
         run: |
@@ -74,8 +71,7 @@ jobs:
           ref: ${{ steps.tag.outputs.tag }}
 
       - name: Verify version consistency across the three sources
-        # 版本三事实源必须与 tag 一致：gradle.properties（mod）/ Cargo.toml（rust）/ package.json（web），
-        # 仓库无自动同步机制，发布前在此统一兜底
+        # 三处版本事实源与 tag 必须一致：gradle.properties / Cargo.toml / package.json
         run: |
           version="${{ steps.tag.outputs.version }}"
           grep -qx "version=$version" gradle.properties \
@@ -86,13 +82,15 @@ jobs:
             || { echo "::error::web/package.json 版本 ≠ $version"; exit 1; }
 
       - name: Extract release body from tag message
-        # annotated tag 的 annotation 即 Release 正文与 CurseForge changelog；
-        # 轻量 tag 没有 annotation，回退到默认正文
+        # annotation 即 Release 正文；轻量 tag 无 annotation，回退到默认正文
         run: |
           tag="${{ steps.tag.outputs.tag }}"
           version="${tag#v}"
           if [ "$(git for-each-ref "refs/tags/$tag" --format='%(objecttype)')" = "tag" ]; then
-            git for-each-ref "refs/tags/$tag" --format='%(contents)' | sed -e 's/[[:space:]]*$//' > release-body.md
+            # 只取 subject+body：%(contents) 会把 tag 签名一并输出
+            git for-each-ref "refs/tags/$tag" \
+              --format='%(contents:subject)%0a%0a%(contents:body)' \
+              | sed -e 's/[[:space:]]*$//' > release-body.md
           else
             cat > release-body.md <<EOF
           ## Vistrel ${version}
@@ -113,7 +111,7 @@ jobs:
   build:
     name: Build Release Jars
     needs: guard
-    # 同仓可复用工作流：检出即 26.3 基准视图，natives/web 经 artifact 落到 gradle 默认路径
+    # 可复用构建；native 与 web 产物经 artifact 回填 gradle 默认路径
     uses: ./.github/workflows/build.yml
     with:
       upload_jars: true
@@ -138,7 +136,7 @@ jobs:
           path: dist
 
       - name: Generate and verify SHA256SUMS
-        # 校验和文件内只含文件名（扁平），玩家下载后可直接 sha256sum -c SHA256SUMS
+        # 只含文件名，玩家可直接 sha256sum -c SHA256SUMS
         run: |
           cd dist
           sha256sum *.jar > SHA256SUMS
@@ -146,7 +144,7 @@ jobs:
 
       - name: Create GitHub Release
         if: needs.guard.outputs.publish == 'true'
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ needs.guard.outputs.tag }}
           body_path: meta/release-body.md
@@ -154,31 +152,59 @@ jobs:
           files: dist/*
           fail_on_unmatched_files: true
 
-  # 三个平台各自一个可复用工作流，互不连累：任一平台失败不会影响其它平台，
-  # 也便于单独重跑。凭据缺失时整组跳过。
+  matrix:
+    name: Resolve Publish Matrix
+    needs: guard
+    if: needs.guard.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      curseforge: ${{ steps.gen.outputs.curseforge }}
+      modrinth: ${{ steps.gen.outputs.modrinth }}
+      bbsmc: ${{ steps.gen.outputs.bbsmc }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Derive platform matrices
+        id: gen
+        # 单一数据源 release-matrix.json；set -e 防 jq 失败写出空输出
+        run: |
+          set -euo pipefail
+          for platform in curseforge modrinth bbsmc; do
+            value="$(bash .github/scripts/release-matrix.sh "$platform")"
+            echo "$platform=$value" >> "$GITHUB_OUTPUT"
+          done
+
+  # 三个平台各自独立，失败互不牵连；仓库变量缺失时整组跳过
   publish-cf:
     name: CurseForge
-    needs: [guard, build]
+    needs: [guard, build, matrix]
     if: vars.CURSEFORGE_PROJECT_ID != '' && needs.guard.outputs.publish == 'true'
     uses: ./.github/workflows/publish-curseforge.yml
-    secrets: inherit
+    secrets:
+      CURSEFORGE_TOKEN: ${{ secrets.CURSEFORGE_TOKEN }}
     with:
       version: ${{ needs.guard.outputs.version }}
+      matrix: ${{ needs.matrix.outputs.curseforge }}
 
   publish-modrinth:
     name: Modrinth
-    needs: [guard, build]
+    needs: [guard, build, matrix]
     if: vars.MODRINTH_PROJECT_ID != '' && needs.guard.outputs.publish == 'true'
     uses: ./.github/workflows/publish-modrinth.yml
-    secrets: inherit
+    secrets:
+      MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
     with:
       version: ${{ needs.guard.outputs.version }}
+      matrix: ${{ needs.matrix.outputs.modrinth }}
 
   publish-bbsmc:
     name: BBSMC
-    needs: [guard, build]
+    needs: [guard, build, matrix]
     if: vars.BBSMC_PROJECT_ID != '' && needs.guard.outputs.publish == 'true'
     uses: ./.github/workflows/publish-bbsmc.yml
-    secrets: inherit
+    secrets:
+      BBSMC_TOKEN: ${{ secrets.BBSMC_TOKEN }}
     with:
       version: ${{ needs.guard.outputs.version }}
+      matrix: ${{ needs.matrix.outputs.bbsmc }}

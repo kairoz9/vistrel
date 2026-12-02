@@ -58,7 +58,7 @@ OpenH264 软件编码在每条 Minecraft 版本线和无论什么显卡上都可
 
 ### 1. 安装
 
-到 [Releases](../../releases) 下载与游戏版本 + 加载器对应的 jar（如 `vistrel-fabric-26.3-0.1.0.jar`），放入游戏的 `mods/` 目录。
+到 [Releases](../../releases) 下载与游戏版本 + 加载器对应的 jar（如 `vistrel-fabric-26.3-0.2.0.jar`），放入游戏的 `mods/` 目录。
 
 ### 2. 启动服务并获取密码
 
