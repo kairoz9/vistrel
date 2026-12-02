@@ -235,7 +235,7 @@ impl StreamingEngine {
         // codec 是协商产物（offer 提供 ∩ 服务端可行，偏好为硬约束）
         let codec =
             resolve_codec(Some(&offer), caps_entry, preferences.codec).map_err(Reply::fatal)?;
-        let request = resolve_initial_request(width, height, fps, bpp, caps_entry);
+        let request = resolve_initial_request(width, height, fps, bpp);
 
         // prepare 回执携带实际生效档位、codec 与后端身份；指定维度被替换（建败回退）在此拒绝
         let (effective, codec, backend) = self
@@ -318,10 +318,10 @@ impl StreamingEngine {
     }
 }
 
-/// 结合内容快照与硬件探测产出初始定档请求（几何与画质）
+/// 结合内容快照产出初始定档请求（几何与画质）
 ///
-/// 探测条目由调用方注入（生产读全局快照，单测注入假结果）；无条目即软编：
-/// 请求几何先钳进 `min(Content Resolution, 1080p) @ 60` 只缩不放——放大发的是假细节。
+/// 请求几何与帧率原样进入派生：包络缩入、偶对齐与 level 预算压帧都在
+/// [`TierRequest::derive`] 内统一生效，这里不做后端相关的前置钳制。
 /// codec 不在此解析（见 [`resolve_codec`]）：它是协商产物，派生本身发生在
 /// Actor 的定档命令处理里，这里只产出请求
 fn resolve_initial_request(
@@ -329,26 +329,14 @@ fn resolve_initial_request(
     height: usize,
     fps: usize,
     bpp: Option<f32>,
-    caps_entry: Option<&BackendCapability>,
 ) -> TierRequest {
-    let mut request = TierRequest {
+    TierRequest {
         width,
         height,
         fps,
         // 缺省即下限画质
         bpp: bpp.unwrap_or(crate::encode::MIN_BPP),
-    };
-    if caps_entry.is_none() {
-        let (w, h, f) =
-            crate::encode::clamp_to_software_ceiling(request.width, request.height, request.fps);
-        if (w, h, f) != (request.width, request.height, request.fps) {
-            log::warn!("软编回退：初始档位钳制为 {w}x{h}@{f}");
-        }
-        request.width = w;
-        request.height = h;
-        request.fps = f;
     }
-    request
 }
 
 /// 收集 offer 实际提供的 codec 集合（rtpmap 识别）：offer 载荷列表承载浏览器解码
@@ -715,17 +703,17 @@ mod tests {
         let codec =
             resolve_codec(Some(&offer_av1), Some(&av1_probe), None).expect("可行偏好必须成功");
         assert_eq!(codec, VideoCodec::Av1);
-        let r = resolve_initial_request(1920, 1080, 60, None, Some(&av1_probe));
+        let r = resolve_initial_request(1920, 1080, 60, None);
         assert_eq!((r.width, r.height, r.fps), (1920, 1080, 60));
 
-        // 软编钳制只缩不放：大内容缩进 1080p，小内容原样保留
-        let r = resolve_initial_request(3840, 2160, 240, None, None);
-        assert_eq!((r.width, r.height, r.fps), (1920, 1080, 60));
-        let r = resolve_initial_request(800, 600, 90, None, None);
-        assert_eq!((r.width, r.height, r.fps), (800, 600, 60));
+        // 初始请求不做后端相关钳制：几何与帧率原样进入派生
+        let r = resolve_initial_request(3840, 2160, 240, None);
+        assert_eq!((r.width, r.height, r.fps), (3840, 2160, 240));
+        let r = resolve_initial_request(800, 600, 90, None);
+        assert_eq!((r.width, r.height, r.fps), (800, 600, 90));
 
         // offer 携带的 bpp 进入请求
-        let r = resolve_initial_request(1920, 1080, 60, Some(0.2), Some(&av1_probe));
+        let r = resolve_initial_request(1920, 1080, 60, Some(0.2));
         assert_eq!(r.bpp, 0.2);
     }
 
