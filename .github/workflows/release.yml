@@ -92,7 +92,11 @@ jobs:
           tag="${{ steps.tag.outputs.tag }}"
           version="${tag#v}"
           if [ "$(git for-each-ref "refs/tags/$tag" --format='%(objecttype)')" = "tag" ]; then
-            git for-each-ref "refs/tags/$tag" --format='%(contents)' | sed -e 's/[[:space:]]*$//' > release-body.md
+            # 只取 message：%(contents) 会把 tag 签名（tag.gpgSign，GPG/SSH）一并输出，
+            # 而 subject + body 由 Git 解析标签对象得到，签名在解析时已被剔除
+            git for-each-ref "refs/tags/$tag" \
+              --format='%(contents:subject)%0a%0a%(contents:body)' \
+              | sed -e 's/[[:space:]]*$//' > release-body.md
           else
             cat > release-body.md <<EOF
           ## Vistrel ${version}
