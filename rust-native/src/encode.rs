@@ -427,19 +427,6 @@ pub(crate) fn clamp_framerate_to_level_budget(
     Some(fitting)
 }
 
-/// 软编回退顶格：`min(Content Resolution, 1080p) @ 60`
-///
-/// 只把大内容等比缩进 1080p 包络并压帧率，**绝不把小内容放大**——800×600 保持原样，
-/// 抬到 1080p 发的是假细节。
-pub(crate) fn clamp_to_software_ceiling(
-    width: usize,
-    height: usize,
-    fps: usize,
-) -> (usize, usize, usize) {
-    let (w, h) = scale_into_envelope(width, height, 1920, 1080);
-    (w, h, fps.clamp(1, 60))
-}
-
 /// 非有限值回落到最低档，区间外夹到端点，并量化到 0.01 步长
 ///
 /// 量化步长必须与前端滑杆一致，否则回包值落在两档之间，滑杆就无法回写实际生效值。
@@ -925,20 +912,6 @@ mod tests {
             clamp_framerate_to_level_budget(8000, 8000, 60, MIN_BPP, VideoCodec::H264),
             None
         );
-    }
-
-    /// 软编顶格：min(Content, 1080p) @ 60，只缩不放
-    #[test]
-    fn test_software_ceiling_clamps() {
-        // 4K 缩进 1080p
-        assert_eq!(clamp_to_software_ceiling(3840, 2160, 240), (1920, 1080, 60));
-        // 小内容不放大
-        assert_eq!(clamp_to_software_ceiling(800, 600, 144), (800, 600, 60));
-        assert_eq!(clamp_to_software_ceiling(1600, 900, 60), (1600, 900, 60));
-        // 超宽等比缩入 1080p 包络
-        assert_eq!(clamp_to_software_ceiling(5120, 1440, 120), (1920, 540, 60));
-        // 帧率只压不抬
-        assert_eq!(clamp_to_software_ceiling(800, 600, 30), (800, 600, 30));
     }
 
     /// SDP 声明必须 ≥ 任何可达成档位的实际 level

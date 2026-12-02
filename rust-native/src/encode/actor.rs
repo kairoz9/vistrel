@@ -520,14 +520,14 @@ impl EncoderActor {
         candidates
     }
 
-    /// 按目标后端钳制定档请求：软编只出 H.264 且几何顶格，硬编原样透传
+    /// 按目标后端钳制 codec：软编只出 H.264，几何与帧率原样透传
     fn clamp_for(
         target: EncodeBackendKind,
         request: TierRequest,
         codec: VideoCodec,
     ) -> (TierRequest, VideoCodec) {
         if target == EncodeBackendKind::Software {
-            (Self::software_ceiling_request(request), VideoCodec::H264)
+            (request, VideoCodec::H264)
         } else {
             (request, codec)
         }
@@ -540,8 +540,8 @@ impl EncoderActor {
 
     /// 重建编码器，销毁旧编码器的一切：CUcontext、已导入的显存槽位、当前 GOP
     ///
-    /// 目标即软编时请求顶格 + codec 钳 H264（软编只出 H264 码流）。单一职责：
-    /// 目标建不起来就整体失败（Actor 留在无编码器态）
+    /// 目标即软编时 codec 钳 H264（软编只出 H264 码流），几何与帧率原样派生。
+    /// 单一职责：目标建不起来就整体失败（Actor 留在无编码器态）
     fn rebuild_encoder(
         &mut self,
         request: TierRequest,
@@ -555,10 +555,8 @@ impl EncoderActor {
         // 旧实例即将销毁：先摘除绑定，旧句柄的导入/推送/注销从此刻起全部失效
         self.invalidate_binding();
 
-        let mut request = request;
         let mut codec = codec;
         if target == EncodeBackendKind::Software {
-            request = Self::software_ceiling_request(request);
             codec = VideoCodec::H264;
         }
         let profile = request.derive(codec);
@@ -595,27 +593,6 @@ impl EncoderActor {
         ControlStatus::Ok
     }
 
-    /// 软编请求顶格：`min(Content Resolution, 1080p) @ 60`，只缩不放、保留 bpp。
-    /// 钳制发生在派生之前：derive 的预算与码率模型消费的是顶格后的请求
-    fn software_ceiling_request(request: TierRequest) -> TierRequest {
-        let (w, h, f) =
-            crate::encode::clamp_to_software_ceiling(request.width, request.height, request.fps);
-        if (w, h, f) != (request.width, request.height, request.fps) {
-            log::warn!(
-                "软编顶格：请求 {}x{}@{} 钳制为 {w}x{h}@{f}",
-                request.width,
-                request.height,
-                request.fps
-            );
-        }
-        TierRequest {
-            width: w,
-            height: h,
-            fps: f,
-            bpp: request.bpp,
-        }
-    }
-
     /// 建软编并把它的堆块装进池
     fn install_software(&mut self, profile: StreamingProfile, codec: VideoCodec) {
         match VideoEncoder::new_software(profile, codec) {
@@ -632,12 +609,6 @@ impl EncoderActor {
 
     /// 应用定档请求，返回**实际生效**的档位或拒绝原因（codec 是会话常量，本命令不改写）
     fn retier(&mut self, request: TierRequest) -> Result<StreamingProfile, RetierError> {
-        // 软编在跑：请求几何先顶格 min(Content, 1080p)@60，生效值如实反映钳制
-        let request = if self.encoder.as_ref().is_some_and(|e| !e.is_hardware()) {
-            Self::software_ceiling_request(request)
-        } else {
-            request
-        };
         let profile = request.derive(self.codec);
         let before_width = self.profile.width();
         let before_height = self.profile.height();
@@ -1121,12 +1092,11 @@ mod tests {
             EncodeBackendKind::Software,
             "硬编候选全败后，自动路径落到软编候选"
         );
-        // 软编候选会把请求钳进自己的能力域：几何顶格 + codec 落 H264
-        let (w, h, f) = crate::encode::clamp_to_software_ceiling(1280, 720, 60);
+        // 软编候选只钳 codec：几何与帧率原样透传
         assert_eq!(
             (effective.width(), effective.height(), effective.fps()),
-            (w, h, f),
-            "软编候选必须带上顶格钳制后的几何"
+            (1280, 720, 60),
+            "软编候选不再有几何/帧率顶格"
         );
         assert_eq!(
             codec,
