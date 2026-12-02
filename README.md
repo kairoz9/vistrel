@@ -74,7 +74,7 @@ OpenH264 software encoding is available on every Minecraft line and every GPU; t
 ### 1. Install
 
 Download the jar matching the Minecraft version and loader from
-[Releases](../../releases) — for example `vistrel-fabric-26.3-0.1.0.jar` — and
+[Releases](../../releases) — for example `vistrel-fabric-26.3-0.2.0.jar` — and
 drop it into the `mods/` directory.
 
 ### 2. Start the service
