@@ -157,6 +157,51 @@ pub(crate) fn open_encoder(
         .ok_or_else(|| "nvEncOpenEncodeSessionEx 返回成功但句柄为空".to_string())
 }
 
+/// codec → NVENC 的编码 GUID
+pub(super) fn codec_guid(codec: VideoCodec) -> GUID {
+    match codec {
+        VideoCodec::H264 => NV_ENC_CODEC_H264_GUID,
+        VideoCodec::H265 => NV_ENC_CODEC_HEVC_GUID,
+        VideoCodec::Av1 => NV_ENC_CODEC_AV1_GUID,
+    }
+}
+
+/// 查询会话在指定 codec 上声明的最高 level
+///
+/// 返回值与 [`crate::encode::profile_level`] 同域，可直接比较。
+pub(crate) fn query_level_max(
+    driver: NvencDriver,
+    encoder: &EncoderHandle,
+    codec: VideoCodec,
+) -> Result<u32, String> {
+    let get_caps = nvfn!(driver, nvEncGetEncodeCaps);
+    let mut caps_param = NV_ENC_CAPS_PARAM {
+        version: NV_ENC_CAPS_PARAM_VER,
+        capsToQuery: NV_ENC_CAPS::NV_ENC_CAPS_LEVEL_MAX,
+        ..Default::default()
+    };
+    let mut value: std::os::raw::c_int = 0;
+    unsafe {
+        // SAFETY: encoder 为已打开的会话句柄且调用期间存活；caps_param 完整初始化
+        // （version 与枚举字段合法，reserved 保持零值）；value 为合法 c_int 出参槽位
+        let res = get_caps(
+            encoder.as_raw(),
+            codec_guid(codec),
+            &mut caps_param,
+            &mut value,
+        );
+        if res != NVENCSTATUS::NV_ENC_SUCCESS {
+            return Err(format!(
+                "nvEncGetEncodeCaps(LEVEL_MAX, {codec:?}) failed: {res:?}"
+            ));
+        }
+    }
+    if value <= 0 {
+        return Err(format!("NVENC 对 {codec:?} 返回无效的 LEVEL_MAX: {value}"));
+    }
+    Ok(value as u32)
+}
+
 /// 编码配置的总装配：核验 `input_format` 在驱动标称支持之列（不支持即 fail-closed
 /// 报错并附支持列表，禁静默妥协）→ 取 P4 超低延迟预设 → 定制 CBR（无 B 帧、无限
 /// GOP、按 codec 的 minQP/AQ、VBV=单帧比特、BT.709 VUI、Intra-Refresh 周期）→
@@ -178,10 +223,11 @@ pub(super) fn build_encoder_config(
     let (fps, bitrate) = (profile.fps() as u32, profile.bitrate() as u32);
 
     // 1. 查询输入格式支持，确保驱动接受所请求的输入布局（生产是 NV12，采集侧已完成 CSC）
-    let (codec_guid, profile_guid) = match codec {
-        VideoCodec::H264 => (NV_ENC_CODEC_H264_GUID, NV_ENC_H264_PROFILE_HIGH_GUID),
-        VideoCodec::H265 => (NV_ENC_CODEC_HEVC_GUID, NV_ENC_HEVC_PROFILE_MAIN_GUID),
-        VideoCodec::Av1 => (NV_ENC_CODEC_AV1_GUID, NV_ENC_AV1_PROFILE_MAIN_GUID),
+    let codec_guid = codec_guid(codec);
+    let profile_guid = match codec {
+        VideoCodec::H264 => NV_ENC_H264_PROFILE_HIGH_GUID,
+        VideoCodec::H265 => NV_ENC_HEVC_PROFILE_MAIN_GUID,
+        VideoCodec::Av1 => NV_ENC_AV1_PROFILE_MAIN_GUID,
     };
 
     let get_format_count = nvfn!(driver, nvEncGetInputFormatCount);

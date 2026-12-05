@@ -176,24 +176,90 @@ pub struct TierRequest {
     pub bpp: f32,
 }
 
+/// 帧容量不可行时的统一错误文本
+fn level_capacity_error(
+    codec: VideoCodec,
+    width: usize,
+    height: usize,
+    required_level: u32,
+    max_level: u32,
+) -> String {
+    format!(
+        "{codec} 档位 {width}x{height} 在 1fps 下仍需 level {required_level}，超过编码器上限 {max_level}"
+    )
+}
+
 impl TierRequest {
-    /// 派生生效档位：分辨率先过 [`StreamingProfile::sanitize_dimensions`]（缩入包络、
-    /// 偶对齐），bpp 钳到 `[MIN_BPP, MAX_BPP]` 并舍入到百分位（NaN/Inf 兜底为下限），
-    /// 帧率再过 level 预算压一道，码率按最终几何、bpp 与 codec 现算——产出即合法档位，
-    /// 无失败路径
-    pub fn derive(self, codec: VideoCodec) -> StreamingProfile {
-        let (w, h, f) = StreamingProfile::sanitize_dimensions(self.width, self.height, self.fps);
+    /// 派生生效档位并压进编码器最高 level
+    ///
+    /// 几何与 bpp 的合法化见 [`StreamingProfile::sanitize_dimensions`] 与 [`clamp_bpp`]；
+    /// 帧率先过公共预算，再按 `max_level` 压到可容纳的最大值并重算码率。1fps 仍装不下
+    /// 说明尺寸/码率本身不可行，返回错误由调用方 fail-closed。
+    ///
+    /// `max_level` 与 [`profile_level`] 同域。
+    pub fn derive(self, codec: VideoCodec, max_level: u32) -> Result<StreamingProfile, String> {
+        let (w, h, requested_fps) =
+            StreamingProfile::sanitize_dimensions(self.width, self.height, self.fps);
         let bpp = clamp_bpp(self.bpp);
-        // 预算按实际 bpp 压帧率；包络内的合法输入必然有解，None 只是防御兜底
-        let f = clamp_framerate_to_level_budget(w, h, f, bpp, codec).unwrap_or(1);
-        let bitrate = calculate_dynamic_bitrate(w, h, f, bpp, codec);
-        StreamingProfile {
+        let budgeted = clamp_framerate_to_level_budget(w, h, requested_fps, bpp, codec)
+            .ok_or_else(|| {
+                level_capacity_error(
+                    codec,
+                    w,
+                    h,
+                    profile_level(
+                        codec,
+                        w,
+                        h,
+                        1,
+                        (calculate_dynamic_bitrate(w, h, 1, bpp, codec) / 1000) as u32,
+                    ),
+                    max_level,
+                )
+            })?;
+        let fps = clamp_framerate_to_level(codec, w, h, budgeted, bpp, max_level)?;
+        let bitrate = calculate_dynamic_bitrate(w, h, fps, bpp, codec);
+        Ok(StreamingProfile {
             width: w,
             height: h,
-            fps: f,
+            fps,
             bitrate,
-        }
+        })
     }
+}
+
+/// 把帧率压到编码器最高 level 可容纳的范围内
+///
+/// 1fps 仍超出上限说明尺寸/码率本身不可行；否则 level 对帧率单调不减，逐级下降取
+/// 首个满足项，压帧时与公共预算一致取整到 10 的倍数。
+fn clamp_framerate_to_level(
+    codec: VideoCodec,
+    width: usize,
+    height: usize,
+    fps: usize,
+    bpp: f32,
+    max_level: u32,
+) -> Result<usize, String> {
+    let level_at = |fps: usize| {
+        let kbps = (calculate_dynamic_bitrate(width, height, fps, bpp, codec) / 1000) as u32;
+        profile_level(codec, width, height, fps, kbps)
+    };
+
+    let minimum = level_at(1);
+    if minimum > max_level {
+        return Err(level_capacity_error(
+            codec, width, height, minimum, max_level,
+        ));
+    }
+
+    let mut fitting = fps;
+    while fitting > 1 && level_at(fitting) > max_level {
+        fitting -= 1;
+    }
+    if fitting < fps && fitting >= 10 {
+        fitting = (fitting / 10) * 10;
+    }
+    Ok(fitting)
 }
 
 /// 内容驱动档位的**包络上界**，同时是**会话的规格上界**
@@ -598,6 +664,22 @@ mod tests {
         StreamingProfile::new(w, h, fps, 4_000_000)
     }
 
+    /// 各 codec 的规范顶格：只测公共预算与码率模型时用它做上限
+    fn level_ceiling(codec: VideoCodec) -> u32 {
+        match codec {
+            VideoCodec::H264 => 62,
+            VideoCodec::H265 => 186,
+            VideoCodec::Av1 => 19,
+        }
+    }
+
+    /// 无设备上限干扰的派生；包络内输入必须可解
+    fn derive(request: TierRequest, codec: VideoCodec) -> StreamingProfile {
+        request
+            .derive(codec, level_ceiling(codec))
+            .expect("包络内输入必须可解")
+    }
+
     /// 显示几何按后端**输入**要求的并集向上取整：宽 %4、高 %2
     ///
     /// 回归目标：854×480 原样交给 NVENC 时按 `pitch = width` 登记，854 不是 4 的倍数，
@@ -638,13 +720,15 @@ mod tests {
         assert_eq!(clamp_bpp(0.5), MAX_BPP);
         assert_eq!(clamp_bpp(0.126), 0.13);
         // 定档请求走同一钳位：越界的 bpp 不会把档位码率推到区间外
-        let p = TierRequest {
-            width: 1920,
-            height: 1080,
-            fps: 180,
-            bpp: 0.5,
-        }
-        .derive(VideoCodec::H264);
+        let p = derive(
+            TierRequest {
+                width: 1920,
+                height: 1080,
+                fps: 180,
+                bpp: 0.5,
+            },
+            VideoCodec::H264,
+        );
         assert_eq!(
             p.bitrate(),
             calculate_dynamic_bitrate(1920, 1080, 180, MAX_BPP, VideoCodec::H264)
@@ -820,32 +904,36 @@ mod tests {
             fps: 60,
             bpp: 0.2,
         };
-        let h264 = request.derive(VideoCodec::H264);
-        let h265 = request.derive(VideoCodec::H265);
+        let h264 = derive(request, VideoCodec::H264);
+        let h265 = derive(request, VideoCodec::H265);
         assert!(
             h265.bitrate() < h264.bitrate(),
             "换 H265 后码率必须重算下降"
         );
 
         // 超大内容等比缩入 4K 包络；240fps 触 MaxMBPS 预算后取整到 120
-        let huge = TierRequest {
-            width: 7680,
-            height: 4320,
-            fps: 300,
-            bpp: MIN_BPP,
-        }
-        .derive(VideoCodec::H264);
+        let huge = derive(
+            TierRequest {
+                width: 7680,
+                height: 4320,
+                fps: 300,
+                bpp: MIN_BPP,
+            },
+            VideoCodec::H264,
+        );
         assert_eq!((huge.width(), huge.height()), (MAX_WIDTH, MAX_HEIGHT));
         assert_eq!(huge.fps(), 120, "4K 预算压到 120");
 
         // bpp 越界钳到上限，码率按钳后值现算
-        let clamped = TierRequest {
-            width: 1920,
-            height: 1080,
-            fps: 180,
-            bpp: 0.5,
-        }
-        .derive(VideoCodec::H264);
+        let clamped = derive(
+            TierRequest {
+                width: 1920,
+                height: 1080,
+                fps: 180,
+                bpp: 0.5,
+            },
+            VideoCodec::H264,
+        );
         assert_eq!(
             clamped.bitrate(),
             calculate_dynamic_bitrate(1920, 1080, 180, MAX_BPP, VideoCodec::H264)
@@ -856,25 +944,29 @@ mod tests {
     #[test]
     fn test_level_budget_lowers_framerate_at_envelope() {
         // 4K120 恰好装进 Level 6.0：MaxMBPS 3,888,000 ≤ 4,177,920
-        let p120 = TierRequest {
-            width: 3840,
-            height: 2160,
-            fps: 120,
-            bpp: MAX_BPP,
-        }
-        .derive(VideoCodec::H264);
+        let p120 = derive(
+            TierRequest {
+                width: 3840,
+                height: 2160,
+                fps: 120,
+                bpp: MAX_BPP,
+            },
+            VideoCodec::H264,
+        );
         assert_eq!(p120.fps(), 120);
         assert_eq!((p120.width(), p120.height()), (3840, 2160));
 
         // 4K144 / 4K240 无 level 可覆盖：压到 120（MaxMBPS 上限 128.9，触顶取整到 10）
         for requested in [144, 240] {
-            let p = TierRequest {
-                width: 3840,
-                height: 2160,
-                fps: requested,
-                bpp: MAX_BPP,
-            }
-            .derive(VideoCodec::H264);
+            let p = derive(
+                TierRequest {
+                    width: 3840,
+                    height: 2160,
+                    fps: requested,
+                    bpp: MAX_BPP,
+                },
+                VideoCodec::H264,
+            );
             assert_eq!(p.fps(), 120, "4K{requested} 必须压到 120");
             assert_eq!(
                 (p.width(), p.height()),
@@ -897,6 +989,80 @@ mod tests {
         assert_eq!(
             clamp_framerate_to_level_budget(1920, 1080, 240, MAX_BPP, VideoCodec::H264),
             Some(240)
+        );
+    }
+
+    /// 编码器上限：尺寸装得下就只压帧率，压完 level 必须回到上限内
+    #[test]
+    fn test_derive_clamps_framerate() {
+        let request = TierRequest {
+            width: 3840,
+            height: 2160,
+            fps: 120,
+            bpp: MAX_BPP,
+        };
+
+        // 4K 帧本身在 5.1 的 MaxFS 内；120fps 的宏块率装不下 → 压到 30
+        let p = request
+            .derive(VideoCodec::H264, 51)
+            .expect("4K 帧在 5.1 的帧容量内，必须可解");
+        assert_eq!(p.fps(), 30);
+        assert_eq!(
+            profile_level(
+                VideoCodec::H264,
+                p.width(),
+                p.height(),
+                p.fps(),
+                (p.bitrate() / 1000) as u32,
+            ),
+            51,
+            "压帧后的码流 level 必须不高于编码器上限"
+        );
+        assert_eq!(
+            p.bitrate(),
+            calculate_dynamic_bitrate(3840, 2160, 30, MAX_BPP, VideoCodec::H264),
+            "码率必须按压后的帧率重算"
+        );
+
+        // 软编上限 5.2：4K120 的宏块率上限是 64fps，档位取整到 60
+        let p = request
+            .derive(VideoCodec::H264, 52)
+            .expect("4K 帧在 5.2 的帧容量内");
+        assert_eq!(p.fps(), 60);
+    }
+
+    /// 编码器上限：尺寸本身装不下时 fail-closed，装得下则只压帧率
+    #[test]
+    fn test_derive_rejects_oversized_frame() {
+        let request = TierRequest {
+            width: 3840,
+            height: 2160,
+            fps: 60,
+            bpp: MIN_BPP,
+        };
+        assert!(
+            request.derive(VideoCodec::H264, 42).is_err(),
+            "4K 帧的宏块数超出 4.2 的 MaxFS，必须失败"
+        );
+        let fitted = request
+            .derive(VideoCodec::H264, 51)
+            .expect("5.1 的帧容量可容纳 4K");
+        assert_eq!(fitted.fps(), 30, "帧容量够时只压帧率，不失败");
+    }
+
+    /// 上限高于内容所需时不改动档位，上限数值本身不得影响派生结果
+    #[test]
+    fn test_derive_keeps_fitting_tier() {
+        let request = TierRequest {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bpp: 0.2,
+        };
+        assert_eq!(
+            request.derive(VideoCodec::H264, 62).unwrap(),
+            request.derive(VideoCodec::H264, 42).unwrap(),
+            "上限高于内容所需时档位不因上限数值不同而漂移"
         );
     }
 

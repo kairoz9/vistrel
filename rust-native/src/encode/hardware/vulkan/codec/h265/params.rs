@@ -123,6 +123,28 @@ pub(in crate::encode::hardware::vulkan) fn level_to_vk(
     }
 }
 
+/// `StdVideoH265LevelIdc` 枚举 → 码流 `general_level_idc`（与 [`level_to_vk`] 互逆）
+///
+/// 未知枚举返回 `None`。
+pub(in crate::encode::hardware::vulkan) fn level_from_vk(vk: u32) -> Option<u32> {
+    match vk {
+        0 => Some(30),
+        1 => Some(60),
+        2 => Some(63),
+        3 => Some(90),
+        4 => Some(93),
+        5 => Some(120),
+        6 => Some(123),
+        7 => Some(150),
+        8 => Some(153),
+        9 => Some(156),
+        10 => Some(180),
+        11 => Some(183),
+        12 => Some(186),
+        _ => None,
+    }
+}
+
 /// profile / tier / level
 ///
 /// `general_level_idc` 是 level × 30 的语法值；枚举转换见 [`level_to_vk`]。

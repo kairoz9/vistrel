@@ -26,6 +26,9 @@ pub struct BackendCapability {
     /// 显卡设备名（NVENC=CUDA 设备名，Vulkan Video=Vulkan 物理设备名）；
     /// 空串表示未知，软编不产出本结构
     pub gpu_name: String,
+    /// 各 codec 的最高 level（与 [`crate::encode::profile_level`] 同域）；
+    /// 查不到上限的 codec 不进入清单
+    pub max_levels: Vec<(VideoCodec, u32)>,
 }
 
 impl BackendCapability {
@@ -37,6 +40,39 @@ impl BackendCapability {
             "codecs": self.supported_codecs.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
             "gpu": self.gpu_name,
         })
+    }
+
+    /// 该后端对指定 codec 声明的最高 level
+    pub(crate) fn max_level(&self, codec: VideoCodec) -> Option<u32> {
+        self.max_levels
+            .iter()
+            .find_map(|(supported, level)| (*supported == codec).then_some(*level))
+    }
+}
+
+/// 目标后端对某 codec 声明的最高 level（与 [`crate::encode::profile_level`] 同域）
+///
+/// 软编固定 5.2（OpenH264 上限）；硬件必须能从探测清单取到对应 codec 的上限，
+/// 缺失即报错。
+pub(crate) fn level_limit(kind: EncodeBackendKind, codec: VideoCodec) -> Result<u32, String> {
+    #[cfg(test)]
+    if let Some(level) = test_level_limit(kind, codec) {
+        return Ok(level);
+    }
+    match kind {
+        EncodeBackendKind::Software => (codec == VideoCodec::H264)
+            .then_some(52)
+            .ok_or_else(|| format!("软编不支持 {codec:?}")),
+        EncodeBackendKind::Nvenc | EncodeBackendKind::VulkanVideo => {
+            let backends =
+                hardware_backends().ok_or_else(|| "本机硬件编码能力快照尚未建立".to_string())?;
+            let caps = backends
+                .iter()
+                .find(|cap| cap.backend_type == kind)
+                .ok_or_else(|| format!("探测清单中没有 {kind:?}"))?;
+            caps.max_level(codec)
+                .ok_or_else(|| format!("{kind:?} 未声明 {codec:?} 的最高 level"))
+        }
     }
 }
 
@@ -146,15 +182,26 @@ fn probe_nvenc_internal() -> Option<BackendCapability> {
     }
     guids.truncate(fetched_count as usize);
 
+    // 探测期句柄已打开，LEVEL_MAX 每个 codec 只查一次；查不到上限的 codec 不进入可行域
     let mut supported_codecs = Vec::new();
-    if guids.contains(&nvenc::ffi::NV_ENC_CODEC_AV1_GUID) {
-        supported_codecs.push(VideoCodec::Av1);
-    }
-    if guids.contains(&nvenc::ffi::NV_ENC_CODEC_HEVC_GUID) {
-        supported_codecs.push(VideoCodec::H265);
-    }
-    if guids.contains(&nvenc::ffi::NV_ENC_CODEC_H264_GUID) {
-        supported_codecs.push(VideoCodec::H264);
+    let mut max_levels = Vec::new();
+    for (codec, guid) in [
+        (VideoCodec::Av1, nvenc::ffi::NV_ENC_CODEC_AV1_GUID),
+        (VideoCodec::H265, nvenc::ffi::NV_ENC_CODEC_HEVC_GUID),
+        (VideoCodec::H264, nvenc::ffi::NV_ENC_CODEC_H264_GUID),
+    ] {
+        if !guids.contains(&guid) {
+            continue;
+        }
+        match nvenc::session_params::query_level_max(nvenc_driver, &encoder, codec) {
+            Ok(level) => {
+                supported_codecs.push(codec);
+                max_levels.push((codec, level));
+            }
+            Err(e) => {
+                log::error!("NVENC {codec:?} 的 LEVEL_MAX 查询失败，不提供该 codec: {e}");
+            }
+        }
     }
 
     if supported_codecs.is_empty() {
@@ -165,6 +212,7 @@ fn probe_nvenc_internal() -> Option<BackendCapability> {
         backend_type: EncodeBackendKind::Nvenc,
         supported_codecs,
         gpu_name,
+        max_levels,
     })
 }
 
@@ -180,9 +228,18 @@ fn probe_vulkan_video_internal() -> Option<BackendCapability> {
     // 逐个 codec 查真实编码能力：能建会话的参数都从这份探测结果派生
     // 顺序与 NVENC 探测一致：压缩效率从高到低
     let mut codecs = Vec::new();
+    let mut max_levels = Vec::new();
     for codec in [VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264] {
         match vulkan::probe_codec(&ctx, codec) {
-            Ok(_) => codecs.push(codec),
+            Ok(caps) => match caps.max_level_syntax() {
+                Some(level) => {
+                    codecs.push(codec);
+                    max_levels.push((codec, level));
+                }
+                None => log::error!(
+                    "Vulkan {codec:?} 的驱动 max level 无法换算到语法域，不提供该 codec"
+                ),
+            },
             Err(e) => log::debug!("{codec:?} 编码能力探测失败: {}", e),
         }
     }
@@ -203,6 +260,7 @@ fn probe_vulkan_video_internal() -> Option<BackendCapability> {
         backend_type: EncodeBackendKind::VulkanVideo,
         supported_codecs: codecs,
         gpu_name: ctx.device_name(),
+        max_levels,
     })
 }
 
@@ -248,6 +306,30 @@ pub fn hardware_backends() -> Option<Arc<[BackendCapability]>> {
     }
 }
 
+// 测试专用：当前线程的后端能力，仅供 `level_limit` 查询
+#[cfg(test)]
+std::thread_local! {
+    static TEST_LEVEL_CAPS: std::cell::RefCell<Option<Vec<BackendCapability>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 测试专用：在当前线程发布后端能力，不污染全局探测快照
+#[cfg(test)]
+pub(crate) fn install_test_level_caps(backends: Vec<BackendCapability>) {
+    TEST_LEVEL_CAPS.with(|caps| *caps.borrow_mut() = Some(backends));
+}
+
+#[cfg(test)]
+fn test_level_limit(kind: EncodeBackendKind, codec: VideoCodec) -> Option<u32> {
+    TEST_LEVEL_CAPS.with(|caps| {
+        caps.borrow()
+            .as_ref()?
+            .iter()
+            .find(|cap| cap.backend_type == kind)?
+            .max_level(codec)
+    })
+}
+
 /// 快照是否已建立
 ///
 /// 区分「尚未探测」与「探测过、确实没有」——两者对 [`hardware_caps`] 都是 `None`，
@@ -281,6 +363,7 @@ fn software_entry() -> serde_json::Value {
         backend_type: EncodeBackendKind::Software,
         supported_codecs: vec![VideoCodec::H264],
         gpu_name: String::new(),
+        max_levels: vec![(VideoCodec::H264, 52)],
     }
     .to_wire_json()
 }
@@ -399,6 +482,7 @@ mod tests {
             backend_type: EncodeBackendKind::Nvenc,
             supported_codecs: vec![VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1],
             gpu_name: "NVIDIA GeForce RTX 5060".to_string(),
+            max_levels: vec![(VideoCodec::H264, 62)],
         };
         assert_eq!(
             nvenc.to_wire_json(),
@@ -413,6 +497,7 @@ mod tests {
             backend_type: EncodeBackendKind::VulkanVideo,
             supported_codecs: vec![VideoCodec::H264],
             gpu_name: "AMD Radeon".to_string(),
+            max_levels: vec![(VideoCodec::H264, 52)],
         };
         assert_eq!(
             vulkan.to_wire_json(),
@@ -428,6 +513,7 @@ mod tests {
             backend_type: EncodeBackendKind::Nvenc,
             supported_codecs: vec![VideoCodec::H264],
             gpu_name: String::new(),
+            max_levels: Vec::new(),
         };
         assert_eq!(
             anonymous.to_wire_json(),

@@ -446,6 +446,15 @@ pub(crate) mod test_support {
         Other,
     }
 
+    /// 假 Actor 的派生上限：取各 codec 规范顶格，测试只验证会话流程与几何
+    pub(crate) fn level_ceiling(codec: VideoCodec) -> u32 {
+        match codec {
+            VideoCodec::H264 => 62,
+            VideoCodec::H265 => 186,
+            VideoCodec::Av1 => 19,
+        }
+    }
+
     /// 造一个引擎，并配一个**假编码线程**
     ///
     /// `handle_offer` 要等 `PrepareEncoder` 的 ACK，没有应答者就会走满 5s 超时，
@@ -468,7 +477,9 @@ pub(crate) mod test_support {
                         } else {
                             // 假 Actor 无会话常量可依：派生 codec 占位取 H264，
                             // 断言只看几何；真实行为由 encode/actor.rs 的用例覆盖
-                            let profile = request.derive(VideoCodec::H264);
+                            let profile = request
+                                .derive(VideoCodec::H264, level_ceiling(VideoCodec::H264))
+                                .expect("测试档位必须可解");
                             reply.send(Ok(profile))
                         };
                         Rec::Retier
@@ -480,7 +491,9 @@ pub(crate) mod test_support {
                         reply,
                         ..
                     } => {
-                        let profile = request.derive(codec);
+                        let profile = request
+                            .derive(codec, level_ceiling(codec))
+                            .expect("测试档位必须可解");
                         let _ = reply.send(Ok((profile, codec, EncodeBackendKind::Software)));
                         Rec::Prepare(request, preferred_backend)
                     }
@@ -536,7 +549,7 @@ a=rtpmap:102 H264/90000\r\n";
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{Rec, make_test_engine, make_test_offer};
+    use super::test_support::{Rec, level_ceiling, make_test_engine, make_test_offer};
     use super::*;
     use crate::encode::control::{ControlCommand, ControlSender};
     use crate::encode::encoder::EncodeBackendKind;
@@ -636,7 +649,9 @@ mod tests {
                     } => {
                         let _ = entry_tx.send(());
                         let _ = release_rx.recv();
-                        let profile = request.derive(codec);
+                        let profile = request
+                            .derive(codec, level_ceiling(codec))
+                            .expect("测试档位必须可解");
                         let _ = reply.send(Ok((profile, codec, EncodeBackendKind::Software)));
                     }
                     ControlCommand::Shutdown => break,
@@ -697,6 +712,7 @@ mod tests {
             backend_type: EncodeBackendKind::Nvenc,
             supported_codecs: vec![VideoCodec::Av1, VideoCodec::H264],
             gpu_name: String::new(),
+            max_levels: vec![(VideoCodec::Av1, 19), (VideoCodec::H264, 62)],
         };
 
         // 硬件路径（offer 提供 AV1 且硬件支持 → auto 首选 AV1）：请求按内容档位生效
@@ -772,6 +788,11 @@ mod tests {
             backend_type: EncodeBackendKind::Nvenc,
             supported_codecs: vec![VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264],
             gpu_name: String::new(),
+            max_levels: vec![
+                (VideoCodec::Av1, 19),
+                (VideoCodec::H265, 186),
+                (VideoCodec::H264, 62),
+            ],
         };
         let h264_only_probe = BackendCapability {
             supported_codecs: vec![VideoCodec::H264],

@@ -120,6 +120,17 @@ impl CodecCaps {
         self.specific.max_level()
     }
 
+    /// 驱动声明的最高 level，换算回码流语法域（与 [`crate::encode::profile_level`] 同域）
+    ///
+    /// 未知枚举返回 `None`，探测端据此不提供该 codec。
+    pub(in crate::encode::hardware) fn max_level_syntax(&self) -> Option<u32> {
+        match &self.specific {
+            CodecSpecific::H264(caps) => super::h264::level_from_vk(caps.max_level_idc),
+            CodecSpecific::H265(caps) => super::h265::level_from_vk(caps.max_level_idc),
+            CodecSpecific::Av1(caps) => Some(caps.max_level),
+        }
+    }
+
     /// 建会话前的准入校验：不满足就 fail-closed
     ///
     /// 校验 CBR、`BITSTREAM_BYTES_WRITTEN`、DPB/参考帧，再交给 codec 专属能力校验
