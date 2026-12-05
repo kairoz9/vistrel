@@ -124,7 +124,8 @@ impl SoftwareBackend {
             .bitrate(BitRate::from_bps(profile.bitrate() as u32))
             .max_frame_rate(FrameRate::from_hz(profile.fps() as f32))
             .rate_control_mode(RateControlMode::Bitrate)
-            .intra_frame_period(IntraFramePeriod::from_num_frames(profile.fps() as u32))
+            // 与硬编一致不设周期 IDR；关键帧由首帧、重建、显式请求与场景切换触发
+            .intra_frame_period(IntraFramePeriod::auto())
             .level(openh264_level(width, height, profile.fps(), ceiling_bps))
             // 软编是「没有硬件编码器」的兜底路径，CPU 预算优先于码率：
             // Low 把宏块模式决策的代价从 SATD 换成 SAD、帧内细分改用方差启发式，
@@ -693,6 +694,28 @@ mod tests {
 
         let (nalu, _) = enc.encode_nv12(&dummy).expect("改码率后仍应能编码");
         assert!(!nalu.is_empty(), "改码率后编码产物不应为空");
+    }
+
+    /// 首帧之外不得出现周期 IDR
+    #[test]
+    fn test_no_periodic_idr_without_force() {
+        if !init_api_for_tests() {
+            eprintln!("跳过：openh264 测试库不可用");
+            return;
+        }
+        let (w, h, fps) = (640usize, 360usize, 60usize);
+        let profile = StreamingProfile::new(w, h, fps, 2_000_000);
+        let mut enc = SoftwareBackend::new(profile, crate::encode::VideoCodec::H264)
+            .expect("Should create encoder");
+        let dummy = vec![128u8; w * h * 3 / 2];
+
+        let (_, first_is_key) = enc.encode_nv12(&dummy).expect("首帧编码应成功");
+        assert!(first_is_key, "首帧必须是 IDR");
+
+        for frame in 1..=fps + 5 {
+            let (_, is_key) = enc.encode_nv12(&dummy).expect("后续帧编码应成功");
+            assert!(!is_key, "第 {frame} 帧不得出现周期 IDR");
+        }
     }
 
     /// SSSE3 拆分必须与标量回退逐字节一致，含不足 16 字节的尾部
