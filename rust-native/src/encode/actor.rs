@@ -450,29 +450,36 @@ impl EncoderActor {
         // 在位后端仍是首选候选时只重配不重建（省一次设备上下文构建）
         let preferred = candidates[0];
         // 目标即软编时请求先顶格（几何钳 + codec 钳 H264）：重配与重建两条路吃同一份钳制
-        let (request, codec) = Self::clamp_for(preferred, request, codec);
-        let profile = request.derive(codec);
+        let (preferred_request, preferred_codec) = Self::clamp_for(preferred, request, codec);
+        let preferred_profile = Self::derive_for(preferred, preferred_request, preferred_codec);
         let before_width = self.profile.width();
         let before_height = self.profile.height();
         let before_codec = self.codec;
-        if self.current_backend() == Some(preferred)
-            && let Some(encoder) = self.encoder.as_mut()
-        {
-            match encoder.reconfigure(profile, codec) {
-                Ok(fresh_blocks) => {
-                    self.attach(fresh_blocks);
-                    self.profile = profile;
-                    self.adopt_codec(codec);
-                    // 同实例重配只保留槽位；几何或 codec 变化会让旧导入失效
-                    if before_width != profile.width()
-                        || before_height != profile.height()
-                        || before_codec != codec
-                    {
-                        self.invalidate_binding();
+        if self.current_backend() == Some(preferred) {
+            match preferred_profile {
+                Ok(profile) => {
+                    if let Some(encoder) = self.encoder.as_mut() {
+                        match encoder.reconfigure(profile, preferred_codec) {
+                            Ok(fresh_blocks) => {
+                                self.attach(fresh_blocks);
+                                self.profile = profile;
+                                self.adopt_codec(preferred_codec);
+                                // 同实例重配只保留槽位；几何或 codec 变化会让旧导入失效
+                                if before_width != profile.width()
+                                    || before_height != profile.height()
+                                    || before_codec != preferred_codec
+                                {
+                                    self.invalidate_binding();
+                                }
+                                return Ok(self.finish_prepare());
+                            }
+                            Err(e) => log::warn!("编码器重配被拒，按候选列表重建: {}", e),
+                        }
                     }
-                    return Ok(self.finish_prepare());
                 }
-                Err(e) => log::warn!("编码器重配被拒，按候选列表重建: {}", e),
+                Err(e) => {
+                    log::warn!("首选后端 {preferred:?} 的档位不可行，按候选列表重建: {e}")
+                }
             }
         }
 
@@ -481,7 +488,14 @@ impl EncoderActor {
         let mut last_error = ControlStatus::EncoderUnavailable;
         for candidate in candidates {
             let (candidate_request, candidate_codec) = Self::clamp_for(candidate, request, codec);
-            let code = self.rebuild_encoder(candidate_request, candidate_codec, candidate);
+            let profile = match Self::derive_for(candidate, candidate_request, candidate_codec) {
+                Ok(profile) => profile,
+                Err(e) => {
+                    log::warn!("候选 {candidate:?} 的档位不可行，跳过: {e}");
+                    continue;
+                }
+            };
+            let code = self.rebuild_encoder(profile, candidate_codec, candidate);
             if code == ControlStatus::Ok {
                 return Ok(self.finish_prepare());
             }
@@ -490,6 +504,16 @@ impl EncoderActor {
         }
         log::error!("协商落账失败：候选后端全部创建失败（{last_error:?}）");
         Err(last_error)
+    }
+
+    /// 按目标后端最高 level 派生档位；上限缺失或尺寸无解都直接失败
+    fn derive_for(
+        target: EncodeBackendKind,
+        request: TierRequest,
+        codec: VideoCodec,
+    ) -> Result<StreamingProfile, String> {
+        let max_level = crate::encode::hardware::level_limit(target, codec)?;
+        request.derive(codec, max_level)
     }
 
     /// 建成后收尾：码率复位并读取实际生效的身份
@@ -540,11 +564,11 @@ impl EncoderActor {
 
     /// 重建编码器，销毁旧编码器的一切：CUcontext、已导入的显存槽位、当前 GOP
     ///
-    /// 目标即软编时 codec 钳 H264（软编只出 H264 码流），几何与帧率原样派生。
-    /// 单一职责：目标建不起来就整体失败（Actor 留在无编码器态）
+    /// `profile` 已由调用方按 level 上限派生；目标即软编时 codec 钳 H264。
+    /// 建不起来就整体失败，Actor 留在无编码器态。
     fn rebuild_encoder(
         &mut self,
-        request: TierRequest,
+        profile: StreamingProfile,
         codec: VideoCodec,
         target: EncodeBackendKind,
     ) -> ControlStatus {
@@ -559,7 +583,6 @@ impl EncoderActor {
         if target == EncodeBackendKind::Software {
             codec = VideoCodec::H264;
         }
-        let profile = request.derive(codec);
 
         // 必须先释放旧编码器
         self.encoder = None;
@@ -608,8 +631,20 @@ impl EncoderActor {
     }
 
     /// 应用定档请求，返回**实际生效**的档位或拒绝原因（codec 是会话常量，本命令不改写）
+    ///
+    /// 按在位后端最高 level 派生：尺寸无解或上限缺失均拒绝，可解则把帧率压进上限。
     fn retier(&mut self, request: TierRequest) -> Result<StreamingProfile, RetierError> {
-        let profile = request.derive(self.codec);
+        let Some(kind) = self.current_backend() else {
+            log::warn!("无在位编码器，档位变更按拒绝处理");
+            return Err(RetierError::Rejected);
+        };
+        let profile = match Self::derive_for(kind, request, self.codec) {
+            Ok(profile) => profile,
+            Err(e) => {
+                log::warn!("档位变更被拒：{e}");
+                return Err(RetierError::Rejected);
+            }
+        };
         let before_width = self.profile.width();
         let before_height = self.profile.height();
 
@@ -888,6 +923,20 @@ mod tests {
         })
     }
 
+    /// 在当前线程发布假后端能力：给 Actor 提供确定的 level 上限，不触碰真实驱动
+    fn install_fake_caps() {
+        crate::encode::hardware::install_test_level_caps(vec![crate::encode::BackendCapability {
+            backend_type: EncodeBackendKind::Nvenc,
+            supported_codecs: vec![VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1],
+            gpu_name: String::new(),
+            max_levels: vec![
+                (VideoCodec::H264, 62),
+                (VideoCodec::H265, 186),
+                (VideoCodec::Av1, 19),
+            ],
+        }]);
+    }
+
     /// 建一个测试 Actor：池由测试持有（与生产一致，Actor 只有弱引用）
     fn test_actor(
         inbox: Arc<FrameInbox>,
@@ -908,6 +957,7 @@ mod tests {
         output: Arc<FrameOutbox>,
         hardware_builder: Arc<HardwareBuilder>,
     ) -> (EncoderActor, Arc<FramePool>) {
+        install_fake_caps();
         let pool = FramePool::new();
         let actor = EncoderActor::new_with_hardware_builder(
             inbox,
@@ -1464,7 +1514,7 @@ mod tests {
         // 0. 协商落账建编码器（Actor 构造后没有编码器，必须先建再推帧）：
         //    720p 软编打底，同时装好帧池的堆块
         let request = tier(1280, 720, 60);
-        let profile = request.derive(VideoCodec::H264);
+        let profile = request.derive(VideoCodec::H264, 62).unwrap();
         let frame_bytes = host_bytes(&profile);
         let (ack0_tx, ack0_rx) = tokio::sync::oneshot::channel();
         assert!(
@@ -1576,7 +1626,7 @@ mod tests {
         //    等 `RateControl::set_bps` 把它改写成真正的跟随值
         let p720_15fps = tier(1280, 720, 15);
         assert!(
-            p720_15fps.derive(VideoCodec::H264).bitrate() < 10_000_000,
+            p720_15fps.derive(VideoCodec::H264, 62).unwrap().bitrate() < 10_000_000,
             "本用例前提：新档位上限低于 10M"
         );
         let _ = switch_profile(&mut actor, p720_15fps);
@@ -1697,6 +1747,7 @@ mod tests {
         import_ok: bool,
         fail_reconfigure: bool,
     ) -> (EncoderActor, Arc<FramePool>) {
+        install_fake_caps();
         let pool = FramePool::new();
         let actor = EncoderActor::new_with_hardware_builder(
             inbox,
@@ -1790,7 +1841,7 @@ mod tests {
 
         // 几何变化生效：窗口开启
         let request720 = tier(1280, 720, 60);
-        let p720 = request720.derive(VideoCodec::H264);
+        let p720 = request720.derive(VideoCodec::H264, 62).unwrap();
         assert_eq!(switch_profile(&mut actor, request720), Ok(p720));
         assert!(actor.rejecting_frames);
 
@@ -1867,7 +1918,7 @@ mod tests {
             (codec, backend),
             (VideoCodec::H265, EncodeBackendKind::Nvenc)
         );
-        assert_eq!(effective, p1080.derive(VideoCodec::H265));
+        assert_eq!(effective, p1080.derive(VideoCodec::H265, 186).unwrap());
         assert!(actor.rejecting_frames);
 
         inbox.push(vram_frame(&old, 3, 100));
@@ -1905,7 +1956,7 @@ mod tests {
             ControlStatus::Ok
         );
         let request720 = tier(1280, 720, 60);
-        let p720 = request720.derive(VideoCodec::H264);
+        let p720 = request720.derive(VideoCodec::H264, 62).unwrap();
         let _ = switch_profile(&mut actor, request720);
         assert!(actor.rejecting_frames);
 

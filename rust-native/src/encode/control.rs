@@ -495,7 +495,7 @@ mod tests {
             .expect("假 Actor 应答过，必须拿到值");
         assert_ne!(
             got,
-            request.derive(VideoCodec::H264),
+            request.derive(VideoCodec::H264, 62).unwrap(),
             "应答不得是请求值的回显"
         );
         assert_eq!(got, applied, "应答必须是 Actor 实际生效的档位");

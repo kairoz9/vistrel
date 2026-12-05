@@ -52,6 +52,34 @@ pub(in crate::encode::hardware::vulkan) fn level_to_vk(raw: u32) -> Result<u32, 
     }
 }
 
+/// `StdVideoH264LevelIdc` 枚举 → 码流语法 `level_idc`（与 [`level_to_vk`] 互逆）
+///
+/// 未知枚举返回 `None`。
+pub(in crate::encode::hardware::vulkan) fn level_from_vk(vk: u32) -> Option<u32> {
+    match vk {
+        0 => Some(10),
+        1 => Some(11),
+        2 => Some(12),
+        3 => Some(13),
+        4 => Some(20),
+        5 => Some(21),
+        6 => Some(22),
+        7 => Some(30),
+        8 => Some(31),
+        9 => Some(32),
+        10 => Some(40),
+        11 => Some(41),
+        12 => Some(42),
+        13 => Some(50),
+        14 => Some(51),
+        15 => Some(52),
+        16 => Some(60),
+        17 => Some(61),
+        18 => Some(62),
+        _ => None,
+    }
+}
+
 /// 序列参数集的 VUI：只声明色彩空间，不声明时序与 HRD
 ///
 /// **为什么必须有**：CSC 输出的是 BT.709 + Limited Range，而 VUI 是码流里唯一

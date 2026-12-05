@@ -164,7 +164,7 @@ pub const NV_ENC_AV1_PROFILE_MAIN_GUID: GUID = GUID {
 // 括号里的版本号逐条对照 `nvEncodeAPI.h`，换 SDK 时必须重新核对，否则驱动会返回
 // `NV_ENC_ERR_INVALID_VERSION` 或直接拒绝结构体。
 //
-// 只写当前用到的 11 个：新增结构体时按头文件补。
+// 只写当前用到的 12 个：新增结构体时按头文件补。
 
 const fn struct_version(ver: u32) -> u32 {
     NVENCAPI_VERSION | (ver << 16) | (0x7 << 28)
@@ -174,6 +174,8 @@ const fn struct_version(ver: u32) -> u32 {
 pub const NV_ENCODE_API_FUNCTION_LIST_VER: u32 = struct_version(2);
 /// `NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER`
 pub const NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER: u32 = struct_version(1);
+/// `NV_ENC_CAPS_PARAM_VER`
+pub const NV_ENC_CAPS_PARAM_VER: u32 = struct_version(1);
 /// `NV_ENC_CREATE_BITSTREAM_BUFFER_VER`
 pub const NV_ENC_CREATE_BITSTREAM_BUFFER_VER: u32 = struct_version(1);
 /// `NV_ENC_REGISTER_RESOURCE_VER`

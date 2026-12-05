@@ -424,5 +424,10 @@ mod tests {
             level_to_vk(VideoCodec::H264, 43).is_err(),
             "非法语法值必须拒绝"
         );
+
+        // 逆映射把探测到的驱动上限还原成语法域，供定档钳制直接比较
+        assert_eq!(self::h264::level_from_vk(12), Some(42));
+        assert_eq!(self::h265::level_from_vk(6), Some(123));
+        assert_eq!(self::h264::level_from_vk(99), None);
     }
 }
