@@ -5,7 +5,7 @@ use std::thread;
 use bytes::Bytes;
 use openh264::OpenH264API;
 use openh264::encoder::{
-    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Level,
+    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Level, QpRange,
     RateControlMode,
 };
 use openh264::formats::YUVSource;
@@ -28,10 +28,7 @@ use crate::encode::{
 /// 游戏侧进程内不变，OnceLock 保留首个注入值；值为解压后的最终库路径。
 static OPENH264_LIB_PATH: OnceLock<PathBuf> = OnceLock::new();
 
-/// 注入库路径；重复注入幂等保留首个。接受两种形态：
-/// - 缓存命中的最终库路径：直接注入；
-/// - Cisco 官方 `.bz2` 归档路径（首启下载产物）：解压到同目录最终名 → 白名单预校验 →
-///   注入最终路径并清理归档。任一步失败删除产物且不注入，本 session 软编不可用（fail-soft）。
+/// 注入库路径；重复注入幂等。`.bz2` 先解压并白名单校验，失败删除产物且不注入。
 pub fn init_library(path: &str) {
     if path.is_empty() {
         return;
@@ -44,9 +41,7 @@ pub fn init_library(path: &str) {
     }
 }
 
-/// `.bz2` 归档安装：解压到同目录最终名（`libopenh264.so.bz2` → `libopenh264.so`），
-/// 随后 `from_blob_path` 白名单预校验——失败即删除产物，避免坏文件被缓存后
-/// 每次构造都失败。非 `.bz2` 输入视为已是最终库路径，原样返回。
+/// `.bz2` 归档安装：解压到最终名并做白名单校验，失败删除产物；非 `.bz2` 原样返回。
 fn install(path: &str) -> Result<PathBuf, String> {
     let source = PathBuf::from(path);
     if source.extension().and_then(|e| e.to_str()) != Some("bz2") {
@@ -68,10 +63,8 @@ fn install(path: &str) -> Result<PathBuf, String> {
     Ok(final_path)
 }
 
-/// 每次构造软编时现场 dlopen 并做 SHA-256 白名单校验：`from_blob_path` 只接受
-/// openh264-sys2 收录的 Cisco 官方 2.6.0 产物，损坏/被替换的库在此 fail-closed。
-/// dlopen + 全文件哈希约 10ms，编码器重建是低频事件，不缓存句柄还免掉
-/// unsafe 与跨编码器共享 `libloading::Library` 的生命周期问题。
+/// 每次构造现场 dlopen 并做 SHA-256 白名单校验；不缓存句柄，避免跨编码器共享
+/// `libloading::Library` 的生命周期问题。
 fn load_api() -> Result<OpenH264API, String> {
     let path = OPENH264_LIB_PATH
         .get()
@@ -79,17 +72,12 @@ fn load_api() -> Result<OpenH264API, String> {
     OpenH264API::from_blob_path(path).map_err(|e| format!("加载 openh264 库失败 ({path:?}): {e:?}"))
 }
 
-/// OpenH264 软编码后端：CPU 上的 H.264 实时编码（系统默认底座）
-///
-/// 每次构造现场 dlopen 并做 SHA-256 白名单校验，损坏/被替换的库 fail-closed；
-/// NV12 输入在内部拆 I420 三平面后编码，只拆分不换算色彩。实现体被编码线程
-/// 独占，终生不跨线程
+/// OpenH264 软编码后端（系统默认底座）；实现体被编码线程独占，终生不跨线程
 pub struct SoftwareBackend {
     encoder: Encoder,
     width: usize,
     height: usize,
-    /// 编码器当前的目标码率 (bps)。`WelsEncoderApplyBitRate` 只改目标不改上限，需要靠它判断
-    /// 本次是升还是降，从而决定两个 SetOption 的先后顺序。
+    /// 编码器当前目标码率 (bps)；用于判断本次升降，决定两个 SetOption 的先后
     applied_bitrate: u32,
     /// 编码器尚未初始化时收到的码率，等首帧编码完成后补发
     pending_bitrate: Option<u32>,
@@ -101,44 +89,71 @@ pub struct SoftwareBackend {
     benchmark_stages: BackendStageTimings,
 }
 
+/// OpenH264 2.6.0 的编译期线程上限（`MAX_THREADS_NUM`）；超出部分会被库静默钳掉
+const MAX_ENCODER_THREADS: usize = 4;
+
 impl SoftwareBackend {
-    /// 构造软编码器：直接接收 StreamingProfile 与 codec，由类型不变式担保尺寸与
-    /// 帧率合法性，无需冗余校验
+    /// 构造软编码器：目标 slice 数与 4 线程上限对齐
     pub fn new(profile: StreamingProfile, codec: VideoCodec) -> Result<Self, String> {
+        Self::build_with(profile, codec, |config| config)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn encode_nv12_for_test(&mut self, nv12: &[u8]) -> Result<(Vec<u8>, bool), String> {
+        self.encode_nv12(nv12)
+    }
+
+    /// 测试专用：在构建期覆盖 OpenH264 配置
+    #[cfg(test)]
+    pub(crate) fn new_with_tuning(
+        profile: StreamingProfile,
+        codec: VideoCodec,
+        tune: impl FnOnce(EncoderConfig) -> EncoderConfig,
+    ) -> Result<Self, String> {
+        Self::build_with(profile, codec, tune)
+    }
+
+    fn build_with(
+        profile: StreamingProfile,
+        codec: VideoCodec,
+        tune: impl FnOnce(EncoderConfig) -> EncoderConfig,
+    ) -> Result<Self, String> {
         let width = profile.width();
         let height = profile.height();
-        let n = thread::available_parallelism()
+        let threads = thread::available_parallelism()
             .map(|n| n.get())
-            .unwrap_or(1);
+            .unwrap_or(1)
+            .min(MAX_ENCODER_THREADS);
 
         let ceiling_bps = calculate_dynamic_bitrate(width, height, profile.fps(), MAX_BPP, codec)
             .max(profile.bitrate());
 
         // openh264 只在多 slice 时才真正开线程：`SM_SINGLE_SLICE` 下 `InitSliceSettings`
         // 把 `iMultipleThreadIdc` 压回 1，`num_threads` 于是完全失效（默认配置正是单 slice）。
-        // 按 CBR 每帧字节预算切出约 8 个 slice，一帧就能喂满线程池；上下限防止极小帧
-        // 退化成单 slice、极大帧碎出过多 NAL
-        let slice_bytes = (profile.bitrate() / profile.fps().max(1) / 64).clamp(1024, 8192) as u32;
+        // 按 CBR 每帧字节预算切出与编码线程数对齐的 slice；上下限防止极小帧退化成
+        // 单 slice、极大帧碎出过多 NAL
+        let slice_bytes = (profile.bitrate() / profile.fps().max(1) / (8 * MAX_ENCODER_THREADS))
+            .clamp(1024, 8192) as u32;
 
         let config = EncoderConfig::new()
             .bitrate(BitRate::from_bps(profile.bitrate() as u32))
             .max_frame_rate(FrameRate::from_hz(profile.fps() as f32))
             .rate_control_mode(RateControlMode::Bitrate)
-            .intra_frame_period(IntraFramePeriod::from_num_frames(profile.fps() as u32))
+            // 与硬编一致不设周期 IDR；关键帧由首帧、重建、显式请求与场景切换触发
+            .intra_frame_period(IntraFramePeriod::auto())
             .level(openh264_level(width, height, profile.fps(), ceiling_bps))
             // 软编是「没有硬件编码器」的兜底路径，CPU 预算优先于码率：
             // Low 把宏块模式决策的代价从 SATD 换成 SAD、帧内细分改用方差启发式，
-            // 运动搜索 / 熵编码 / 去块 / 参考结构都不变。录屏回放实测编码段
-            // -12~14%，代价是同画质多 5~15% 码率
+            // 运动搜索 / 熵编码 / 去块 / 参考结构都不变
             .complexity(Complexity::Low)
             .max_slice_len(slice_bytes)
-            // 软编不自己做丢帧：openh264 的码控会在 VBV 越界时把整帧标成
-            // `videoFrameTypeSkip` 并输出零个 NAL，而它的触发条件是**码率**不是算力
-            // ——1080p 目标 0.8 Mbps 时实测丢 18% 的帧，而那一刻编码器只跑到 533 fps，
-            // CPU 远未饱和。丢帧点只留帧池那一处（池空即丢，逐帧可观测）；码率不够
-            // 就让 QP 顶上去，代价是目标不可达时总量最多超出约 30%
+            // 软编不内部丢帧：VBV 越界只输出零 NAL（触发条件是码率不是算力）。
+            // 丢帧只留帧池那一处；码率不足让 QP 顶上去，目标不可达时会超调
             .skip_frames(false)
-            .num_threads(n as u16);
+            // 对齐 NVENC/Vulkan H.264 的 min QP 18，限制低 QP 侧的码率花费
+            .qp(QpRange::new(18, 51))
+            .num_threads(threads as u16);
+        let config = tune(config);
 
         let api = load_api()?;
         let encoder = Encoder::with_api_config(api, config)
@@ -178,14 +193,8 @@ impl SoftwareBackend {
         self.encoder.force_intra_frame();
     }
 
-    /// 把码率真正提交进 openh264
-    ///
-    /// `ENCODER_OPTION_BITRATE` 只更新 `iSpatialBitrate`，**不更新 `iMaxSpatialBitrate`**；
-    /// 而随后的 `WelsBitRateVerification` 在 `iMaxSpatialBitrate < iSpatialBitrate` 时直接
-    /// 返回错误。建编码器时两者都等于初始档位码率，所以：
-    ///
-    /// - 升码率：必须先抬上限，否则目标一超过旧上限就被校验拒绝；
-    /// - 降码率：先降目标，否则先降上限会让「旧目标 > 新上限」的中间态被拒。
+    /// 提交码率。`ENCODER_OPTION_BITRATE` 不改 `iMaxSpatialBitrate`，而
+    /// `WelsBitRateVerification` 要求目标 ≤ 上限：升码率先抬上限，降码率先降目标。
     fn apply_bitrate_change(&mut self, bitrate_bps: u32) -> Result<(), String> {
         let raising = bitrate_bps > self.applied_bitrate;
         if raising {
@@ -239,11 +248,9 @@ impl SoftwareBackend {
         Ok(())
     }
 
-    /// 把 NV12 的交织 UV 解到 U/V 两个暂存平面
+    /// 把 NV12 的交织 UV 拆到 U/V 暂存平面；Y 平面由 [`Nv12Source`] 直接借用。
     ///
-    /// Y 平面不需要动：NV12 的 Y 与 I420 的 Y 逐字节同构，编码时由 [`Nv12Source`] 直接借用。
-    /// openh264 的编码入口只接受 `videoFormatI420`（C 侧硬判，NV12 仅解码器输出支持），
-    /// 且 `YUVSource` 要求 Y/U/V 各自连续——交织 UV 无法零拷贝拆开，解交织是固有成本。
+    /// openh264 编码入口只接受 I420，交织 UV 无法零拷贝拆开，解交织是固有成本。
     fn deinterleave_uv(&mut self, nv12: &[u8]) -> Result<(), String> {
         let width = self.width;
         let height = self.height;
@@ -274,10 +281,7 @@ impl SoftwareBackend {
         Ok(())
     }
 
-    /// 拆分 UV 后交给 openh264 编码
-    ///
-    /// 采集侧已按 BT.709 有限范围转好，这里只做平面拆分、不做色彩换算，
-    /// 所以先掉的是整段 CSC 开销。
+    /// 拆分 UV 后交给 openh264 编码；采集侧已完成 BT.709 转换，这里不做色彩换算。
     fn encode_nv12(&mut self, nv12: &[u8]) -> Result<(Vec<u8>, bool), String> {
         self.deinterleave_uv(nv12)?;
         let source = Nv12Source {
@@ -362,10 +366,7 @@ unsafe fn deinterleave_uv_ssse3(uv: &[u8], u: &mut [u8], v: &mut [u8]) {
     }
 }
 
-/// NV12 帧的零拷贝 I420 视图：Y 平面直接借用，U/V 由调用方预先解交织
-///
-/// NV12 的 Y 平面与 I420 的 Y 平面逐字节同构（行距均为帧宽），只有交织 UV 需要拆分。
-/// `YUVSource` 是纯借用契约：三个切片指针原样交给 C 编码器，Rust 侧不再拼接。
+/// NV12 帧的零拷贝 I420 视图：Y 直接借用，U/V 由调用方预先解交织。
 struct Nv12Source<'a> {
     nv12: &'a [u8],
     width: usize,
@@ -510,9 +511,7 @@ fn openh264_level(width: usize, height: usize, fps: usize, bitrate_bps: usize) -
     }
 }
 
-/// 测试专用：定位或下载官方预编译库并注入（幂等）。仓库不再含任何 OpenH264 二进制：
-/// 库缓存于 `target/test-assets/`，未命中时经 curl 拉取 Cisco 官方归档并
-/// 走生产同款 `.bz2` 安装分支。任一步失败返回 false，调用方应优雅跳过软编用例。
+/// 测试专用：定位或下载官方预编译库并注入（幂等）；失败返回 false。
 #[cfg(test)]
 pub(crate) fn init_api_for_tests() -> bool {
     static ATTEMPTED: OnceLock<bool> = OnceLock::new();
@@ -549,6 +548,24 @@ pub(crate) fn init_api_for_tests() -> bool {
         init_library(bz2.to_str().expect("归档路径非 UTF-8"));
         OPENH264_LIB_PATH.get().is_some()
     })
+}
+
+/// 统计 Annex-B 码流里的 VCL NAL（1 = 非 IDR 分片，5 = IDR 分片）
+#[cfg(test)]
+fn vcl_nal_count(stream: &[u8]) -> usize {
+    let (mut count, mut i) = (0usize, 0usize);
+    while i + 3 <= stream.len() {
+        if stream[i] == 0 && stream[i + 1] == 0 && stream[i + 2] == 1 {
+            let nal_type = stream[i + 3] & 0x1f;
+            if nal_type == 1 || nal_type == 5 {
+                count += 1;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    count
 }
 
 #[cfg(test)]
@@ -637,23 +654,6 @@ mod tests {
         assert_eq!(frame.dimensions(), (w, h));
     }
 
-    /// 统计 Annex-B 码流里的 VCL NAL（1 = 非 IDR 分片，5 = IDR 分片）
-    fn vcl_nal_count(stream: &[u8]) -> usize {
-        let (mut count, mut i) = (0usize, 0usize);
-        while i + 3 <= stream.len() {
-            if stream[i] == 0 && stream[i + 1] == 0 && stream[i + 2] == 1 {
-                let nal_type = stream[i + 3] & 0x1f;
-                if nal_type == 1 || nal_type == 5 {
-                    count += 1;
-                }
-                i += 3;
-            } else {
-                i += 1;
-            }
-        }
-        count
-    }
-
     /// 升 / 降码率都必须被 openh264 接受，且初始化之前收到的码率要能延后补发。
     ///
     /// 真正钉住的是「两个 SetOption 的顺序」：`iMaxSpatialBitrate` 建编码器时就等于初始目标
@@ -693,6 +693,28 @@ mod tests {
 
         let (nalu, _) = enc.encode_nv12(&dummy).expect("改码率后仍应能编码");
         assert!(!nalu.is_empty(), "改码率后编码产物不应为空");
+    }
+
+    /// 首帧之外不得出现周期 IDR
+    #[test]
+    fn test_no_periodic_idr_without_force() {
+        if !init_api_for_tests() {
+            eprintln!("跳过：openh264 测试库不可用");
+            return;
+        }
+        let (w, h, fps) = (640usize, 360usize, 60usize);
+        let profile = StreamingProfile::new(w, h, fps, 2_000_000);
+        let mut enc = SoftwareBackend::new(profile, crate::encode::VideoCodec::H264)
+            .expect("Should create encoder");
+        let dummy = vec![128u8; w * h * 3 / 2];
+
+        let (_, first_is_key) = enc.encode_nv12(&dummy).expect("首帧编码应成功");
+        assert!(first_is_key, "首帧必须是 IDR");
+
+        for frame in 1..=fps + 5 {
+            let (_, is_key) = enc.encode_nv12(&dummy).expect("后续帧编码应成功");
+            assert!(!is_key, "第 {frame} 帧不得出现周期 IDR");
+        }
     }
 
     /// SSSE3 拆分必须与标量回退逐字节一致，含不足 16 字节的尾部
