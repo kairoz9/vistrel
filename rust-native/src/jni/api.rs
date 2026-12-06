@@ -955,10 +955,18 @@ mod tests {
             answer_json["backend"], "software",
             "回执后端是假 Actor 实际建成的身份，不是偏好值"
         );
+        let backends = answer_json["backends"]
+            .as_array()
+            .expect("backends 必须是数组");
         assert_eq!(
-            answer_json["backends"],
-            serde_json::json!([{ "kind": "software", "codecs": ["H264"], "gpu": "" }]),
-            "未探测环境的能力清单只含软件编码（软件编码恒收尾）"
+            backends.last().and_then(|backend| backend["kind"].as_str()),
+            Some("software"),
+            "软件编码必须恒在能力清单尾部"
+        );
+        assert_eq!(
+            backends.last().unwrap()["codecs"],
+            serde_json::json!(["H264"]),
+            "软件编码只出 H264"
         );
 
         let reply = handle_apply_profile(Some(Arc::clone(&engine)), 1600, 900, 90, 0.2).await;

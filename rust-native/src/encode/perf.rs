@@ -8,6 +8,7 @@ use crate::encode::StageCell;
 use crate::encode::hardware::slots::VramBinding;
 use crate::encode::hardware::vulkan::vram_export::VramSlotProducer;
 use crate::encode::nv12_len;
+use openh264::encoder::{EncoderConfig, QpRange};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
@@ -620,4 +621,101 @@ fn nvenc_host_input_produces_real_bitstream() {
         "噪声帧 IDR 码流仅 {} 字节——主机输入路径产出空壳！",
         nalu.len()
     );
+}
+
+fn measure_software_tuning(
+    profile: StreamingProfile,
+    name: &str,
+    tune: fn(EncoderConfig) -> EncoderConfig,
+    sources: &[Vec<u8>],
+) {
+    let mut encoder =
+        super::software::SoftwareBackend::new_with_tuning(profile, VideoCodec::H264, tune)
+            .expect("软编构建应成功");
+    const WARMUP: usize = 30;
+    const MEASURE: usize = 240;
+    const RUNS: usize = 3;
+    for i in 0..WARMUP {
+        encoder
+            .encode_nv12_for_test(&sources[i % sources.len()])
+            .expect("预热编码应成功");
+    }
+    let mut run_means = Vec::with_capacity(RUNS);
+    let mut total_bytes = 0u64;
+    let mut skipped = 0usize;
+    for _ in 0..RUNS {
+        let mut total = Duration::ZERO;
+        let mut counted = 0;
+        for i in 0..MEASURE {
+            let start = Instant::now();
+            let (nalu, is_key) = encoder
+                .encode_nv12_for_test(&sources[i % sources.len()])
+                .expect("计量编码应成功");
+            let elapsed = start.elapsed();
+            total_bytes += nalu.len() as u64;
+            if nalu.is_empty() {
+                skipped += 1;
+            } else if !is_key {
+                total += elapsed;
+                counted += 1;
+            }
+        }
+        run_means.push(total.as_secs_f64() * 1000.0 / counted as f64);
+    }
+    run_means.sort_by(f64::total_cmp);
+    let frames = (RUNS * MEASURE) as f64;
+    let avg_mbps = total_bytes as f64 * 8.0 * profile.fps() as f64 / frames / 1_000_000.0;
+    println!(
+        "variant={name:<18} avg={avg_mbps:>6.1} Mbps median={:.2} ms skipped={skipped}",
+        run_means[RUNS / 2]
+    );
+}
+
+/// 软编码控参数对比：1440p144 超调场景与 1080p60 常规场景
+///
+/// 运行：`cargo test --lib software_rate_control_comparison -- --ignored --nocapture`
+#[test]
+#[ignore = "显式性能对比：软编码控参数"]
+fn software_rate_control_comparison() {
+    if !super::software::init_api_for_tests() {
+        eprintln!("跳过：openh264 测试库不可用");
+        return;
+    }
+    type Tune = fn(EncoderConfig) -> EncoderConfig;
+    let variants: [(&str, Tune); 7] = [
+        ("baseline(minqp18)", |c| c),
+        ("minqp0", |c| c.qp(QpRange::new(0, 51))),
+        ("minqp16", |c| c.qp(QpRange::new(16, 51))),
+        ("minqp20", |c| c.qp(QpRange::new(20, 51))),
+        ("minqp24", |c| c.qp(QpRange::new(24, 51))),
+        ("minqp28", |c| c.qp(QpRange::new(28, 51))),
+        ("no-bg", |c| c.background_detection(false)),
+    ];
+    let variants1080: [(&str, Tune); 4] = [
+        ("baseline(minqp18)", |c| c),
+        ("minqp0", |c| c.qp(QpRange::new(0, 51))),
+        ("minqp20", |c| c.qp(QpRange::new(20, 51))),
+        ("minqp24", |c| c.qp(QpRange::new(24, 51))),
+    ];
+    for (profile, variants) in [
+        (
+            StreamingProfile::new(2560, 1440, 144, 60_000_000),
+            variants.as_slice(),
+        ),
+        (
+            StreamingProfile::new(1920, 1080, 60, 12_400_000),
+            variants1080.as_slice(),
+        ),
+    ] {
+        let (w, h) = (profile.width(), profile.height());
+        let sources: Vec<_> = (0..8).map(|seed| make_nv12_frame(w, h, seed)).collect();
+        println!(
+            "== {w}x{h}@{} target {} Mbps ==",
+            profile.fps(),
+            profile.bitrate() / 1_000_000
+        );
+        for &(name, tune) in variants {
+            measure_software_tuning(profile, name, tune, &sources);
+        }
+    }
 }
