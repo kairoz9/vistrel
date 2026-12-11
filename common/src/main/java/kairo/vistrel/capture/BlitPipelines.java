@@ -8,9 +8,9 @@ import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
 /*import com.mojang.blaze3d.textures.TextureFormat;*/
 //? }
 import com.mojang.renderpearl.api.pipeline.ColorTargetState;
-import com.mojang.renderpearl.api.pipeline.RenderPipeline;
-import com.mojang.renderpearl.api.vertex.VertexFormat;
-import net.minecraft.client.renderer.RenderPipelines;
+import com.mojang.blaze3d.pipeline.RenderPipeline;
+import com.mojang.blaze3d.vertex.VertexFormat;
+import net.minecraft.client.renderer.pipeline.RenderPipelines;
 import net.minecraft.resources.Identifier;
 import java.util.List;
 import java.util.Optional;
@@ -153,10 +153,11 @@ public final class BlitPipelines {
     }
 
     /**
-     * 全屏三角 blit 管线：顶点着色器固定为 {@code minecraft:core/screenquad}
+     * 全屏三角 blit 管线：顶点着色器固定为 vanilla 的全屏三角着色器
+     * （26.4 起为 {@code minecraft:core/screentriangle}，此前为 {@code minecraft:core/screenquad}）
      *
      * @param name 管线与 fragment shader 短名：{@code vistrel:pipeline/<name>} 与 {@code vistrel:core/<name>}
-     * @param format 颜色附件格式
+     * @param format 颜色附件格式（26.4 起由 render pass 布局承载，参数保留以统一各代装配签名）
      * @param writeMask 颜色附件写掩码
      */
     static RenderPipeline screenquad(String name, GpuFormat format, int writeMask) {
@@ -164,7 +165,12 @@ public final class BlitPipelines {
         RenderPipeline.Builder builder = RenderPipeline
             .builder()
             .withLocation(Identifier.fromNamespaceAndPath("vistrel", "pipeline/" + name))
-            .withVertexShader(Identifier.fromNamespaceAndPath("minecraft", "core/screenquad"))
+            //? if >=26.4 {
+            .withVertexShader(Identifier.fromNamespaceAndPath("minecraft", "core/screentriangle"))
+            //? } else {
+            /*.withVertexShader(Identifier.fromNamespaceAndPath("minecraft", "core/screenquad"))
+            */
+            //? }
             .withFragmentShader(Identifier.fromNamespaceAndPath("vistrel", "core/" + name))
             .withPrimitiveTopology(TEMPLATE.getPrimitiveTopology())
             .withCull(TEMPLATE.isCull())
@@ -187,7 +193,12 @@ public final class BlitPipelines {
             builder.withVertexBinding(i, vertexBindings[i]);
         }*/
         //? }
-        return builder.withColorTargetState(new ColorTargetState(Optional.empty(), format, writeMask)).build();
+        //? if >=26.4 {
+        return builder.withColorTargetState(new ColorTargetState(Optional.empty(), writeMask)).build();
+        //? } else {
+        /*return builder.withColorTargetState(new ColorTargetState(Optional.empty(), format, writeMask)).build();
+        */
+        //? }
         //? } else {
         /*// 26.1 为上一代管线构建层：采样器/Uniform 按名字声明，顶点格式单数
         RenderPipeline.Builder builder = RenderPipeline
@@ -212,7 +223,8 @@ public final class BlitPipelines {
      *
      * <p>
      * 以 vanilla 的 {@code RenderPipelines.TRACY_BLIT} 为模板构造，只替换 fragment shader 与颜色
-     * 附件的格式/写掩码；顶点着色器仍用 {@code core/screenquad}（纯 gl_VertexIndex 全屏三角）。
+     * 附件的写掩码（26.4 起附件格式由 render pass 布局承载）；顶点着色器仍用
+     * {@code core/screentriangle}（纯 gl_VertexIndex 全屏三角；26.3 及更早为 {@code core/screenquad}）。
      * 两条管线不向 vanilla 的 pipeline 表注册，由消费管线的专属编译缓存以内嵌源按需编译。
      */
     static final class Nv12Blit {
@@ -250,7 +262,7 @@ public final class BlitPipelines {
      *
      * <p>
      * 照抄 vanilla {@code RenderPipelines.TRACY_BLIT} 的管线描述，只把 fragment 换成模组
-     * 自有的翻转采样版（顶点着色器仍用 {@code core/screenquad}）；不向 vanilla 管线表注册，
+     * 自有的翻转采样版（顶点着色器仍用 vanilla 全屏三角）；不向 vanilla 管线表注册，
      * 由消费管线的专属编译缓存以内嵌源按需编译。
      */
     static final class FlipBlit {

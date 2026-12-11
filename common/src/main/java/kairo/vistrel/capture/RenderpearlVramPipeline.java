@@ -16,6 +16,12 @@ import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
 //? if renderpearl_era {
 import com.mojang.blaze3d.pipeline.PipelineCache;
+//? if >=26.4 {
+import com.mojang.renderpearl.api.GpuFormat;
+import com.mojang.renderpearl.api.pipeline.RenderPassLayout;
+import java.util.HashMap;
+import java.util.Map;
+//? }
 //? }
 import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.commands.RenderPass;
@@ -99,7 +105,13 @@ public class RenderpearlVramPipeline implements FrameSource {
      * 翻转 blit 专属编译缓存：以内嵌源按需编译，与 vanilla 资源驱动的管线缓存隔离
      */
     private PipelineCache flipCache;
+    //? if >=26.4 {
+    /**
+     * 26.4 的管线编译以 render pass subpass 为键：槽位翻转 pass 布局固定为 RGBA8，建一次复用
+     */
+    private final Map<GpuFormat, RenderPassLayout> blitLayouts = new HashMap<>();
 
+    //? }
     //? } else {
     /*private InlineShaderSource inlineSource;*/
     //? }
@@ -170,10 +182,18 @@ public class RenderpearlVramPipeline implements FrameSource {
         this.vkEncoder = vulkanDev.createCommandEncoder();
         // 专属编译缓存与内嵌源：翻转 blit 以内嵌 GLSL 编译，不依赖资源重载
         //? if renderpearl_era {
+        //? if >=26.4 {
         this.flipCache = new PipelineCache(
+                RenderSystem.getPipelineBuilder(),
+                new InlineShaderSource(Minecraft.getInstance().getResourceManager())
+        );
+        //? } else {
+        /*this.flipCache = new PipelineCache(
                 this.device,
                 new InlineShaderSource(Minecraft.getInstance().getResourceManager())
         );
+        */
+        //? }
         //? } else {
         /*this.inlineSource = new InlineShaderSource(Minecraft.getInstance().getResourceManager());*/
         //? }
@@ -294,9 +314,16 @@ public class RenderpearlVramPipeline implements FrameSource {
         }
         try {
             //? if renderpearl_era {
-            if (this.flipCache.get(FlipBlit.FLIP) == null) {
+            //? if >=26.4 {
+            if (this.flipCache.get(FlipBlit.FLIP, blitLayout(GpuFormat.RGBA8_UNORM).subpass(0)) == null) {
                 throw new IllegalStateException("管线编译返回空结果");
             }
+            //? } else {
+            /*if (this.flipCache.get(FlipBlit.FLIP) == null) {
+                throw new IllegalStateException("管线编译返回空结果");
+            }
+            */
+            //? }
             //? } else {
             /*if (!RenderSystem.getDevice().precompilePipeline(FlipBlit.FLIP, inlineSource).isValid()) {
                 throw new IllegalStateException("管线预编译返回无效状态");
@@ -310,6 +337,15 @@ public class RenderpearlVramPipeline implements FrameSource {
         }
     }
 
+    //? if >=26.4 {
+    /**
+     * 槽位附件格式的 render pass 布局：同格式复用同一实例，保证管线缓存键稳定
+     */
+    private RenderPassLayout blitLayout(GpuFormat format) {
+        return this.blitLayouts.computeIfAbsent(format, value -> RenderPassLayout.simple("Vistrel Blit", value, 0));
+    }
+
+    //? }
     @Override
     public CaptureOutcome capture() {
         long startNanos = CaptureProfiler.begin();
@@ -377,7 +413,24 @@ public class RenderpearlVramPipeline implements FrameSource {
             CaptureProfiler.end(CaptureProfiler.Stage.VRAM_PREP, prepStart);
             // 1. 等比 Blit 缩放绘制到槽位专属导出颜色附件（行序契约见 FlipBlit 类文档）
             long stageStart = CaptureProfiler.begin();
-            try (RenderPass pass =
+            //? if >=26.4 {
+            try (RenderPass pass = encoder.createRenderPass(
+                    () -> "Vistrel Blit",
+                    blitLayout(GpuFormat.RGBA8_UNORM),
+                    slot.blitTextureView,
+                    Optional.empty()
+            )) {
+                RenderSystem.bindDefaultUniforms(pass);
+                pass.setPipeline(this.flipCache.get(FlipBlit.FLIP, pass.activeSubpass()));
+                pass.setUniform(
+                        "InSampler",
+                        mainColorView,
+                        RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR)
+                );
+                pass.draw(3, 1, 0, 0);
+            }
+            //? } else {
+            /*try (RenderPass pass =
                     encoder.createRenderPass(() -> "Vistrel Blit", slot.blitTextureView, Optional.empty())) {
                 RenderSystem.bindDefaultUniforms(pass);
                 //? if renderpearl_era {
@@ -388,15 +441,17 @@ public class RenderpearlVramPipeline implements FrameSource {
                         RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR)
                 );
                 //? } else {
-                /*pass.setPipeline(FlipBlit.FLIP);
+                /^pass.setPipeline(FlipBlit.FLIP);
                 pass.bindTexture(
                         "InSampler",
                         mainColorView,
                         RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR)
-                );*/
-                //? }
+                );
+                ^///? }
                 pass.draw(3, 1, 0, 0);
             }
+            */
+            //? }
             CaptureProfiler.end(CaptureProfiler.Stage.VRAM_BLIT, stageStart);
             // 2. 转换 Image Layout 为 VK_IMAGE_LAYOUT_GENERAL 并提交 pipeline barrier
             long signalVal = globalFrameIndex + 1;

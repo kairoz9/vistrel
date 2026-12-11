@@ -42,5 +42,12 @@
     "gameVersions": ["26.3"],
     "loaders": ["fabric", "neoforge"],
     "java": 25
+  },
+  {
+    "mc": "26.4",
+    "mavenRange": "[26.4,26.5)",
+    "gameVersions": ["26.4"],
+    "loaders": ["fabric", "neoforge"],
+    "java": 25
   }
 ]

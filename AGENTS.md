@@ -10,7 +10,7 @@
 
 1. **浏览器零插件即点即玩**: 客户端 100% 运行于标准 HTML5/WebRTC 浏览器环境，无需安装任何客户端软件或额外应用。
 2. **Java 核心 + Rust 原生引擎**: 游戏逻辑、事件注入与 ModLoader 适配采用 Java 25；视频硬编码、音频回环与 WebRTC Peer 直连管线由 Rust 原生动态库（`libvistrel.so` / `vistrel.dll`）接管。
-3. **Stonecutter 多版本多加载器**: 一套单一源码基准同时覆盖 **1.20** (Java 17 / Forge & Fabric)、**1.21 ~ 1.21.11** (Java 21 / NeoForge & Fabric)、**26.1**、**26.2 ~ 26.3** (Java 25 / NeoForge & Fabric，26.2 起支持 Vulkan Video)。
+3. **Stonecutter 多版本多加载器**: 一套单一源码基准同时覆盖 **1.20** (Java 17 / Forge & Fabric)、**1.21 ~ 1.21.11** (Java 21 / NeoForge & Fabric)、**26.1**、**26.2 ~ 26.4** (Java 25 / NeoForge & Fabric，26.2 起支持 Vulkan Video)。
 4. **事件级输入直通**: 浏览器端捕获的原始物理键鼠移动量（`movementX`/`movementY`）与键盘事件，通过直连 WebRTC DataChannel 投递至 Minecraft 的 `client.mouse` 与 `KeyMapping`，精准模拟实体硬件操作。
 
 ---
@@ -35,10 +35,10 @@
    - Java 端禁止引入重型外部 Web 容器（如 Tomcat / Spring 等）。
    - 信令服务端与静态网页服务器必须保持轻量嵌入式实现（通过轻量 WebSocket 或标准 NIO HTTP 静态托管）。
 5. **代码生成**:
-   - 各模块下的 `versions/` 目录（如 `common/versions/1.21/`、`fabric/versions/1.20/`）为 Stonecutter 动态生成的版本工作区，目录名取 stonecutter.properties.toml 的节点名（`1.20` / `1.21` / `26.1` / `26.2` / `26.3`），不带补丁号后缀。
-   - 任何代码改动**必须且只能在根源码目录**（如 `common/src/`、`fabric/src/`）进行，跨版本差异必须使用 `//? if >=26.3` 条件注释语法实现。
+   - 各模块下的 `versions/` 目录（如 `common/versions/1.21/`、`fabric/versions/1.20/`）为 Stonecutter 动态生成的版本工作区，目录名取 stonecutter.properties.toml 的节点名（`1.20` / `1.21` / `26.1` / `26.2` / `26.3` / `26.4`），不带补丁号后缀。
+   - 任何代码改动**必须且只能在根源码目录**（如 `common/src/`、`fabric/src/`）进行，跨版本差异必须使用 `//? if >=26.4` 条件注释语法实现。
 6. **Git 规则**:
-   - 提交任何变更到 Git 之前，必须执行 `./gradlew "Reset active project"` 重置为 26.3 基准视图，严禁将反转后的 `<26.3` 条件注释状态暂存或提交入库。
+   - 提交任何变更到 Git 之前，必须执行 `./gradlew "Reset active project"` 重置为 26.4 基准视图，严禁将反转后的 `<26.4` 条件注释状态暂存或提交入库。
    - 提交信息采用 Conventional Commits 格式，语言使用简体中文。
 7. **Rust unsafe 必须说明**:
    - `rust-native` 中每一处 `unsafe` 块、`unsafe fn` 与 `unsafe impl` 必须附带安全性注释，统一使用 `// SAFETY:` 前缀（`ffi_nvenc.rs` 等生成物豁免），说明：为何必须使用 unsafe、所依赖的不变量（如指针有效性、生命周期、线程归属、fd 所有权、驱动上下文绑定），以及为何在当前调用点这些不变量成立。
@@ -84,30 +84,30 @@
 # 1. 编译 Rust 原生动态库
 cd rust-native && cargo build --release
 
-# 2. 批量编译并打包全版本全加载器（1.20 / 1.21 / 26.1 / 26.2 / 26.3）的最终 Jar 包
+# 2. 批量编译并打包全版本全加载器（1.20 / 1.21 / 26.1 / 26.2 / 26.3 / 26.4）的最终 Jar 包
 #    产物统一归拢到 build/libs/
 #    消费指定 target 编译产物时注入 -Pvistrel.windowsTriple=<target> / -Pvistrel.linuxTriple=<target>
 ./gradlew buildAndCollect
 
 # 3. 独立编译指定 Loader 和指定版本的产物
-./gradlew :fabric:26.3:assemble
+./gradlew :fabric:26.4:assemble
 ./gradlew :neoforge:1.21:assemble
 ./gradlew :forge:1.20:assemble
 
 # 3.5 单独归拢指定版本的产物到根 build/libs/
-./gradlew :fabric:26.3:buildAndCollect
+./gradlew :fabric:26.4:buildAndCollect
 
 # 4. 启动指定版本的目标客户端进行联调
-./gradlew :fabric:26.3:runClient     # 启动 Fabric 26.3 客户端
+./gradlew :fabric:26.4:runClient     # 启动 Fabric 26.4 客户端
 ./gradlew :fabric:1.21:runClient     # 启动 Fabric 1.21 客户端
-./gradlew :neoforge:26.3:runClient   # 启动 NeoForge 26.3 客户端
+./gradlew :neoforge:26.4:runClient   # 启动 NeoForge 26.4 客户端
 ./gradlew :neoforge:1.21:runClient   # 启动 NeoForge 1.21 客户端
 ./gradlew :forge:1.20:runClient      # 启动 Forge 1.20 客户端
 
 # 5. Stonecutter IDE 源码视图切换（自动原地反转条件注释）
 ./gradlew "Set active project to 1.21"   # 切至 1.21 视图
 ./gradlew "Set active project to 1.20"   # 切至 1.20 视图
-./gradlew "Reset active project"         # 重置回 26.3 基准版本
+./gradlew "Reset active project"         # 重置回 26.4 基准版本
 
 # 6. 检查门（根 check = Spotless + 各版本节点测试）
 ./gradlew check

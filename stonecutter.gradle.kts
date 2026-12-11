@@ -9,19 +9,21 @@ plugins {
     alias(libs.plugins.neoforged.moddev).apply(false)
     alias(libs.plugins.spotless)
 }
-stonecutter active "26.3"
+stonecutter active "26.4"
 
 // 渲染栈代际常量与双栈类名改写（按节点求值）。门名 = 该版本线新增的那个东西：
 // gpu_device = GpuDevice/CommandEncoder 抽象设备 API 代（26.1+，blaze3d/renderpearl 皆属之，对应 Java 25 与未混淆时代）
-// renderpearl_era = renderpearl 命名空间代（26.3+）
+// renderpearl_era = 带 PipelineCache/push constant 的管线代（26.3 起；26.4 把管线类迁回 blaze3d，API 代不变）
 // vulkan_backend = 游戏自带 Vulkan 后端（26.2 引入，26.1 为纯 OpenGL；驱动扩展支持由运行期另判）
 stonecutter parameters {
     constants["gpu_device"] = current.parsed >= "26.1"
     constants["renderpearl_era"] = current.parsed >= "26.3"
     constants["vulkan_backend"] = current.parsed >= "26.2"
 
-    // 双栈类名改写表：源码恒以 renderpearl(26.3) 落笔，blaze3d 代（26.1/26.2）按此表做
-    // 限定名整串替换。表内规则自上而下应用，后条作用于前条的产物。
+    // 双栈类名改写表：源码恒以最新一代落笔，旧代按此表做限定名整串替换。
+    // 26.3 为 renderpearl 命名空间孤代（管线类仅此一版在 com.mojang.renderpearl），
+    // 26.4 起迁回 blaze3d 并沿用同一套 Builder/VertexBinding 签名。
+    // 表内规则自上而下应用，后条作用于前条的产物。
     val gpuClasses = listOf(
         "com.mojang.renderpearl.api.device.GpuDevice" to "com.mojang.blaze3d.systems.GpuDevice",
         "com.mojang.renderpearl.api.commands.CommandEncoder" to "com.mojang.blaze3d.systems.CommandEncoder",
@@ -30,11 +32,9 @@ stonecutter parameters {
         "com.mojang.renderpearl.api.buffers.GpuBuffer" to "com.mojang.blaze3d.buffers.GpuBuffer",
         "com.mojang.renderpearl.api.pipeline.BindGroupLayout" to "com.mojang.blaze3d.pipeline.BindGroupLayout",
         "com.mojang.renderpearl.api.pipeline.ColorTargetState" to "com.mojang.blaze3d.pipeline.ColorTargetState",
-        "com.mojang.renderpearl.api.pipeline.RenderPipeline" to "com.mojang.blaze3d.pipeline.RenderPipeline",
         "com.mojang.renderpearl.api.textures.GpuTextureView" to "com.mojang.blaze3d.textures.GpuTextureView",
         "com.mojang.renderpearl.api.textures.GpuTexture" to "com.mojang.blaze3d.textures.GpuTexture",
         "com.mojang.renderpearl.api.textures.FilterMode" to "com.mojang.blaze3d.textures.FilterMode",
-        "com.mojang.renderpearl.api.vertex.VertexFormat" to "com.mojang.blaze3d.vertex.VertexFormat",
         "com.mojang.renderpearl.backend.vulkan.VulkanDevice" to "com.mojang.blaze3d.vulkan.VulkanDevice",
         "com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder" to "com.mojang.blaze3d.vulkan.VulkanCommandEncoder",
         "com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture" to "com.mojang.blaze3d.vulkan.VulkanGpuTexture",
@@ -45,6 +45,19 @@ stonecutter parameters {
     replacements {
         for ((from, to) in gpuClasses) {
             string(current.parsed < "26.3") { replace(from, to) }
+        }
+        // 26.3 是管线类唯一留在 renderpearl 命名空间的版本：把源码中的 blaze3d 形态回写到该代
+        string(current.parsed >= "26.3" && current.parsed < "26.4") {
+            replace("com.mojang.blaze3d.pipeline.RenderPipeline", "com.mojang.renderpearl.api.pipeline.RenderPipeline")
+            replace("com.mojang.blaze3d.pipeline.ShaderSource", "com.mojang.renderpearl.api.pipeline.ShaderSource")
+            replace("com.mojang.blaze3d.vertex.VertexFormat", "com.mojang.renderpearl.api.vertex.VertexFormat")
+        }
+        // RenderPipelines 在 26.4 才迁入 renderer.pipeline 子包
+        string(current.parsed < "26.4") {
+            replace(
+                "net.minecraft.client.renderer.pipeline.RenderPipelines",
+                "net.minecraft.client.renderer.RenderPipelines",
+            )
         }
         // 26.1 增量：TextureFormat 枚举缺 RG8（色度平面以 RGBA8 承载，NV12 组装侧配合）。
         // GpuFormat 的类型名不在此改写（import 走三态条件块；裸名改写会与限定名规则成环），
