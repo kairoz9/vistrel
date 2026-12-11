@@ -9,6 +9,11 @@ import com.mojang.blaze3d.systems.RenderSystem;
 //? if renderpearl_era {
 import com.mojang.blaze3d.pipeline.PipelineCache;
 import com.mojang.renderpearl.api.GpuFormat;
+//? if >=26.4 {
+import com.mojang.renderpearl.api.pipeline.RenderPassLayout;
+import java.util.HashMap;
+import java.util.Map;
+//? }
 //? } elif vulkan_backend {
 /*import com.mojang.renderpearl.api.GpuFormat;*/
 //? } else {
@@ -22,7 +27,7 @@ import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.device.GpuDevice;
-import com.mojang.renderpearl.api.pipeline.RenderPipeline;
+import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.renderpearl.api.textures.FilterMode;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
@@ -31,8 +36,9 @@ import java.nio.ByteBuffer;
 import java.util.Optional;
 
 /**
- * 基于 Mojang 设备抽象 API (GpuDevice) 的双缓冲 (Ping-Pong) 异步 DMA 内存回读管线（26.1+，跨 blaze3d/renderpearl 两代）
- * 源码恒以 26.3 renderpearl 形态落笔，26.1/26.2 视图由 replacements 表换装为 blaze3d 限定名
+ * 基于 Mojang 设备抽象 API (GpuDevice) 的双缓冲 (Ping-Pong) 异步 DMA 内存回读管线（26.1+）
+ * 源码以最新版本窗口落笔，旧版由 Stonecutter 条件与类名替换表回写（26.3 的 renderpearl 命名空间、
+ * 26.1/26.2 的 blaze3d 时代）
  * RAII：构造即初始化双 PBO 与 Blit 纹理，捕获、投递与缓冲区映射的生命周期都在本类内管理。
  * 线程归属：capture 与 close 均在渲染线程执行（stop 会把拆除投递到渲染线程）
  *
@@ -65,6 +71,12 @@ public class RenderpearlRamPipeline implements FrameSource {
      * 自建管线专属编译缓存：以内嵌源按需编译，与 vanilla 资源驱动的管线缓存隔离
      */
     private PipelineCache blitCache;
+    //? if >=26.4 {
+    /**
+     * 26.4 的管线编译以 render pass subpass 为键：布局按目标附件格式惰性建一次，逐帧复用
+     */
+    private final Map<GpuFormat, RenderPassLayout> blitLayouts = new HashMap<>();
+    //? }
     //? } else {
     /*// 26.1/26.2 逐帧预热设备管线缓存用的内嵌源
     private InlineShaderSource inlineSource;*/
@@ -149,10 +161,18 @@ public class RenderpearlRamPipeline implements FrameSource {
         this.encoder = device.createCommandEncoder();
         // 专属编译缓存与内嵌源：自建管线以内嵌 GLSL 编译，不依赖资源重载
         //? if renderpearl_era {
+        //? if >=26.4 {
         this.blitCache = new PipelineCache(
+                RenderSystem.getPipelineBuilder(),
+                new InlineShaderSource(Minecraft.getInstance().getResourceManager())
+        );
+        //? } else {
+        /*this.blitCache = new PipelineCache(
                 this.device,
                 new InlineShaderSource(Minecraft.getInstance().getResourceManager())
         );
+        */
+        //? }
         //? } else {
         /*this.inlineSource = new InlineShaderSource(Minecraft.getInstance().getResourceManager());*/
         //? }
@@ -168,9 +188,17 @@ public class RenderpearlRamPipeline implements FrameSource {
         }
         try {
             //? if renderpearl_era {
-            if (this.blitCache.get(Nv12Blit.LUMA) == null || this.blitCache.get(Nv12Blit.CHROMA) == null) {
+            //? if >=26.4 {
+            if (this.blitCache.get(Nv12Blit.LUMA, blitLayout(this.lumaTexture.getFormat()).subpass(0)) == null
+                    || this.blitCache.get(Nv12Blit.CHROMA, blitLayout(this.chromaTexture.getFormat()).subpass(0)) == null) {
                 throw new IllegalStateException("管线编译返回空结果");
             }
+            //? } else {
+            /*if (this.blitCache.get(Nv12Blit.LUMA) == null || this.blitCache.get(Nv12Blit.CHROMA) == null) {
+                throw new IllegalStateException("管线编译返回空结果");
+            }
+            */
+            //? }
             //? } else {
             /*if (!RenderSystem.getDevice().precompilePipeline(Nv12Blit.LUMA, inlineSource).isValid()
                     || !RenderSystem.getDevice().precompilePipeline(Nv12Blit.CHROMA, inlineSource).isValid()) {
@@ -254,8 +282,14 @@ public class RenderpearlRamPipeline implements FrameSource {
             // 2. 两个平面按 NV12 布局写进同一块 PBO：色度紧跟亮度之后
             long copyStart = CaptureProfiler.begin();
             //? if vulkan_backend {
-            this.encoder.copyTextureToBuffer(this.lumaTexture, writeBuffer, 0L, () -> {}, 0);
+            //? if >=26.4 {
+            this.encoder.copyTextureToBuffer(this.lumaTexture, writeBuffer, 0L, 0);
+            this.encoder.copyTextureToBuffer(this.chromaTexture, writeBuffer, (long) width * height, 0);
+            //? } else {
+            /*this.encoder.copyTextureToBuffer(this.lumaTexture, writeBuffer, 0L, () -> {}, 0);
             this.encoder.copyTextureToBuffer(this.chromaTexture, writeBuffer, (long) width * height, () -> {}, 0);
+            */
+            //? }
             CaptureProfiler.end(CaptureProfiler.Stage.RAM_COPY, copyStart);
             // 26.2+ 为命令缓冲语义，显式提交；26.1 的 GL 后端即时执行，无提交概念
             long submitStart = CaptureProfiler.begin();
@@ -352,17 +386,17 @@ public class RenderpearlRamPipeline implements FrameSource {
      */
     private void blitInto(GpuTextureView target, RenderPipeline pipeline, GpuTextureView source) {
         //? if vulkan_backend {
-        try (RenderPass pass = this.encoder.createRenderPass(() -> "Vistrel Blit", target, Optional.empty())) {
-            RenderSystem.bindDefaultUniforms(pass);
-            //? if renderpearl_era {
-            pass.setPipeline(this.blitCache.get(pipeline));
-            pass.setUniform("InSampler", source, RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR));
-            //? } else {
-            /*pass.setPipeline(pipeline);
-            pass.bindTexture("InSampler", source, RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR));*/
-            //? }
-            pass.draw(3, 1, 0, 0);
+        //? if >=26.4 {
+        try (RenderPass pass =
+                this.encoder.createRenderPass(() -> "Vistrel Blit", blitLayout(target), target, Optional.empty())) {
+            drawBlit(pass, pipeline, source);
         }
+        //? } else {
+        /*try (RenderPass pass = this.encoder.createRenderPass(() -> "Vistrel Blit", target, Optional.empty())) {
+            drawBlit(pass, pipeline, source);
+        }
+        */
+        //? }
         //? } else {
         /*// 26.1：清屏色为 OptionalInt；draw 两参为（首顶点, 顶点数），最终落 glDrawArrays(mode, first, count)，
         // 与 26.3 的（顶点数, 实例数, 首顶点, 首实例）名序不同，勿照抄
@@ -375,6 +409,42 @@ public class RenderpearlRamPipeline implements FrameSource {
         //? }
     }
 
+    //? if vulkan_backend {
+    /**
+     * 26.2+ 的 blit 提交：绑定默认 uniform、查表拿编译后管线并采样源画面
+     */
+    private void drawBlit(RenderPass pass, RenderPipeline pipeline, GpuTextureView source) {
+        RenderSystem.bindDefaultUniforms(pass);
+        //? if renderpearl_era {
+        //? if >=26.4 {
+        pass.setPipeline(this.blitCache.get(pipeline, pass.activeSubpass()));
+        //? } else {
+        /*pass.setPipeline(this.blitCache.get(pipeline));
+        */
+        //? }
+        pass.setUniform("InSampler", source, RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR));
+        //? } else {
+        /*pass.setPipeline(pipeline);
+        pass.bindTexture("InSampler", source, RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR));*/
+        //? }
+        pass.draw(3, 1, 0, 0);
+    }
+
+    //? }
+    //? if >=26.4 {
+    /**
+     * 目标附件格式的 render pass 布局：同格式复用同一实例，保证管线缓存键稳定
+     */
+    private RenderPassLayout blitLayout(GpuTextureView target) {
+        return blitLayout(target.texture().getFormat());
+    }
+
+    private RenderPassLayout blitLayout(GpuFormat format) {
+        // simple 的第三个参数是颜色附件数量，必须至少为 1：blit 只写单一颜色目标
+        return this.blitLayouts.computeIfAbsent(format, value -> RenderPassLayout.simple("Vistrel Blit", value, 1));
+    }
+
+    //? }
     @Override
     public void close() {
         //? if renderpearl_era {

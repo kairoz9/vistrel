@@ -4,6 +4,10 @@ package kairo.vistrel.capture;
 import kairo.vistrel.streaming.EncoderChannel;
 //? if vulkan_backend {
 import com.mojang.renderpearl.api.GpuFormat;
+//? if >=26.4 {
+import com.mojang.renderpearl.api.pipeline.RenderPassLayout;
+import java.util.List;
+//? }
 //? } else {
 /*import com.mojang.blaze3d.textures.TextureFormat;*/
 //? }
@@ -53,6 +57,23 @@ class RenderpearlCaptureContractTest {
         );
     }
 
+    //? if >=26.4 {
+    @Test
+    void testBlitRenderPassLayoutRequiresOneColorAttachment() {
+        // simple 的第三个参数是颜色附件数量：传 0 会抛 "At least one attachment required"，
+        // 让管线构造在会话期直接降级为不采集。blit 布局必须恰好声明一个颜色附件，采集与
+        // 显存直通共用该契约，故在此把上游语义钉死
+        Assertions.assertThrows(
+                IllegalArgumentException.class,
+                () -> RenderPassLayout.simple("Vistrel Blit", GpuFormat.R8_UNORM, 0),
+                "0 个颜色附件的布局必须在构造期拒绝"
+        );
+        RenderPassLayout layout = RenderPassLayout.simple("Vistrel Blit", GpuFormat.R8_UNORM, 1);
+        Assertions.assertEquals(List.of(GpuFormat.R8_UNORM), layout.attachmentFormats(), "单颜色目标布局只能有一个附件格式");
+        Assertions.assertEquals(1, layout.subpasses().size(), "简单布局只有一个 subpass");
+    }
+
+    //? }
     //? }
     @Test
     void testNv12PlaneLayoutMatchesEncoderContract() {

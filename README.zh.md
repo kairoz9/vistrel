@@ -3,7 +3,7 @@
 Vistrel 是一个客户端模组，把运行中的 Minecraft 客户端实时串流到桌面浏览器。浏览器接收游戏的画面、声音，并将操作送回游戏——玩到的就是主机上的世界、模组与设置。画面优先走硬件编码（NVENC / Vulkan Video）。连接是端到端加密的 WebRTC 直连。
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Minecraft](https://img.shields.io/badge/Minecraft-1.20%20~%2026.3-green.svg)](#支持矩阵)
+[![Minecraft](https://img.shields.io/badge/Minecraft-1.20%20~%2026.4-green.svg)](#支持矩阵)
 [![Fabric](https://img.shields.io/badge/Fabric-%E2%9C%93-success.svg)](#支持矩阵)
 [![NeoForge](https://img.shields.io/badge/NeoForge-%E2%9C%93-success.svg)](#支持矩阵)
 [![Forge](https://img.shields.io/badge/Forge-%E2%9C%93-success.svg)](#支持矩阵)
@@ -20,7 +20,7 @@ Vistrel 是一个客户端模组，把运行中的 Minecraft 客户端实时串�
 - **双向交互**：游戏内触发的链接和复制操作会透传到远程浏览器；在浏览器中粘贴的文本（打开 GUI 时按 Ctrl/Cmd+V）会进入游戏的文本框。
 - **录制与回放**：浏览器端可一键录制并下载为通用 MP4；回放默认开启，常驻最近 60 秒画面，随时保存，无需提前开启录制。
 - **低延迟输入**：键鼠操作即时生效，和本地游玩一样跟手；26.3+ 使用 SDL3 注入，1.20–26.2 使用 GLFW，自动适配，无需设置。
-- **跨版本多加载器**：Fabric / NeoForge / Forge，覆盖 1.20 ~ 26.3（见下表）。
+- **跨版本多加载器**：Fabric / NeoForge / Forge，覆盖 1.20 ~ 26.4（见下表）。
 
 ## 支持矩阵
 
@@ -28,14 +28,14 @@ Vistrel 是一个客户端模组，把运行中的 Minecraft 客户端实时串�
 
 | Minecraft      | Fabric | NeoForge | Forge | Java（主机） | VRAM Direct | 硬件编码             |
 | -------------- | :----: | :------: | :---: | ------------ | :---------: | -------------------- |
-| 26.2 ~ 26.3    |   ✓    |    ✓     |   —   | 25           |      ✓      | NVENC + Vulkan Video |
+| 26.2 ~ 26.4    |   ✓    |    ✓     |   —   | 25           |      ✓      | NVENC + Vulkan Video |
 | 26.1           |   ✓    |    ✓     |   —   | 25           |      —      | 仅 NVENC             |
 | 1.21 ~ 1.21.11 |   ✓    |    ✓     |   —   | 21           |      —      | 仅 NVENC             |
 | 1.20 ~ 1.20.1  |   ✓    |    —     |   ✓   | 17           |      —      | 仅 NVENC             |
 
 **编码器——效果取决于显卡：**
 
-- **NVIDIA**——每条受支持的 Minecraft 版本线（1.20–26.3）都支持硬件编码。**推荐**。
+- **NVIDIA**——每条受支持的 Minecraft 版本线（1.20–26.4）都支持硬件编码。**推荐**。
 - **AMD / Intel**——只有在 Minecraft 26.2+ 且显卡支持 Vulkan Video 时才走硬件编码。
 - **其他显卡**——OpenH264 软件编码。到处都能用，但更吃 CPU。
 
@@ -52,13 +52,16 @@ OpenH264 软件编码在每条 Minecraft 版本线和无论什么显卡上都可
 | 26.1           | `0.144.1+26.1` | `0.18.4`      |
 | 26.2           | `0.152.2+26.2` | `0.18.4`      |
 | 26.3           | `0.160.6+26.3` | `0.19.3`      |
+| 26.4           | `0.169.2+26.4` | `0.20.1`      |
+
+> **NeoForge 26.4** 当前只发布了 `26.4.0.0-beta`；26.4 构建以该版本为依赖下限，待首个稳定版发布后更新。
 
 
 ## 快速开始
 
 ### 1. 安装
 
-到 [Releases](../../releases) 下载与游戏版本 + 加载器对应的 jar（如 `vistrel-fabric-26.3-0.2.0.jar`），放入游戏的 `mods/` 目录。
+到 [Releases](../../releases) 下载与游戏版本 + 加载器对应的 jar（如 `vistrel-fabric-26.4-0.2.0.jar`），放入游戏的 `mods/` 目录。
 
 ### 2. 启动服务并获取密码
 
@@ -109,7 +112,7 @@ Vistrel 不使用 STUN 或 TURN，也不做 NAT 穿透——浏览器必须直�
 局域网之外请在两台机器上安装 **Tailscale**（或 ZeroTier），并使用主机的 Tailscale IP。这些工具会把设备放进同一个虚拟局域网，即使跨互联网也有各自的私有地址，因此直连可以成功，流量端到端加密。不要把 `30808` 端口转发到公网。注意 `/vistrel status` 会优先显示 `192.168` / `10` / `172.16` 局域网地址而不是 Tailscale 的 `100.x` 地址——如果两者都有，请手动打开 `http://<tailscale-ip>:30808`，或把 `bindAddress` 设为 Tailscale IP。
 
 **该选哪个 jar？**
-每条游戏版本线 × 加载器各一个——5 个 Fabric 构建（1.20、1.21、26.1、26.2、26.3）、4 个 NeoForge 构建，以及 1 个 1.20 的 Forge 构建。它必须同时匹配 Minecraft 版本和加载器，不能混用。每个文件的加载器和游戏版本标签会指明该选哪个。见上方的 [支持矩阵](#支持矩阵) 表。
+每条游戏版本线 × 加载器各一个——6 个 Fabric 构建（1.20、1.21、26.1、26.2、26.3、26.4）、5 个 NeoForge 构建，以及 1 个 1.20 的 Forge 构建。它必须同时匹配 Minecraft 版本和加载器，不能混用。每个文件的加载器和游戏版本标签会指明该选哪个。见上方的 [支持矩阵](#支持矩阵) 表。
 
 **远程玩家需要安装同样的模组吗？**
 不需要。一切都运行在主机上——浏览器只接收编码后的视频并发送输入。主机本地安装了什么模组，串流出去的就是什么。
@@ -133,21 +136,21 @@ cd rust-native && cargo build --release
 # 产物位于 build/libs/vistrel-<loader>-<版本>-<mod版本>.jar
 
 # 3. 单独构建指定组合
-./gradlew :fabric:26.3:assemble
+./gradlew :fabric:26.4:assemble
 ./gradlew :neoforge:1.21:assemble
 ./gradlew :forge:1.20:assemble
 
 # 4. 启动客户端
-./gradlew :fabric:26.3:runClient
+./gradlew :fabric:26.4:runClient
 ```
 
 ### Stonecutter 多版本开发
 
-本项目采用 [Stonecutter](https://stonecutter.kikugie.dev/) 多版本架构，核心代码位于 `common`，各加载器模块仅作轻量引导。跨版本差异用 `//? if >=26.3` 条件注释表达。IDE 调试特定版本时切换源码视图：
+本项目采用 [Stonecutter](https://stonecutter.kikugie.dev/) 多版本架构，核心代码位于 `common`，各加载器模块仅作轻量引导。跨版本差异用 `//? if >=26.4` 条件注释表达。IDE 调试特定版本时切换源码视图：
 
 ```bash
 ./gradlew "Set active project to 1.21"     # 切换 IDE 视图
-./gradlew "Reset active project"           # 重置回 26.3 基准（提交前务必执行）
+./gradlew "Reset active project"           # 重置回 26.4 基准（提交前务必执行）
 ```
 
 ### 模块结构

@@ -181,8 +181,8 @@ public final class InputInjector {
      * 坐标无界），灵敏度与 Y 反转由 vanilla 的 onMove→turnPlayer 路径自管，与本地硬件输入同路
      */
     private void move(MouseMove e, Minecraft mc, Window window, long windowHandle) {
-        double newX = mc.mouseHandler.xpos() + e.dx();
-        double newY = mc.mouseHandler.ypos() + e.dy();
+        double newX = cursorX(mc, window) + e.dx();
+        double newY = cursorY(mc, window) + e.dy();
         if (!mc.mouseHandler.isMouseGrabbed()) {
             newX = Math.max(0, Math.min(window.getScreenWidth(), newX));
             newY = Math.max(0, Math.min(window.getScreenHeight(), newY));
@@ -196,8 +196,8 @@ public final class InputInjector {
     private void absoluteMove(AbsoluteMouseMove e, Minecraft mc, Window window, long windowHandle) {
         double winX = ((double) e.x() / CURSOR_COORD_SCALE) * window.getScreenWidth();
         double winY = ((double) e.y() / CURSOR_COORD_SCALE) * window.getScreenHeight();
-        double curX = mc.mouseHandler.xpos();
-        double curY = mc.mouseHandler.ypos();
+        double curX = cursorX(mc, window);
+        double curY = cursorY(mc, window);
         adapter.injectMouseMove(mc, windowHandle, winX, winY, winX - curX, winY - curY);
     }
 
@@ -207,9 +207,31 @@ public final class InputInjector {
     private void pushCursorState(Minecraft mc, Window window) {
         cursorStateSink.push(
                 !mc.mouseHandler.isMouseGrabbed(),
-                normalize(mc.mouseHandler.xpos(), window.getScreenWidth()),
-                normalize(mc.mouseHandler.ypos(), window.getScreenHeight())
+                normalize(cursorX(mc, window), window.getScreenWidth()),
+                normalize(cursorY(mc, window), window.getScreenHeight())
         );
+    }
+
+    /**
+     * 当前光标窗口坐标：26.4 收起 xpos/ypos 公开访问器，经 GUI 缩放坐标反推；
+     * 两者是同一底数的线性换算，往返不损失信息
+     */
+    private static double cursorX(Minecraft mc, Window window) {
+        //? if >=26.4 {
+        return mc.mouseHandler.getScaledXPos(window) * window.getScreenWidth() / window.getGuiScaledWidth();
+        //? } else {
+        /*return mc.mouseHandler.xpos();
+        */
+        //? }
+    }
+
+    private static double cursorY(Minecraft mc, Window window) {
+        //? if >=26.4 {
+        return mc.mouseHandler.getScaledYPos(window) * window.getScreenHeight() / window.getGuiScaledHeight();
+        //? } else {
+        /*return mc.mouseHandler.ypos();
+        */
+        //? }
     }
 
     /**

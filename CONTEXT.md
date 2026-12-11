@@ -98,11 +98,11 @@ The off-screen cloud rendering execution mode running on Linux instances without
 _Avoid_: Dedicated server, Console mode
 
 **Stonecutter Active Version**:
-The specific Minecraft version branch actively unpacked and configured in the IDE workspace (e.g. 1.20, 1.21, or 26.3).
+The specific Minecraft version branch actively unpacked and configured in the IDE workspace (e.g. 1.20, 1.21, or 26.4).
 _Avoid_: Working version, Current branch
 
 **VCS Baseline Version**:
-The designated version branch checked into version control (permanently set to 26.3) to preserve clean and uniform Git history.
+The designated version branch checked into version control (permanently set to 26.4) to preserve clean and uniform Git history.
 _Avoid_: Master version, Main branch
 
 **Full Build And Collect**:
@@ -114,7 +114,7 @@ Stonecutter's preprocessor mechanism reversing `//? if` conditional comments dir
 _Avoid_: Preprocessor, Macro rewrite
 
 **Versioned Subproject**:
-Fully-qualified subproject path (e.g. `:fabric:26.3`, `:forge:1.20`) isolating dependency resolution and client execution per version.
+Fully-qualified subproject path (e.g. `:fabric:26.4`, `:forge:1.20`) isolating dependency resolution and client execution per version.
 _Avoid_: Sub-module, Version folder
 
 **Frame Pacing Throttler**:
@@ -138,7 +138,7 @@ The settlement protocol of the VRAM Direct path: the Capture Engine surrenders a
 _Avoid_: Frame transfer, Ownership move, Fire-and-forget (which names the egress semantics, not the lifetime)
 
 **Renderpearl Capture Engine**:
-The unified capture implementation for Minecraft 26.3+ leveraging Mojang's Renderpearl graphics abstraction layer to capture frames across both OpenGL and Vulkan backends.
+The unified capture implementation for Minecraft 26.3+ leveraging Mojang's GpuDevice/RenderPipeline abstraction to capture frames across both OpenGL and Vulkan backends (the Renderpearl namespace in 26.3; re-homed to `com.mojang.blaze3d` in 26.4 with the same API generation).
 _Avoid_: Vulkan hook, RenderDoc capture
 
 **Frame Source**:
@@ -444,5 +444,5 @@ The Windows NT kernel handle representing an exported Vulkan memory allocation o
 _Avoid_: Win32 pointer, D3D resource, Windows fd
 
 **Render Stack Generation**:
-The three generations of Minecraft's client GPU abstraction the mod compiles against, expressed as Stonecutter constants: _Legacy GL_ (1.20 and 1.21.x, `OpenGlRamPipeline`, direct GL PBO readback), _blaze3d_ (26.1/26.2, `GpuDevice`/`CommandEncoder` under `com.mojang.blaze3d`, Vulkan backend only from 26.2), and _renderpearl_ (26.3+, the same abstraction re-homed to `com.mojang.renderpearl` with `FrontendGpuDevice`). Gates name the thing each version line introduces: `gpu_device` (≥26.1, the abstract device API), `vulkan_backend` (≥26.2, the game ships a Vulkan backend — driver extension support is probed at runtime, not here), `renderpearl_era` (≥26.3).
+The generations of Minecraft's client GPU abstraction the mod compiles against, expressed as Stonecutter constants: _Legacy GL_ (1.20 and 1.21.x, `OpenGlRamPipeline`, direct GL PBO readback), _blaze3d_ (26.1/26.2, `GpuDevice`/`CommandEncoder` under `com.mojang.blaze3d`, Vulkan backend only from 26.2), _renderpearl_ (26.3, the same abstraction re-homed to `com.mojang.renderpearl` with `FrontendGpuDevice`), and _blaze3d pipeline API_ (26.4, pipeline classes re-homed back to `com.mojang.blaze3d` while keeping the 26.3 `PipelineCache`/push-constant API generation). Gates name the API generation, not the package: `gpu_device` (≥26.1, the abstract device API), `vulkan_backend` (≥26.2, the game ships a Vulkan backend — driver extension support is probed at runtime, not here), `renderpearl_era` (≥26.3, the PipelineCache-based pipeline generation).
 _Avoid_: "26.3 pipeline" (the stack is era-scoped, not version-scoped), New/old pipeline without naming the generation
