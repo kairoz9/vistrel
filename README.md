@@ -7,7 +7,7 @@ played. Video prefers hardware encoding (NVENC or Vulkan Video). The connection
 is an end-to-end encrypted WebRTC peer link.
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Minecraft](https://img.shields.io/badge/Minecraft-1.20%20~%2026.3-green.svg)](#support-matrix)
+[![Minecraft](https://img.shields.io/badge/Minecraft-1.20%20~%2026.4-green.svg)](#support-matrix)
 [![Fabric](https://img.shields.io/badge/Fabric-%E2%9C%93-success.svg)](#support-matrix)
 [![NeoForge](https://img.shields.io/badge/NeoForge-%E2%9C%93-success.svg)](#support-matrix)
 [![Forge](https://img.shields.io/badge/Forge-%E2%9C%93-success.svg)](#support-matrix)
@@ -36,7 +36,7 @@ is an end-to-end encrypted WebRTC peer link.
 - **Low-latency input** — input feels immediate; SDL3 injection on 26.3+, GLFW
   on 1.20–26.2, adapting automatically with no setup.
 - **Multi-loader, multi-version** — Fabric / NeoForge / Forge across Minecraft
-  1.20–26.3 (see below).
+  1.20–26.4 (see below).
 
 ## Support Matrix
 
@@ -44,14 +44,14 @@ is an end-to-end encrypted WebRTC peer link.
 
 | Minecraft      | Fabric | NeoForge | Forge | Java (host) | VRAM Direct | Hardware encoding    |
 | -------------- | :----: | :------: | :---: | ----------- | :---------: | -------------------- |
-| 26.2 ~ 26.3    |   ✓    |    ✓     |   —   | 25          |      ✓      | NVENC + Vulkan Video |
+| 26.2 ~ 26.4    |   ✓    |    ✓     |   —   | 25          |      ✓      | NVENC + Vulkan Video |
 | 26.1           |   ✓    |    ✓     |   —   | 25          |      —      | NVENC only           |
 | 1.21 ~ 1.21.11 |   ✓    |    ✓     |   —   | 21          |      —      | NVENC only           |
 | 1.20 ~ 1.20.1  |   ✓    |    —     |   ✓   | 17          |      —      | NVENC only           |
 
 **Encoder — results depend on the GPU:**
 
-- **NVIDIA** — hardware encoding on every supported Minecraft line (1.20–26.3). **Recommended**.
+- **NVIDIA** — hardware encoding on every supported Minecraft line (1.20–26.4). **Recommended**.
 - **AMD / Intel** — hardware encoding only on Minecraft 26.2+ and only on GPUs that support Vulkan Video.
 - **Anything else** — OpenH264 software encoding. Works everywhere, but costs more CPU.
 
@@ -68,13 +68,17 @@ OpenH264 software encoding is available on every Minecraft line and every GPU; t
 | 26.1           | `0.144.1+26.1` | `0.18.4`      |
 | 26.2           | `0.152.2+26.2` | `0.18.4`      |
 | 26.3           | `0.160.6+26.3` | `0.19.3`      |
+| 26.4           | `0.169.2+26.4` | `0.20.1`      |
+
+> **NeoForge 26.4** currently publishes only `26.4.0.0-beta`; the 26.4 build targets that
+> release, and its dependency floor will move to the first stable build once available.
 
 ## Getting Started
 
 ### 1. Install
 
 Download the jar matching the Minecraft version and loader from
-[Releases](../../releases) — for example `vistrel-fabric-26.3-0.2.0.jar` — and
+[Releases](../../releases) — for example `vistrel-fabric-26.4-0.2.0.jar` — and
 drop it into the `mods/` directory.
 
 ### 2. Start the service
@@ -151,8 +155,8 @@ host's `192.168` / `10` / `172.16` LAN address in preference to a Tailscale
 set `bindAddress` to the Tailscale IP.
 
 **Which jar do I need?**
-One per game-version line and loader — five Fabric builds (1.20, 1.21, 26.1,
-26.2, 26.3), four NeoForge builds and one Forge build for 1.20. It must match
+One per game-version line and loader — six Fabric builds (1.20, 1.21, 26.1,
+26.2, 26.3, 26.4), five NeoForge builds and one Forge build for 1.20. It must match
 both the Minecraft version and the loader; they are not interchangeable. The
 loader and game-version tags on each file indicate exactly which one to pick.
 See the [Support Matrix](#support-matrix) above.
@@ -180,24 +184,24 @@ cd rust-native && cargo build --release
 # Output: build/libs/vistrel-<loader>-<version>-<modversion>.jar
 
 # 3. Build a single combination
-./gradlew :fabric:26.3:assemble
+./gradlew :fabric:26.4:assemble
 ./gradlew :neoforge:1.21:assemble
 ./gradlew :forge:1.20:assemble
 
 # 4. Launch a client
-./gradlew :fabric:26.3:runClient
+./gradlew :fabric:26.4:runClient
 ```
 
 ### Multi-version development (Stonecutter)
 
 The project uses [Stonecutter](https://stonecutter.kikugie.dev/). Core code lives
 in `common`; each loader module is a thin bootstrap. Cross-version differences are
-expressed with `//? if >=26.3` conditional comments. To debug a specific version
+expressed with `//? if >=26.4` conditional comments. To debug a specific version
 in the IDE, switch the source view:
 
 ```bash
 ./gradlew "Set active project to 1.21"     # switch the IDE view
-./gradlew "Reset active project"           # reset to the 26.3 baseline (run before committing)
+./gradlew "Reset active project"           # reset to the 26.4 baseline (run before committing)
 ```
 
 ### Module layout

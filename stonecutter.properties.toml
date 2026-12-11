@@ -7,6 +7,11 @@
 # 模组身份与元数据在 gradle.properties。
 
 
+["26.4"]
+minecraft.version_range = "[26.4, 26.5)"
+java.version = 25
+loomx.obfuscated = false
+
 ["26.3"]
 minecraft.version_range = "[26.3, 26.4)"
 java.version = 25
@@ -34,6 +39,10 @@ loomx.obfuscated = true
 
 
 # ========== Fabric ==========
+[fabric."26.4"]
+deps.api_version = "0.169.2+26.4"
+deps.loader_version = "0.20.1"
+
 [fabric."26.3"]
 deps.api_version = "0.160.6+26.3"
 deps.loader_version = "0.19.3"
@@ -58,6 +67,10 @@ deps.loader_version = "0.15.0"
 # ========== NeoForge ==========
 [neoforge]
 deps.loader_version = "4"
+
+# 26.4 首个公开发布仅有 beta 构建；待稳定版发布后替换 api_version 即可
+[neoforge."26.4"]
+deps.api_version = "26.4.0.0-beta"
 
 [neoforge."26.3"]
 deps.api_version = "26.3.0.76"

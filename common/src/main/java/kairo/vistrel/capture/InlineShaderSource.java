@@ -1,7 +1,7 @@
 package kairo.vistrel.capture;
 
 //? if renderpearl_era {
-import com.mojang.renderpearl.api.pipeline.ShaderSource;
+import com.mojang.blaze3d.pipeline.ShaderSource;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.packs.resources.ResourceManager;
@@ -13,13 +13,17 @@ import java.util.HashMap;
 import java.util.Map;
 
 /**
- * 内嵌着色器源：vistrel 自有 GLSL 走字符串常量，minecraft:core/screenquad 顶点着色器委托
+ * 内嵌着色器源：vistrel 自有 GLSL 走字符串常量，vanilla 全屏三角顶点着色器委托
  * 资源管理器读 vanilla 原件防跨版本漂移。经设备源码注入接口编译，不依赖资源重载后的
  * 管线缓存，启动窗口期即可用
  */
 final class InlineShaderSource implements ShaderSource {
     private final ResourceManager resources;
     private final Map<String, String> vanillaCache = new HashMap<>();
+    /**
+     * include 结果持有原生内存，生命周期绑定本对象：随管线缓存关闭统一释放
+     */
+    private final Map<Identifier, ShaderSource.CachedIncludeSource> includeCache = new HashMap<>();
 
     InlineShaderSource(ResourceManager resources) {
         this.resources = resources;
@@ -32,13 +36,20 @@ final class InlineShaderSource implements ShaderSource {
 
     @Override
     public ShaderSource.CachedIncludeSource getInclude(Identifier id) {
-        // 自有着色器与 vanilla screenquad 均无 #include，include 回调恒拒答
-        return ShaderSource.CachedIncludeSource.createError("内嵌源不支持 include: " + id);
+        if ("vistrel".equals(id.getNamespace())) {
+            return ShaderSource.CachedIncludeSource.createError("内嵌源不支持 include: " + id);
+        }
+        // vanilla 全屏三角自 26.4 起经 #include 引入 fullscreen_triangle.glsl；
+        // 结果缓存在本对象内，编译结束不释放，随 close 统一回收
+        return includeCache.computeIfAbsent(id, key -> ShaderSource.CachedIncludeSource.create(key, readInclude(key)));
     }
 
     @Override
     public void close() {
-        // 纯 Java 持有，无原生资源
+        for (ShaderSource.CachedIncludeSource include : includeCache.values()) {
+            include.close();
+        }
+        includeCache.clear();
     }
 
     private String load(Identifier id, ShaderType type) {
@@ -57,6 +68,16 @@ final class InlineShaderSource implements ShaderSource {
             return new String(in.readAllBytes(), StandardCharsets.UTF_8);
         } catch (IOException e) {
             throw new UncheckedIOException("读取 vanilla 着色器失败: " + id, e);
+        }
+    }
+
+    // include 的 id 是带 .glsl 后缀的裸路径，磁盘资源固定落在 shaders/include/ 下
+    private String readInclude(Identifier id) {
+        Identifier path = Identifier.fromNamespaceAndPath(id.getNamespace(), "shaders/include/" + id.getPath());
+        try (InputStream in = resources.open(path)) {
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new UncheckedIOException("读取 vanilla 着色器 include 失败: " + id, e);
         }
     }
 

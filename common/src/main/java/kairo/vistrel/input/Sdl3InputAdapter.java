@@ -41,8 +41,12 @@ public class Sdl3InputAdapter extends InputAdapter {
         if (sdlKey == 0) {
             sdlKey = scancode;
         }
-
-        KeyEvent keyEvent = new KeyEvent(scancode, sdlKey, currentModifiers);
+        //? if >=26.4 {
+        KeyEvent keyEvent = new KeyEvent(scancode, sdlKey, currentModifiers, rawAction == ACTION_REPEAT);
+        //? } else {
+        /*KeyEvent keyEvent = new KeyEvent(scancode, sdlKey, currentModifiers);
+        */
+        //? }
         mc.keyboardHandler.keyPress(windowHandle, action, keyEvent);
     }
 
