@@ -342,7 +342,8 @@ public class RenderpearlVramPipeline implements FrameSource {
      * 槽位附件格式的 render pass 布局：同格式复用同一实例，保证管线缓存键稳定
      */
     private RenderPassLayout blitLayout(GpuFormat format) {
-        return this.blitLayouts.computeIfAbsent(format, value -> RenderPassLayout.simple("Vistrel Blit", value, 0));
+        // simple 的第三个参数是颜色附件数量，必须至少为 1：blit 只写单一颜色目标
+        return this.blitLayouts.computeIfAbsent(format, value -> RenderPassLayout.simple("Vistrel Blit", value, 1));
     }
 
     //? }

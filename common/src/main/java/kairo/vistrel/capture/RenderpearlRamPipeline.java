@@ -440,7 +440,8 @@ public class RenderpearlRamPipeline implements FrameSource {
     }
 
     private RenderPassLayout blitLayout(GpuFormat format) {
-        return this.blitLayouts.computeIfAbsent(format, value -> RenderPassLayout.simple("Vistrel Blit", value, 0));
+        // simple 的第三个参数是颜色附件数量，必须至少为 1：blit 只写单一颜色目标
+        return this.blitLayouts.computeIfAbsent(format, value -> RenderPassLayout.simple("Vistrel Blit", value, 1));
     }
 
     //? }
