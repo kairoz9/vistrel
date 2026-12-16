@@ -7,6 +7,8 @@ import com.google.gson.JsonParser;
 import kairo.vistrel.Constants;
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.ClientEvent;
+import kairo.vistrel.streaming.DownloadTicketGate;
+import kairo.vistrel.streaming.DownloadRegistry;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.util.Addresses;
@@ -23,11 +25,16 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.net.SocketAddress;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Base64;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -54,6 +61,8 @@ public class SignalingServer {
     private volatile java.util.function.Consumer<String> textInputSink;
     private final AtomicReference<String> password = new AtomicReference<>(null);
     private final AtomicReference<Channel> activeChannel = new AtomicReference<>(null);
+    // 一次性下载票据闸门（与业务层共享同一注册表实例）
+    private final DownloadTicketGate downloads;
     // 认证节流器
     private final AuthThrottle throttle = new AuthThrottle();
     private final AtomicInteger connectionCount = new AtomicInteger();
@@ -64,7 +73,16 @@ public class SignalingServer {
     private volatile boolean accepting = false;
 
     public SignalingServer(SignalingDelegate delegate) {
+        this(delegate, new DownloadRegistry());
+    }
+
+    /**
+     * @param delegate  信令委托
+     * @param downloads 一次性下载票据闸门
+     */
+    public SignalingServer(SignalingDelegate delegate, DownloadTicketGate downloads) {
         this.delegate = delegate;
+        this.downloads = Objects.requireNonNull(downloads, "downloads");
     }
 
     /**
@@ -140,6 +158,7 @@ public class SignalingServer {
             return;
         }
         accepting = false;
+        downloads.clear();
 
         Channel cur = activeChannel.getAndSet(null);
         if (cur != null && cur.isActive()) {
@@ -162,6 +181,7 @@ public class SignalingServer {
         if (!running) {
             return;
         }
+        downloads.clear();
         stopAccepting();
         running = false;
 
@@ -216,6 +236,24 @@ public class SignalingServer {
      */
     public void pushEvent(ClientEvent event) {
         sendToActiveClient(GSON.toJson(event));
+    }
+
+    /**
+     * 过滤下载文件名中的控制字符与引号/反斜杠，防止响应头注入
+     */
+    private static String sanitizeDownloadFilename(String raw) {
+        StringBuilder clean = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c < 0x20 || c == 0x7f || c == '"' || c == '\\') {
+                continue;
+            }
+            clean.append(c);
+        }
+        if (clean.length() == 0) {
+            clean.append("vistrel-download.png");
+        }
+        return clean.toString();
     }
 
     /**
@@ -598,10 +636,80 @@ public class SignalingServer {
                     );
                     return;
                 }
+                if (cleanUri.startsWith(DownloadTicketGate.PATH_PREFIX)) {
+                    String token = cleanUri.substring(DownloadTicketGate.PATH_PREFIX.length());
+                    handleDownload(ctx, token);
+                    return;
+                }
                 // 静态文件分发
                 handleStaticFile(ctx, uri);
             } else {
                 sendError(ctx, HttpError.METHOD_NOT_ALLOWED);
+            }
+        }
+
+        /**
+         * 一次性下载：消费 token 并校验活跃会话与文件存在后流式返回附件；失败统一 404
+         */
+        private void handleDownload(ChannelHandlerContext ctx, String token) {
+            Channel active = activeChannel.get();
+            DownloadTicketGate.Entry entry = active != null && active.isActive() ? downloads.claim(token, active) : null;
+            if (entry == null) {
+                sendError(ctx, HttpError.NOT_FOUND);
+                return;
+            }
+            Path file = entry.path();
+            if (!Files.isRegularFile(file)) {
+                sendError(ctx, HttpError.NOT_FOUND);
+                return;
+            }
+            FileChannel fileChannel;
+            try {
+                fileChannel = FileChannel.open(file, StandardOpenOption.READ);
+            } catch (IOException e) {
+                sendError(ctx, HttpError.NOT_FOUND);
+                return;
+            }
+            long size;
+            try {
+                size = fileChannel.size();
+            } catch (IOException e) {
+                closeQuietly(fileChannel);
+                sendError(ctx, HttpError.NOT_FOUND);
+                return;
+            }
+
+            String headers = httpStatusLine(200, "OK")
+                    + httpHeader("Content-Type", entry.contentType())
+                    + httpHeader("Content-Length", Long.toString(size))
+                    + httpHeader(
+                            "Content-Disposition",
+                            "attachment; filename=\"" + sanitizeDownloadFilename(entry.downloadName()) + "\""
+            )
+                    + httpHeader("Cache-Control", "no-store")
+                    + httpHeader("X-Content-Type-Options", "nosniff")
+                    + httpHeader("Connection", "close")
+                    // 空行终结头部区
+            + "\r\n";
+            ByteBuf headerBuf = Unpooled.wrappedBuffer(headers.getBytes(StandardCharsets.ISO_8859_1));
+            DefaultFileRegion region = new DefaultFileRegion(fileChannel, 0, size);
+            try {
+                ctx.write(headerBuf);
+                ctx.writeAndFlush(region).addListener(future -> {
+                    closeQuietly(fileChannel);
+                    ctx.close();
+                });
+            } catch (Throwable t) {
+                closeQuietly(fileChannel);
+                ctx.close();
+            }
+        }
+
+        private static void closeQuietly(FileChannel fileChannel) {
+            try {
+                fileChannel.close();
+            } catch (IOException ignored) {
+                // 连接收尾：关闭失败不影响释放
             }
         }
 
@@ -752,8 +860,12 @@ public class SignalingServer {
                 releaseAuthSlot();
                 authenticated = true;
             }
-            // 抢占机制：若已有旧连接，向旧连接发送 4001 Preempted 帧并断开
+            // 抢占旧会话并作废其未使用下载链接
             Channel prev = activeChannel.getAndSet(ctx.channel());
+            if (prev != null && prev != ctx.channel()) {
+                downloads.closeSession(prev);
+            }
+            downloads.activateSession(ctx.channel());
             if (prev != null && prev != ctx.channel() && prev.isActive()) {
                 prev.writeAndFlush(WebSocketFrameCodec.closeFrame(4001, "Preempted by new session"));
                 prev.close();
@@ -847,6 +959,7 @@ public class SignalingServer {
         @Override
         public void channelInactive(ChannelHandlerContext ctx) throws Exception {
             super.channelInactive(ctx);
+            downloads.closeSession(ctx.channel());
             releaseAuthSlot();
             if (activeChannel.compareAndSet(ctx.channel(), null)) {
                 if (delegate != null) {

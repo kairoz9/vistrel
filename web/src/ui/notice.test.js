@@ -110,4 +110,27 @@ describe("通知单例", () => {
         button.click();
         expect(action).toHaveBeenCalledWith("标题", "内容");
     });
+
+    it("dismiss：收起当前一次性卡片并停止自动收起计时", async () => {
+        const { notice, dismiss } = await freshNotice();
+        notice({ text: "已保存截图", title: "已保存截图", timeoutMs: 10000 });
+        const el = document.querySelector(".toast");
+        expect(el.classList.contains("fade-hidden")).toBe(false);
+        dismiss();
+        expect(el.classList.contains("fade-hidden")).toBe(true);
+        vi.advanceTimersByTime(10000);
+        expect(el.classList.contains("fade-hidden")).toBe(true);
+    });
+
+    it("dismiss：一次性卡片遮蔽常驻 pin 时收起后恢复常驻内容", async () => {
+        const { pin, notice, dismiss } = await freshNotice();
+        pin("点击画面锁定鼠标");
+        notice({ text: "已保存截图", title: "已保存截图", actions: [{ label: "下载", onClick: () => {} }] });
+        vi.advanceTimersByTime(160);
+        expect(document.querySelector(".toast").textContent).toContain("已保存截图");
+        dismiss();
+        const el = document.querySelector(".toast");
+        expect(el.textContent).toContain("点击画面锁定鼠标");
+        expect(el.classList.contains("fade-hidden")).toBe(false);
+    });
 });

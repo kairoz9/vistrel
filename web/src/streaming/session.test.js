@@ -348,7 +348,7 @@ describe("信令下行分流", () => {
         expect(FakeWebSocket.instances).toHaveLength(2);
     });
 
-    it("控制通道三类动作转 action 事件", async () => {
+    it("控制通道动作转 action 事件", async () => {
         const { session } = makeSession();
         const actions = [];
         session.on("action", (action) => actions.push(action));
@@ -356,11 +356,36 @@ describe("信令下行分流", () => {
         await session.handleSignalingMessage(JSON.stringify({ type: "open_url", value: "https://example.com" }));
         await session.handleSignalingMessage(JSON.stringify({ type: "clipboard_write", value: "text" }));
         await session.handleSignalingMessage(JSON.stringify({ type: "open_url", value: 42 }));
+        await session.handleSignalingMessage(
+            JSON.stringify({
+                type: "screenshot",
+                name: "vistrel-2026-12-16_12.34.56.png",
+                url: "/api/download/abc",
+            }),
+        );
         expect(actions).toEqual([
             { type: "cursor", visible: true, x: 5, y: 6 },
             { type: "open-url", url: "https://example.com" },
             { type: "clipboard", text: "text" },
+            { type: "screenshot", name: "vistrel-2026-12-16_12.34.56.png", url: "/api/download/abc" },
         ]);
+    });
+
+    it("非法 screenshot 字段与非同源 URL 被忽略", async () => {
+        const { session } = makeSession();
+        const actions = [];
+        session.on("action", (action) => actions.push(action));
+        const badMessages = [
+            { type: "screenshot", name: 42, url: "/api/download/abc" },
+            { type: "screenshot", name: "vistrel-a.png", url: 42 },
+            { type: "screenshot", name: "vistrel-a.png", url: "https://evil.example/api/download/abc" },
+            { type: "screenshot", name: "vistrel-a.png", url: "/other/abc" },
+            { type: "screenshot", name: "vistrel-a.png" },
+        ];
+        for (const msg of badMessages) {
+            await session.handleSignalingMessage(JSON.stringify(msg));
+        }
+        expect(actions).toEqual([]);
     });
 
     it("坏 JSON 吞掉不外泄", async () => {

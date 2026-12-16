@@ -51,4 +51,16 @@ public sealed interface ClientEvent {
             return new DisplayGeometry("display_geometry", width, height);
         }
     }
+
+    /**
+     * 截图透传：通知当前 Remote Player 截图已保存
+     *
+     * <p>{@code name} 为带 {@code vistrel-} 前缀的下载文件名，{@code url} 为同源相对下载路径；
+     * 只下发元数据，截图字节经 HTTP 下载端点按需拉取。
+     */
+    record Screenshot(String type, String name, String url) implements ClientEvent {
+        public static Screenshot of(String name, String url) {
+            return new Screenshot("screenshot", name, url);
+        }
+    }
 }

@@ -1,6 +1,11 @@
 package kairo.vistrel.streaming.signaling;
 
+import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import kairo.vistrel.streaming.ClientEvent;
+import kairo.vistrel.streaming.DownloadTicketGate;
+import kairo.vistrel.streaming.DownloadRegistry;
+import kairo.vistrel.streaming.DownloadTicketIssuer;
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.SessionServer;
@@ -9,11 +14,15 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -26,6 +35,8 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 class SignalingServerTest {
     private static final byte[] MASK = {0x12, 0x34, 0x56, 0x78};
+    @TempDir
+    Path tempDir;
 
     /**
      * 手搓带掩码的客户端 text 帧（对撞 oracle，协议知识不与被测代码共享）
@@ -778,5 +789,212 @@ class SignalingServerTest {
         EmbeddedChannel ch = authenticatedWebSocket(server);
         ch.finishAndReleaseAll();
         Assertions.assertEquals(1, rec.closeCount.get(), "WS 关闭必须恰好通知一次会话终结");
+    }
+
+    /**
+     * 按生产路径签发下载链接并经 pushEvent 下发，读回 screenshot 事件 JSON
+     */
+    private static JsonObject publishAndReadDownloadEvent(
+            SignalingServer server,
+            DownloadRegistry registry,
+            EmbeddedChannel ws,
+            Path file
+    ) throws Exception {
+        String downloadName = "vistrel-" + file.getFileName();
+        DownloadTicketIssuer.Ticket ticket = registry.issue(file, downloadName, "image/png");
+        Assertions.assertNotNull(ticket, "活跃会话应能签发下载链接");
+        server.pushEvent(ClientEvent.Screenshot.of(downloadName, ticket.url()));
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        ByteBuf frame = null;
+        while (frame == null && System.nanoTime() < deadline) {
+            ws.runPendingTasks();
+            frame = ws.readOutbound();
+            if (frame == null) {
+                Thread.sleep(10);
+            }
+        }
+        Assertions.assertNotNull(frame, "下发截图通知后活跃会话必须收到 screenshot 事件");
+        // 剥离服务端无掩码 WS 帧头
+        int opcode = frame.readUnsignedByte() & 0x0F;
+        Assertions.assertEquals(0x1, opcode, "screenshot 事件必须是 WebSocket 文本帧");
+        int length = frame.readUnsignedByte() & 0x7F;
+        if (length == 126) {
+            length = frame.readUnsignedShort();
+        } else if (length == 127) {
+            length = (int) frame.readLong();
+        }
+        byte[] payload = new byte[length];
+        frame.readBytes(payload);
+        frame.release();
+        return JsonParser.parseString(new String(payload, StandardCharsets.UTF_8)).getAsJsonObject();
+    }
+
+    /**
+     * 原始 socket HTTP GET，读完整个响应
+     */
+    private static byte[] rawHttpGet(int port, String uri) throws IOException {
+        try (Socket socket = new Socket("127.0.0.1", port)) {
+            socket.setSoTimeout(3000);
+            socket
+                .getOutputStream()
+                .write(("GET " + uri + " HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\nConnection: close\r\n\r\n")
+                    .getBytes(StandardCharsets.ISO_8859_1)
+                );
+            socket.getOutputStream().flush();
+            return socket.getInputStream().readAllBytes();
+        }
+    }
+
+    private static int headerEnd(byte[] raw) {
+        for (int i = 0; i <= raw.length - 4; i++) {
+            if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n') {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    @Test
+    void testDownloadEventPushesRelativeUrlAndDownloadsOnce() throws Exception {
+        DownloadRegistry registry = new DownloadRegistry();
+        SignalingServer server = new SignalingServer(new RecordingDelegate(), registry);
+        server.setPassword("pass123");
+        server.start("127.0.0.1", 0, "pass123");
+        EmbeddedChannel ws = null;
+        try {
+            ws = authenticatedWebSocket(server);
+            Path file = tempDir.resolve("2026-12-16_12.34.56.png");
+            byte[] png = new byte[] {(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 1, 2, 3, (byte) 0xff};
+            Files.write(file, png);
+
+            JsonObject event = publishAndReadDownloadEvent(server, registry, ws, file);
+            Assertions.assertEquals("screenshot", event.get("type").getAsString());
+            Assertions.assertEquals("vistrel-2026-12-16_12.34.56.png", event.get("name").getAsString());
+            String url = event.get("url").getAsString();
+            Assertions.assertTrue(
+                    url.startsWith(DownloadTicketGate.PATH_PREFIX) && url.length() > DownloadTicketGate.PATH_PREFIX.length(),
+                    "URL 必须是带 token 的同源相对路径: " + url
+            );
+
+            byte[] raw = rawHttpGet(server.boundPort(), url);
+            int end = headerEnd(raw);
+            Assertions.assertTrue(end > 0, "响应必须包含完整 HTTP 头部");
+            String head = new String(raw, 0, end, StandardCharsets.ISO_8859_1);
+            Assertions.assertTrue(head.startsWith("HTTP/1.1 200 OK"), "下载必须 200: " + head);
+            Assertions.assertTrue(head.contains("Content-Type: image/png"), "PNG 类型头缺失: " + head);
+            Assertions.assertTrue(head.contains("Content-Length: " + png.length), "长度头缺失: " + head);
+            Assertions.assertTrue(
+                    head.contains("Content-Disposition: attachment; filename=\"vistrel-2026-12-16_12.34.56.png\""),
+                    "附件名必须带 vistrel- 前缀: " + head
+            );
+            Assertions.assertTrue(head.contains("Cache-Control: no-store"), "禁止缓存头缺失: " + head);
+            Assertions.assertTrue(head.contains("X-Content-Type-Options: nosniff"), "nosniff 头缺失: " + head);
+            Assertions.assertTrue(head.contains("Connection: close"), "关闭连接头缺失: " + head);
+            byte[] body = Arrays.copyOfRange(raw, end + 4, raw.length);
+            Assertions.assertArrayEquals(png, body, "响应体必须与文件字节一致");
+
+            byte[] second = rawHttpGet(server.boundPort(), url);
+            String secondHead = new String(second, StandardCharsets.ISO_8859_1);
+            Assertions.assertTrue(secondHead.startsWith("HTTP/1.1 404"), "一次性链接二次 GET 必须 404: " + secondHead);
+        } finally {
+            if (ws != null) {
+                ws.finishAndReleaseAll();
+            }
+            server.stop();
+        }
+    }
+
+    @Test
+    void testDownloadServesRegisteredContentType() throws Exception {
+        DownloadRegistry registry = new DownloadRegistry();
+        SignalingServer server = new SignalingServer(new RecordingDelegate(), registry);
+        server.setPassword("pass123");
+        EmbeddedChannel ws = authenticatedWebSocket(server);
+        Path file = tempDir.resolve("archive.zip");
+        Files.write(file, new byte[] {1, 2, 3});
+
+        DownloadTicketIssuer.Ticket ticket = registry.issue(file, "vistrel-archive.zip", "application/zip");
+        Assertions.assertNotNull(ticket, "活跃会话应能签发下载链接");
+        String response = httpGet(server, ticket.url());
+        Assertions.assertTrue(response.startsWith("HTTP/1.1 200 OK"), "正常下载应 200: " + response);
+        Assertions.assertTrue(response.contains("Content-Type: application/zip"), "Content-Type 必须来自注册条目: "
+                + response);
+        ws.finishAndReleaseAll();
+    }
+
+    @Test
+    void testDownloadRejectsInvalidMissingDeletedAndInactiveCases() throws Exception {
+        DownloadRegistry registry = new DownloadRegistry();
+        SignalingServer server = new SignalingServer(new RecordingDelegate(), registry);
+        server.setPassword("pass123");
+        // 无活跃会话
+        String malformed = httpGet(server, DownloadTicketGate.PATH_PREFIX + "not-a-token");
+        Assertions.assertTrue(malformed.startsWith("HTTP/1.1 404"), "畸形 token 必须 404: " + malformed);
+        String unknown = httpGet(server, DownloadTicketGate.PATH_PREFIX + "A".repeat(22));
+        Assertions.assertTrue(unknown.startsWith("HTTP/1.1 404"), "未知 token 必须 404: " + unknown);
+
+        EmbeddedChannel ws = authenticatedWebSocket(server);
+        Path file = tempDir.resolve("shot.png");
+        Files.write(file, new byte[] {1, 2, 3});
+        JsonObject event = publishAndReadDownloadEvent(server, registry, ws, file);
+        String url = event.get("url").getAsString();
+        // 文件已删除
+        Files.delete(file);
+        String deleted = httpGet(server, url);
+        Assertions.assertTrue(deleted.startsWith("HTTP/1.1 404"), "文件已被移除必须 404: " + deleted);
+        // 会话关闭后旧 token 失效
+        Files.write(file, new byte[] {4, 5, 6});
+        JsonObject secondEvent = publishAndReadDownloadEvent(server, registry, ws, file);
+        String secondUrl = secondEvent.get("url").getAsString();
+        ws.finishAndReleaseAll();
+        String afterClose = httpGet(server, secondUrl);
+        Assertions.assertTrue(afterClose.startsWith("HTTP/1.1 404"), "会话关闭后旧 token 必须 404: " + afterClose);
+    }
+
+    @Test
+    void testDownloadInvalidatedWhenPreemptedByNewOffer() throws Exception {
+        DownloadRegistry registry = new DownloadRegistry();
+        SignalingServer server = new SignalingServer(new RecordingDelegate(), registry);
+        server.setPassword("pass123");
+
+        EmbeddedChannel first = authenticatedWebSocket(server);
+        Path file = tempDir.resolve("preempt.png");
+        Files.write(file, new byte[] {9, 8, 7});
+        JsonObject event = publishAndReadDownloadEvent(server, registry, first, file);
+        String url = event.get("url").getAsString();
+
+        EmbeddedChannel second = authenticatedWebSocket(server);
+        String afterPreempt = httpGet(server, url);
+        Assertions.assertTrue(afterPreempt.startsWith("HTTP/1.1 404"), "被新 offer 抢占后旧 token 必须 404: " + afterPreempt);
+        first.finishAndReleaseAll();
+        second.finishAndReleaseAll();
+    }
+
+    @Test
+    void testDownloadHeadersNotInjectedByFileName() throws Exception {
+        DownloadRegistry registry = new DownloadRegistry();
+        SignalingServer server = new SignalingServer(new RecordingDelegate(), registry);
+        server.setPassword("pass123");
+        EmbeddedChannel ws = authenticatedWebSocket(server);
+        Path file = tempDir.resolve("bad\"\r\nX-Injected: 1.png");
+        Files.write(file, new byte[] {1, 2, 3});
+
+        DownloadTicketIssuer.Ticket ticket = registry.issue(file, "vistrel-bad\"\r\nX-Injected: 1.png", "image/png");
+        Assertions.assertNotNull(ticket, "活跃会话应能签发下载链接");
+        String response = httpGet(server, ticket.url());
+        int end = response.indexOf("\r\n\r\n");
+        Assertions.assertTrue(response.startsWith("HTTP/1.1 200 OK"), "正常下载应 200: " + response);
+        Assertions.assertTrue(end > 0);
+        String headerBlock = response.substring(0, end);
+        String[] lines = headerBlock.split("\r\n");
+        Assertions.assertEquals(7, lines.length, "文件名中的换行不得产生额外响应头: " + headerBlock);
+        for (String line : lines) {
+            Assertions.assertFalse(line.startsWith("X-Injected"), "响应头不得被文件名注入: " + headerBlock);
+        }
+        Assertions.assertTrue(
+                headerBlock.contains("Content-Disposition: attachment; filename=\"vistrel-badX-Injected: 1.png\""),
+                "引号与控制字符必须被过滤: " + headerBlock
+        );
+        ws.finishAndReleaseAll();
     }
 }

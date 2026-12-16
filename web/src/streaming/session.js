@@ -356,6 +356,15 @@ export class StreamingSession {
                 if (typeof msg.value === "string") {
                     this.emit(SESSION_EVENTS.ACTION, { type: "clipboard", text: msg.value });
                 }
+            } else if (msg.type === CONTROL_IN.SCREENSHOT) {
+                // 仅接受同源下载路径
+                if (
+                    typeof msg.name === "string" &&
+                    typeof msg.url === "string" &&
+                    msg.url.startsWith("/api/download/")
+                ) {
+                    this.emit(SESSION_EVENTS.ACTION, { type: "screenshot", name: msg.name, url: msg.url });
+                }
             }
         } catch (e) {
             console.error("Vistrel: Error handling signaling message:", e);

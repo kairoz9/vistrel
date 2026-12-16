@@ -48,6 +48,7 @@ export const CONTROL_IN = {
     CURSOR_STATE: "cursor_state",
     OPEN_URL: "open_url",
     CLIPBOARD_WRITE: "clipboard_write",
+    SCREENSHOT: "screenshot",
 };
 // 数据通道输入协议类型头
 export const INPUT_PACKET_TYPE = {
