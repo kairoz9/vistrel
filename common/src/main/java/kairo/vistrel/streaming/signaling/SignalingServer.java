@@ -5,10 +5,10 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import kairo.vistrel.Constants;
+import kairo.vistrel.streaming.ProfileCoordinatorPort;
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.DownloadTicketGate;
-import kairo.vistrel.streaming.DownloadRegistry;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.util.Addresses;
@@ -39,11 +39,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 /**
  * 基于 Minecraft 原生 Netty 构建的轻量嵌入式 HTTP 与 WebSocket 信令服务
  */
-public class SignalingServer {
+public final class SignalingServer {
     private static final Gson GSON = new Gson();
     private static final String WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     // 单条输入文本的传输上限：与正向剪贴板转发的 8192 对称，容纳反向粘贴
@@ -54,11 +55,14 @@ public class SignalingServer {
     private static final long GEOMETRY_UNSENT = -1L;
     // 信令委托
     private final SignalingDelegate delegate;
-    // 档位协调器
-    private volatile ProfileCoordinator profileCoordinator;
+    // 档位协调端口：规划、落账、关闭复位与显示几何推送都由它驱动
+    private final ProfileCoordinatorPort profile;
     // 最近一次已下发（Answer 或推送）的显示几何；等值唤醒不重发
     private final AtomicLong sentGeometry = new AtomicLong(GEOMETRY_UNSENT);
-    private volatile java.util.function.Consumer<String> textInputSink;
+    // 浏览器文本输入出口：认证通过的文本帧直达，关入口后静默丢弃
+    private final Consumer<String> textInput;
+    // 文本输入通道是否开放：关入口即关闭，不放行僵尸连接的迟到文本
+    private volatile boolean textInputOpen = true;
     private final AtomicReference<String> password = new AtomicReference<>(null);
     private final AtomicReference<Channel> activeChannel = new AtomicReference<>(null);
     // 一次性下载票据闸门（与业务层共享同一注册表实例）
@@ -72,30 +76,24 @@ public class SignalingServer {
     private volatile boolean running = false;
     private volatile boolean accepting = false;
 
-    public SignalingServer(SignalingDelegate delegate) {
-        this(delegate, new DownloadRegistry());
-    }
-
     /**
      * @param delegate  信令委托
      * @param downloads 一次性下载票据闸门
+     * @param profile   档位协调端口：offer 规划 / Answer 落账 / 偏好同步 / 关闭复位经它直达
+     * @param textInput 浏览器文本输入出口，非 {@code null}
      */
-    public SignalingServer(SignalingDelegate delegate, DownloadTicketGate downloads) {
-        this.delegate = delegate;
+    public SignalingServer(
+            SignalingDelegate delegate,
+            DownloadTicketGate downloads,
+            ProfileCoordinatorPort profile,
+            Consumer<String> textInput
+    ) {
+        this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.downloads = Objects.requireNonNull(downloads, "downloads");
-    }
-
-    /**
-     * 注入档位协调器（信令开张前调用）：offer 快照/视口/BPP 与 settings 分发的直达通道；
-     * 同时登记唤醒，把显示几何的变化推给浏览器（Answer 已带初值，等值不重发）
-     *
-     * @param worker 档位协调器；offer 规划 / Answer 落账 / 关闭复位均经它直达
-     */
-    public void setProfileCoordinator(ProfileCoordinator worker) {
-        this.profileCoordinator = worker;
-        if (worker != null) {
-            worker.addListener(this::onSessionStateChanged);
-        }
+        this.profile = Objects.requireNonNull(profile, "profile");
+        this.textInput = Objects.requireNonNull(textInput, "textInput");
+        // 显示几何变化唤醒推给浏览器（Answer 已带初值，等值不重发）
+        profile.addListener(this::onSessionStateChanged);
     }
 
     /**
@@ -112,6 +110,7 @@ public class SignalingServer {
         if (running) {
             return;
         }
+        textInputOpen = true;
         setPassword(initialPassword);
         // 主机名走本机 DNS 解析：解析不出或解析出的地址不归属本机时由 bind 直接报错，不静默回退
         InetAddress bindTo;
@@ -154,6 +153,7 @@ public class SignalingServer {
      * 停止接客：关监听端口与当前连接，引擎与 Netty 线程组保持存活供 {@link #stop()} 收尾；幂等
      */
     public synchronized void stopAccepting() {
+        textInputOpen = false;
         if (!accepting) {
             return;
         }
@@ -275,8 +275,7 @@ public class SignalingServer {
      * 迟到的唤醒由现值幂等吸收——浏览器只镜像服务端状态，不参与时序判断。
      */
     private void pushDisplayGeometry() {
-        ProfileCoordinator worker = profileCoordinator;
-        SessionServer.SessionState state = worker == null ? null : worker.current();
+        SessionServer.SessionState state = profile.current();
         if (state == null) {
             return;
         }
@@ -297,10 +296,6 @@ public class SignalingServer {
      */
     private static long geometryKey(int width, int height) {
         return ((long) width << 32) | (height & 0xFFFFFFFFL);
-    }
-
-    public void setTextInputSink(java.util.function.Consumer<String> textInputSink) {
-        this.textInputSink = textInputSink;
     }
 
     /**
@@ -808,7 +803,7 @@ public class SignalingServer {
                 if (msg instanceof Offer offer) {
                     handleOffer(ctx, offer);
                 } else if (msg instanceof Candidate candidate) {
-                    if (authenticated && candidate.candidate() != null && delegate != null) {
+                    if (authenticated && candidate.candidate() != null) {
                         delegate.onIceCandidate(candidate.candidate().toString());
                     }
                 } else if (msg instanceof TextInput textInput) {
@@ -825,7 +820,7 @@ public class SignalingServer {
          * 处理浏览器输入文本：仅已认证会话，超长按传输上限截断后交注册的接收器
          */
         private void handleTextInput(ChannelHandlerContext ctx, TextInput msg) {
-            if (!authenticated) {
+            if (!authenticated || !textInputOpen) {
                 return;
             }
             String text = msg.text();
@@ -835,10 +830,7 @@ public class SignalingServer {
             if (text.length() > MAX_TEXT_INPUT_LENGTH) {
                 text = text.substring(0, MAX_TEXT_INPUT_LENGTH);
             }
-            java.util.function.Consumer<String> sink = textInputSink;
-            if (sink != null) {
-                sink.accept(text);
-            }
+            textInput.accept(text);
         }
 
         /**
@@ -870,15 +862,6 @@ public class SignalingServer {
                 prev.writeAndFlush(WebSocketFrameCodec.closeFrame(4001, "Preempted by new session"));
                 prev.close();
             }
-            // 信令面未就绪（引擎探测窗口内协调器尚未注入）直接拒绝
-            if (delegate == null || profileCoordinator == null) {
-                ctx.writeAndFlush(WebSocketFrameCodec.textFrame(GSON.toJson(TextSignal.error(
-                        "Signaling delegate negotiate offer failed",
-                        true
-                ))));
-                return;
-            }
-
             Viewport viewportMsg = msg.viewport();
             int viewportWidth = 0;
             int viewportHeight = 0;
@@ -886,17 +869,17 @@ public class SignalingServer {
                 // offer 携带的视口优先：入档后立即用于本次规划（bpp 不经此入口，走 Answer 落账）
                 viewportWidth = viewportMsg.width();
                 viewportHeight = viewportMsg.height();
-                profileCoordinator.onClientSettings(viewportWidth, viewportHeight, null);
+                profile.onClientSettings(viewportWidth, viewportHeight, null);
             } else {
                 // 未携带则沿用 settings 已同步的上限
-                viewportWidth = profileCoordinator.viewportWidth();
-                viewportHeight = profileCoordinator.viewportHeight();
+                viewportWidth = profile.viewportWidth();
+                viewportHeight = profile.viewportHeight();
             }
             // BPP 与编码偏好均为原始请求值透传：缺省与判定都在协调器 / Native 内完成，信令不加工
             double bpp = msg.bpp() != null ? msg.bpp() : ProfileCoordinator.MIN_BPP;
             String sdpJson = msg.sdp() != null ? msg.sdp().toString() : "{}";
             // 快照与内部状态同源：worker 内部持有渲染线程喂入的最新快照
-            SessionServer.Tier target = profileCoordinator.plan(viewportWidth, viewportHeight, bpp);
+            SessionServer.Tier target = profile.plan(viewportWidth, viewportHeight, bpp);
             NativeResult result =
                     delegate.onOffer(
                             sdpJson,
@@ -927,7 +910,7 @@ public class SignalingServer {
             }
             String answerJson = result.data().toString();
             // Answer 落账并广播初始档位；其实际档位即显示几何初值，记账后等值唤醒不再推送
-            SessionServer.Tier settled = profileCoordinator.noteOfferAnswer(answerJson, bpp);
+            SessionServer.Tier settled = profile.noteOfferAnswer(answerJson, bpp);
             if (settled != null) {
                 sentGeometry.set(geometryKey(settled.width(), settled.height()));
             }
@@ -942,10 +925,6 @@ public class SignalingServer {
             if (!authenticated) {
                 return;
             }
-            ProfileCoordinator worker = profileCoordinator;
-            if (worker == null) {
-                return;
-            }
             Viewport viewportMsg = msg.viewport();
             Integer width = null;
             Integer height = null;
@@ -953,7 +932,7 @@ public class SignalingServer {
                 width = viewportMsg.width();
                 height = viewportMsg.height();
             }
-            worker.onClientSettings(width, height, msg.bpp());
+            profile.onClientSettings(width, height, msg.bpp());
         }
 
         @Override
@@ -962,14 +941,9 @@ public class SignalingServer {
             downloads.closeSession(ctx.channel());
             releaseAuthSlot();
             if (activeChannel.compareAndSet(ctx.channel(), null)) {
-                if (delegate != null) {
-                    delegate.onSessionClosed();
-                }
+                delegate.onSessionClosed();
                 // 会话状态只有一个生产者：关闭事件由观察者（本层）直接投给协调器
-                ProfileCoordinator worker = profileCoordinator;
-                if (worker != null) {
-                    worker.onSessionClosed();
-                }
+                profile.onSessionClosed();
             }
         }
 

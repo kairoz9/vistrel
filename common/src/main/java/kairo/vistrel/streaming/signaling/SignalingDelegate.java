@@ -6,7 +6,7 @@ import kairo.vistrel.streaming.NativeResult;
  * WebRTC 信令协议委托接口 (Decoupled Signaling Delegate)
  *
  * <p>信令协议与底层多媒体实现的边界：offer 协商、ICE 转发与会话终结。
- * 档位协调不经此接口——信令层直接持有 {@code ProfileCoordinator} 做快照获取、
+ * 档位协调不经此接口——信令层经 {@code ProfileCoordinatorPort} 端口做快照获取、
  * 视口与 BPP 分发，委托只负责与 Native 的协议动作。
  */
 public interface SignalingDelegate {

@@ -1,10 +1,10 @@
 package kairo.vistrel;
 
+import java.util.concurrent.atomic.AtomicReference;
 import kairo.vistrel.capture.AudioCaptureScheduler.LoopbackBinding;
 import kairo.vistrel.capture.VideoCaptureScheduler;
 import kairo.vistrel.config.VistrelConfig;
 import kairo.vistrel.streaming.FakeSessionServer;
-import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -27,13 +27,14 @@ public class VistrelServiceTest {
         Assertions.assertFalse(VistrelService.isRunning(), "初始状态应未运行");
         Assertions.assertFalse(VistrelService.isStreaming(), "初始状态应无活跃推流");
 
-        FakeSessionServer fakeServer = new FakeSessionServer();
+        FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
         FakeSessionServer.FakeEncoderChannel fakeChannel = new FakeSessionServer.FakeEncoderChannel();
         fakeChannel.vramDirectSupported = false;
 
         VistrelConfig config = new VistrelConfig(30808, "testPassword123", 128, false, true);
-        // 启动服务 (注入冻结配置视图、控制面与数据面)
-        VistrelService.start(() -> config, fakeServer, fakeChannel, fakeChannel);
+        // 启动服务 (注入冻结配置视图、控制面工厂与数据面)
+        VistrelService.start(() -> config, factory, fakeChannel, fakeChannel);
+        FakeSessionServer fakeServer = factory.latest();
 
         Assertions.assertTrue(VistrelService.isRunning(), "启动后应处于运行状态");
         Assertions.assertSame(fakeServer, VistrelService.getServer());
@@ -58,56 +59,67 @@ public class VistrelServiceTest {
 
     @Test
     void testStopClearsTextInputSink() {
-        FakeSessionServer fakeServer = new FakeSessionServer();
+        FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
         FakeSessionServer.FakeEncoderChannel fakeChannel = new FakeSessionServer.FakeEncoderChannel();
         fakeChannel.vramDirectSupported = false;
 
         VistrelConfig config = new VistrelConfig(30808, "testPassword123", 128, false, true);
-        VistrelService.start(() -> config, fakeServer, fakeChannel, fakeChannel);
+        VistrelService.start(() -> config, factory, fakeChannel, fakeChannel);
+        FakeSessionServer fakeServer = factory.latest();
         Assertions.assertTrue(fakeServer.emitTextInput("停机前"), "运行中 sink 已接线，文本照常送达");
 
         VistrelService.stop();
-        Assertions.assertFalse(fakeServer.emitTextInput("停机后"), "停服后 sink 已摘除，僵尸连接的文本必须死在信令层");
+        Assertions.assertFalse(fakeServer.emitTextInput("停机后"), "停服后入口已关闭，僵尸连接的文本必须死在信令层");
     }
 
     @Test
     void testDuplicateStartIgnored() {
-        FakeSessionServer server1 = new FakeSessionServer();
-        FakeSessionServer server2 = new FakeSessionServer();
+        FakeSessionServer.Factory factory1 = new FakeSessionServer.Factory();
+        FakeSessionServer.Factory factory2 = new FakeSessionServer.Factory();
         FakeSessionServer.FakeEncoderChannel channel1 = new FakeSessionServer.FakeEncoderChannel();
         FakeSessionServer.FakeEncoderChannel channel2 = new FakeSessionServer.FakeEncoderChannel();
 
         VistrelConfig config1 = new VistrelConfig(30808, "pass1", 128, false, true);
         VistrelConfig config2 = new VistrelConfig(30808, "pass2", 128, false, true);
 
-        VistrelService.start(() -> config1, server1, channel1, channel1);
+        VistrelService.start(() -> config1, factory1, channel1, channel1);
+        FakeSessionServer server1 = factory1.latest();
         Assertions.assertSame(server1, VistrelService.getServer());
         Assertions.assertSame(channel1, VistrelService.getChannel());
         // 重复启动应被忽略
-        VistrelService.start(() -> config2, server2, channel2, channel2);
+        VistrelService.start(() -> config2, factory2, channel2, channel2);
         Assertions.assertSame(server1, VistrelService.getServer(), "重复启动不应替换现有活跃 server");
         Assertions.assertSame(channel1, VistrelService.getChannel());
+        Assertions.assertEquals(0, factory2.createdCount(), "重复启动不得再调用服务工厂");
 
         VistrelService.stop();
     }
 
     @Test
     void testStallAutoRestartRebuildsService() {
-        FakeSessionServer server1 = new FakeSessionServer();
+        FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
         FakeSessionServer.FakeEncoderChannel channel1 = new FakeSessionServer.FakeEncoderChannel();
         channel1.vramDirectSupported = false;
         VistrelConfig config = new VistrelConfig(30808, "restartPass123", 128, false, true);
-        VistrelService.start(() -> config, server1, channel1, channel1);
+        VistrelService.resetRestartCooldownForTest();
+        VistrelService.start(() -> config, factory, channel1, channel1);
+        FakeSessionServer server1 = factory.latest();
         Assertions.assertTrue(VistrelService.isRunning(), "自愈前置：服务应处于运行状态");
-        // 编码停滞自愈：拆除落地后按同一套注入实例重启（origin 取当前活跃调度器）
+        // 编码停滞自愈：拆除落地后经同一工厂重新创建控制面实例（origin 取当前活跃调度器）
         VistrelService.restartEngine(VistrelService.getVideoCaptureScheduler());
         Assertions.assertTrue(VistrelService.isRunning(), "自愈重启后服务必须重新可用");
-        Assertions.assertSame(server1, VistrelService.getServer(), "自愈按注入约定复用同一套控制面实例");
+        Assertions.assertEquals(2, factory.createdCount(), "自愈必须通过工厂重建控制面实例");
+        FakeSessionServer server2 = factory.latest();
+        Assertions.assertNotSame(server1, server2, "重建后的控制面实例不得是旧对象");
+        Assertions.assertSame(server2, VistrelService.getServer());
+        Assertions.assertFalse(server1.isRunning(), "旧控制面实例必须已停机");
+        Assertions.assertEquals(1, server2.startCount.get(), "新控制面实例必须启动一次");
         Assertions.assertSame(channel1, VistrelService.getChannel(), "数据面通道同样复用");
         // 冷却期内的第二次触发直接跳过，不重复拆装
         VistrelService.restartEngine(VistrelService.getVideoCaptureScheduler());
         Assertions.assertTrue(VistrelService.isRunning(), "冷却期跳过不得影响运行状态");
-        Assertions.assertSame(server1, VistrelService.getServer(), "冷却期跳过不得更换实例");
+        Assertions.assertEquals(2, factory.createdCount(), "冷却期跳过不得再次调用工厂");
+        Assertions.assertSame(server2, VistrelService.getServer(), "冷却期跳过不得更换实例");
         // 旧实例的停滞信号在停机换代后已过期：不得拉起服务
         VideoCaptureScheduler stalled = VistrelService.getVideoCaptureScheduler();
         VistrelService.stop();
@@ -117,40 +129,37 @@ public class VistrelServiceTest {
 
     @Test
     void testRestartEngineKeepsRuntimePasswordChange() {
-        FakeSessionServer server1 = new FakeSessionServer();
+        FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
         FakeSessionServer.FakeEncoderChannel channel1 = new FakeSessionServer.FakeEncoderChannel();
         channel1.vramDirectSupported = false;
         // 生产同构的可变视图（生产即 VistrelConfig::current）：改密 = 视图更新 + 推活实例
         AtomicReference<VistrelConfig> view =
                 new AtomicReference<>(new VistrelConfig(30808, "initialPass123", 128, false, true));
-        VistrelService.start(view::get, server1, channel1, channel1);
+        VistrelService.start(view::get, factory, channel1, channel1);
+        FakeSessionServer server1 = factory.latest();
         view.set(view.get().withPassword("changedPass456"));
-        server1.setPassword("changedPass456");
         // 清冷却账目保证自愈真实拆装（不受其他用例的冷却残留影响）
         VistrelService.resetRestartCooldownForTest();
         VistrelService.restartEngine(VistrelService.getVideoCaptureScheduler());
-        Assertions.assertEquals(2, server1.startCount.get(), "自愈必须真实重启一次");
+        Assertions.assertEquals(2, factory.createdCount(), "自愈必须真实重启一次");
         Assertions.assertTrue(VistrelService.isRunning(), "自愈重启后服务必须重新可用");
-        Assertions.assertSame(server1, VistrelService.getServer(), "自愈复用同一套注入实例");
-        Assertions.assertEquals("changedPass456", server1.getPassword(), "重启重读视图，运行期改密不得被写回");
+        FakeSessionServer server2 = factory.latest();
+        Assertions.assertNotSame(server1, server2, "自愈经工厂重建控制面实例");
+        Assertions.assertSame(server2, VistrelService.getServer());
+        Assertions.assertEquals("changedPass456", server2.getPassword(), "重启重读视图，运行期改密不得被写回");
     }
 
     @Test
     void testLoopbackBindingIndependentOfServiceLifecycle() {
         LoopbackBinding.open(0x1234L);
         LoopbackBinding.markContextReady();
-        FakeSessionServer server1 = new FakeSessionServer();
+        FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
         FakeSessionServer.FakeEncoderChannel channel1 = new FakeSessionServer.FakeEncoderChannel();
         channel1.vramDirectSupported = false;
         VistrelConfig config = new VistrelConfig(30808, "audioPass123", 128, false, true);
-        VistrelService.start(() -> config, server1, channel1, channel1);
+        VistrelService.start(() -> config, factory, channel1, channel1);
         VistrelService.stop();
-        VistrelService.start(
-                () -> config,
-                new FakeSessionServer(),
-                new FakeSessionServer.FakeEncoderChannel(),
-                new FakeSessionServer.FakeEncoderChannel()
-        );
+        VistrelService.start(() -> config, factory, channel1, channel1);
         Assertions.assertTrue(VistrelService.isRunning());
         // 绑定正本随 MC 音频库存亡：服务启停既不清空也无需回填，重启窗口不再丢句柄与就绪位
         Assertions.assertEquals(0x1234L, LoopbackBinding.current().device(), "服务重启不得丢失环回设备句柄");

@@ -25,15 +25,16 @@ public class VistrelServiceScreenshotTest {
 
     @BeforeEach
     void startService() {
-        fakeServer = new FakeSessionServer();
+        FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
         downloads = new DownloadRegistry();
         VistrelService.start(
                 () -> new VistrelConfig(30808, "testPassword123", 128, false, true),
-                fakeServer,
+                factory,
                 new FakeSessionServer.FakeEncoderChannel(),
                 new FakeSessionServer.FakeEncoderChannel(),
                 downloads
         );
+        fakeServer = factory.latest();
     }
 
     @AfterEach
