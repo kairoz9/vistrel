@@ -3,6 +3,8 @@ package kairo.vistrel.streaming.natives;
 import kairo.vistrel.Constants;
 import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.NativeResult;
+import kairo.vistrel.streaming.DownloadTicketGate;
+import kairo.vistrel.streaming.DownloadRegistry;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.util.Addresses;
@@ -12,42 +14,51 @@ import java.util.function.Consumer;
  * 基于底层 JNI NativeBridge 的 WebRTC 网络与信令服务实现
  */
 public final class NativeSessionServer implements SessionServer {
-    private final kairo.vistrel.streaming.signaling.SignalingServer signalingServer = new kairo.vistrel.streaming.signaling.SignalingServer(
-            new kairo.vistrel.streaming.signaling.SignalingDelegate() {
-                @Override
-                public NativeResult onOffer(
-                        String offerSdpJson,
-                        int width,
-                        int height,
-                        int fps,
-                        double bpp,
-                        String codec,
-                        String backend
-                ) {
-                    return NativeResult.parse(NativeBridge.negotiateOffer(
-                            offerSdpJson,
-                            width,
-                            height,
-                            fps,
-                            (float) bpp,
-                            codec,
-                            backend
-                    ));
-                }
-
-                @Override
-                public void onIceCandidate(String candidateJson) {
-                    NativeBridge.addIceCandidate(candidateJson);
-                }
-
-                @Override
-                public void onSessionClosed() {
-                    NativeBridge.closeSession();
-                }
-            }
-    );
+    private final kairo.vistrel.streaming.signaling.SignalingServer signalingServer;
     private volatile String currentPassword = null;
     private volatile boolean running = false;
+
+    public NativeSessionServer() {
+        this(new DownloadRegistry());
+    }
+
+    public NativeSessionServer(DownloadTicketGate downloadGate) {
+        this.signalingServer = new kairo.vistrel.streaming.signaling.SignalingServer(
+                new kairo.vistrel.streaming.signaling.SignalingDelegate() {
+                    @Override
+                    public NativeResult onOffer(
+                            String offerSdpJson,
+                            int width,
+                            int height,
+                            int fps,
+                            double bpp,
+                            String codec,
+                            String backend
+                    ) {
+                        return NativeResult.parse(NativeBridge.negotiateOffer(
+                                offerSdpJson,
+                                width,
+                                height,
+                                fps,
+                                (float) bpp,
+                                codec,
+                                backend
+                        ));
+                    }
+
+                    @Override
+                    public void onIceCandidate(String candidateJson) {
+                        NativeBridge.addIceCandidate(candidateJson);
+                    }
+
+                    @Override
+                    public void onSessionClosed() {
+                        NativeBridge.closeSession();
+                    }
+                },
+                downloadGate
+        );
+    }
 
     @Override
     public synchronized void start(String address, int port) {

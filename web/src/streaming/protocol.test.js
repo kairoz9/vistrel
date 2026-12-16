@@ -65,6 +65,7 @@ describe("协议词汇表", () => {
             const values = Object.values(table);
             expect(new Set(values).size).toBe(values.length);
         }
+        expect(CONTROL_IN.SCREENSHOT).toBe("screenshot");
     });
 
     it("BPP_TIERS 为 0.10-0.30 步进 0.01 的 21 档单调序列", () => {

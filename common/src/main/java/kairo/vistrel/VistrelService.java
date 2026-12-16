@@ -18,9 +18,12 @@ import kairo.vistrel.platform.Services;
 import kairo.vistrel.streaming.EncoderCaps;
 import kairo.vistrel.streaming.EncoderChannel;
 import kairo.vistrel.streaming.ClientEvent;
+import kairo.vistrel.streaming.DownloadRegistry;
+import kairo.vistrel.streaming.DownloadTicketIssuer;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.util.Addresses;
 import java.net.URI;
+import java.nio.file.Path;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
@@ -116,8 +119,9 @@ public final class VistrelService {
      * 标准启动入口：以全局配置视图 ({@code VistrelConfig::current}) 与默认 Native 实例启动
      */
     public static synchronized void start() {
+        DownloadRegistry downloads = new DownloadRegistry();
         NativeEncoderChannel dataPlane = new NativeEncoderChannel();
-        start(VistrelConfig::current, new NativeSessionServer(), dataPlane, dataPlane);
+        start(VistrelConfig::current, new NativeSessionServer(downloads), dataPlane, dataPlane, downloads);
     }
 
     /**
@@ -134,6 +138,25 @@ public final class VistrelService {
             EncoderChannel encoder,
             InputEventSource inputEvents
     ) {
+        start(config, server, encoder, inputEvents, new DownloadRegistry());
+    }
+
+    /**
+     * 依赖注入启动入口：额外注入一次性下载票据签发端口
+     *
+     * @param config      配置视图
+     * @param server      控制面服务实现
+     * @param encoder     数据面编码通道实现
+     * @param inputEvents 输入事件源实现
+     * @param downloads   与信令服务共享的注册表实例
+     */
+    public static synchronized void start(
+            Supplier<VistrelConfig> config,
+            SessionServer server,
+            EncoderChannel encoder,
+            InputEventSource inputEvents,
+            DownloadTicketIssuer downloads
+    ) {
         if (running) {
             Constants.LOG.warn("VistrelService 已处于运行状态，忽略重复启动请求");
             return;
@@ -142,8 +165,9 @@ public final class VistrelService {
         Objects.requireNonNull(server, "SessionServer 不能为空");
         Objects.requireNonNull(encoder, "EncoderChannel 不能为空");
         Objects.requireNonNull(inputEvents, "InputEventSource 不能为空");
+        Objects.requireNonNull(downloads, "下载票据签发端口不能为空");
 
-        activeContext = new ServiceContext(config, server, encoder, inputEvents);
+        activeContext = new ServiceContext(config, server, encoder, inputEvents, downloads);
         joinNoticeSent = false;
 
         try {
@@ -426,7 +450,7 @@ public final class VistrelService {
             return;
         }
         if (ctx != null) {
-            start(ctx.config(), ctx.server(), ctx.encoder(), ctx.inputEvents());
+            start(ctx.config(), ctx.server(), ctx.encoder(), ctx.inputEvents(), ctx.downloads());
         } else {
             start();
         }
@@ -576,6 +600,29 @@ public final class VistrelService {
     }
 
     /**
+     * 截图写入完成回调（MixinNativeImage 判定 screenshots 路径与下载名后调用）
+     *
+     * <p>仅串流中发布截图事件；空闲期静默。运行于截图写入工作线程。
+     *
+     * @param file         已归一化的截图文件路径
+     * @param downloadName 带 {@code vistrel-} 前缀的安全下载文件名
+     */
+    public static void onScreenshotWritten(Path file, String downloadName) {
+        if (file == null || downloadName == null || !isStreaming()) {
+            return;
+        }
+        ServiceContext context = activeContext;
+        if (context == null) {
+            return;
+        }
+        DownloadTicketIssuer.Ticket ticket = context.downloads().issue(file, downloadName, "image/png");
+        if (ticket == null) {
+            return;
+        }
+        context.server().pushEvent(ClientEvent.Screenshot.of(downloadName, ticket.url()));
+    }
+
+    /**
      * 当前音频采集调度器；服务未启动、启动失败或已停机时返回 {@code null}
      *
      * <p>实例随时可能被 start/stop 置空：先存到局部变量再判空使用。
@@ -651,7 +698,8 @@ public final class VistrelService {
             Supplier<VistrelConfig> config,
             SessionServer server,
             EncoderChannel encoder,
-            InputEventSource inputEvents
+            InputEventSource inputEvents,
+            DownloadTicketIssuer downloads
     ) {}
 
     /**

@@ -1,8 +1,8 @@
 import { BPP_TIERS, FIT_MODES, parseCodecToken } from "../streaming/protocol.js";
 import { MetricRow, StatusDot, Modal, DiscreteSlider, Button } from "./components.js";
 import { DraggablePanel } from "./draggable-panel.js";
-import { copyTextWithFallback, openExternalUrl } from "../utils.js";
-import { notice, pin, toast, unpin } from "./notice.js";
+import { copyTextWithFallback, downloadBlob, openExternalUrl } from "../utils.js";
+import { dismiss, notice, pin, toast, unpin } from "./notice.js";
 import { computeViewportSize, resolveFrameGeometry } from "./video-geometry.js";
 
 const VISTREL_HUD_KEY = "vistrel_hud_pos";
@@ -69,6 +69,27 @@ function backendLabel(backend) {
     if (backend === "vulkan_video") return "Vulkan Video";
     if (backend === "software") return "软编";
     return "--";
+}
+
+/**
+ * 下载文件：fetch 一次性链接并以指定文件名保存
+ *
+ * @param {string} url 同源一次性下载路径
+ * @param {string} name 下载文件名
+ * @param {{fetchImpl?: typeof fetch, saveBlob?: (blob: Blob, filename: string) => void}} [deps]
+ * @returns {Promise<boolean>} 成功为 true；HTTP 失败、网络异常或读取失败为 false
+ */
+export async function downloadFile(url, name, deps) {
+    const { fetchImpl = fetch, saveBlob = downloadBlob } = deps || {};
+    try {
+        const response = await fetchImpl(url, { cache: "no-store" });
+        if (!response.ok) return false;
+        const blob = await response.blob();
+        saveBlob(blob, name);
+        return true;
+    } catch (_) {
+        return false;
+    }
 }
 
 /**
@@ -714,6 +735,43 @@ export class UIManager {
     }
 
     /* ---------------- 游戏实例推送事件弹窗 ---------------- */
+
+    /**
+     * 展示截图已保存提示
+     *
+     * @param {string} name 带 vistrel- 前缀的下载文件名
+     * @param {string} url 同源一次性下载路径
+     */
+    showScreenshotNotice(name, url) {
+        this.showDownloadNotice("已保存截图", name, url);
+    }
+
+    /**
+     * 展示通用下载提示：10 秒自动收起，点击「下载」立即收起并异步拉取一次性链接
+     *
+     * @param {string} title 通知卡片标题
+     * @param {string} name 下载文件名
+     * @param {string} url 同源一次性下载路径
+     */
+    showDownloadNotice(title, name, url) {
+        notice({
+            title: title || "文件下载",
+            text: name,
+            timeoutMs: 10000,
+            actions: [
+                {
+                    label: "下载",
+                    onClick: async () => {
+                        dismiss();
+                        const ok = await downloadFile(url, name);
+                        if (!ok) {
+                            this.showToast("下载失败：链接已失效或文件已被移除");
+                        }
+                    },
+                },
+            ],
+        });
+    }
 
     /**
      * 展示游戏实例推送的事件卡片（默认顶部居中）：新卡片替换旧卡片，超时自动消退

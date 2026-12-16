@@ -61,6 +61,11 @@ export function unpin() {
     shared().unpin();
 }
 
+/** 收起当前一次性卡片；存在常驻内容时自动放回 */
+export function dismiss() {
+    shared().close();
+}
+
 /** 系统要求减少动效时不做过渡等待 */
 function prefersReducedMotion() {
     return typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;

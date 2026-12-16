@@ -41,4 +41,12 @@ public class ClientEventTest {
                 gson.toJson(ClientEvent.DisplayGeometry.of(1920, 1080))
         );
     }
+
+    @Test
+    void testScreenshotWireShape() {
+        Assertions.assertEquals(
+                "{\"type\":\"screenshot\",\"name\":\"vistrel-2026-12-16_12.34.56.png\"," + "\"url\":\"/api/download/abc\"}",
+                gson.toJson(ClientEvent.Screenshot.of("vistrel-2026-12-16_12.34.56.png", "/api/download/abc"))
+        );
+    }
 }

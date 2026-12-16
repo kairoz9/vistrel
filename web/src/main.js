@@ -142,6 +142,10 @@ window.addEventListener("DOMContentLoaded", () => {
             if (!openExternalUrl(safeUrl)) ui.showNoticeCard("url", safeUrl);
             return;
         }
+        if (action.type === "screenshot") {
+            ui.showScreenshotNotice(action.name, action.url);
+            return;
+        }
         // clipboard
         if (!action.text) return;
         // 游戏内复制动作即用户意图：静默直写不二次确认，成功只发一条无需点击的 toast 反馈；

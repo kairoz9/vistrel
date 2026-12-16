@@ -10,7 +10,8 @@
     "MixinMinecraft",
     "MixinMouseHandler",
     "MixinKeyboardHandler",
-    "MixinLibrary"
+    "MixinLibrary",
+    "MixinNativeImage"
   ],
   "server": [],
   "injectors": {
