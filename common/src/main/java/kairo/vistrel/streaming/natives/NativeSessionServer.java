@@ -4,10 +4,11 @@ import kairo.vistrel.Constants;
 import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.DownloadTicketGate;
 import kairo.vistrel.streaming.NativeResult;
-import kairo.vistrel.streaming.SessionPorts;
+import kairo.vistrel.streaming.ProfileCoordinatorPort;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.util.Addresses;
 import java.util.Objects;
+import java.util.function.Consumer;
 
 /**
  * 基于底层 JNI NativeBridge 的 WebRTC 网络与信令服务实现
@@ -19,11 +20,17 @@ public final class NativeSessionServer implements SessionServer {
 
     /**
      * @param downloadGate 一次性下载票据闸门，与业务层共享同一注册表实例
-     * @param ports        构造期端口集合（档位协调与文本输入出口）
+     * @param profile      档位协调端口
+     * @param textInput    浏览器文本输入出口
      */
-    public NativeSessionServer(DownloadTicketGate downloadGate, SessionPorts ports) {
+    public NativeSessionServer(
+            DownloadTicketGate downloadGate,
+            ProfileCoordinatorPort profile,
+            Consumer<String> textInput
+    ) {
         Objects.requireNonNull(downloadGate, "downloadGate 不能为空");
-        Objects.requireNonNull(ports, "ports 不能为空");
+        Objects.requireNonNull(profile, "profile 不能为空");
+        Objects.requireNonNull(textInput, "textInput 不能为空");
         this.signalingServer = new kairo.vistrel.streaming.signaling.SignalingServer(
                 new kairo.vistrel.streaming.signaling.SignalingDelegate() {
                     @Override
@@ -58,8 +65,8 @@ public final class NativeSessionServer implements SessionServer {
                     }
                 },
                 downloadGate,
-                ports.profile(),
-                ports.textInput()
+                profile,
+                textInput
         );
     }
 

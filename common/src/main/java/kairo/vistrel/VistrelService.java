@@ -20,7 +20,6 @@ import kairo.vistrel.streaming.EncoderChannel;
 import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.DownloadRegistry;
 import kairo.vistrel.streaming.DownloadTicketIssuer;
-import kairo.vistrel.streaming.SessionPorts;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.SessionServerFactory;
 import kairo.vistrel.util.Addresses;
@@ -123,7 +122,8 @@ public final class VistrelService {
     public static synchronized void start() {
         DownloadRegistry downloads = new DownloadRegistry();
         NativeEncoderChannel dataPlane = new NativeEncoderChannel();
-        SessionServerFactory serverFactory = ports -> new NativeSessionServer(downloads, ports);
+        SessionServerFactory serverFactory =
+                (profile, textInput) -> new NativeSessionServer(downloads, profile, textInput);
         start(VistrelConfig::current, serverFactory, dataPlane, dataPlane, downloads);
     }
 
@@ -211,7 +211,7 @@ public final class VistrelService {
             // 6. 构造并启动 WebRTC 网络信令服务：协调器与文本出口在构造期一次注入，
             //    服务实例每次启动独立装配
             SessionServer server = Objects.requireNonNull(
-                    serverFactory.create(new SessionPorts(profileCoordinator, injector::enqueueText)),
+                    serverFactory.create(profileCoordinator, injector::enqueueText),
                     "SessionServerFactory 返回 null"
             );
             activeContext = new ServiceContext(config, serverFactory, server, encoder, inputEvents, downloads);

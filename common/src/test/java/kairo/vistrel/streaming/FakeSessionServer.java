@@ -68,8 +68,8 @@ public class FakeSessionServer implements SessionServer {
         private final List<FakeSessionServer> created = new CopyOnWriteArrayList<>();
 
         @Override
-        public FakeSessionServer create(SessionPorts ports) {
-            FakeSessionServer server = new FakeSessionServer(ports);
+        public FakeSessionServer create(ProfileCoordinatorPort profile, Consumer<String> textInput) {
+            FakeSessionServer server = new FakeSessionServer(profile, textInput);
             created.add(server);
             return server;
         }
@@ -106,12 +106,12 @@ public class FakeSessionServer implements SessionServer {
     private volatile int audioBitrate = 0;
 
     /**
-     * @param ports 构造期端口集合（档位协调与文本输入出口）
+     * @param profile   档位协调端口
+     * @param textInput 浏览器文本输入出口
      */
-    public FakeSessionServer(SessionPorts ports) {
-        Objects.requireNonNull(ports, "ports 不能为空");
-        this.profile = ports.profile();
-        this.textInput = ports.textInput();
+    public FakeSessionServer(ProfileCoordinatorPort profile, Consumer<String> textInput) {
+        this.profile = Objects.requireNonNull(profile, "profile 不能为空");
+        this.textInput = Objects.requireNonNull(textInput, "textInput 不能为空");
     }
 
     /**
