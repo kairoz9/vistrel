@@ -20,7 +20,9 @@ import kairo.vistrel.streaming.EncoderChannel;
 import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.DownloadRegistry;
 import kairo.vistrel.streaming.DownloadTicketIssuer;
+import kairo.vistrel.streaming.SessionPorts;
 import kairo.vistrel.streaming.SessionServer;
+import kairo.vistrel.streaming.SessionServerFactory;
 import kairo.vistrel.util.Addresses;
 import java.net.URI;
 import java.nio.file.Path;
@@ -121,38 +123,39 @@ public final class VistrelService {
     public static synchronized void start() {
         DownloadRegistry downloads = new DownloadRegistry();
         NativeEncoderChannel dataPlane = new NativeEncoderChannel();
-        start(VistrelConfig::current, new NativeSessionServer(downloads), dataPlane, dataPlane, downloads);
+        SessionServerFactory serverFactory = ports -> new NativeSessionServer(downloads, ports);
+        start(VistrelConfig::current, serverFactory, dataPlane, dataPlane, downloads);
     }
 
     /**
-     * 依赖注入启动入口：允许测试与高级场景注入自定义配置视图、控制面与数据面通道。
+     * 依赖注入启动入口：允许测试与高级场景注入自定义配置视图、控制面工厂与数据面通道。
      *
-     * @param config  配置视图
-     * @param server  控制面服务实现
-     * @param encoder     数据面编码通道实现
-     * @param inputEvents 输入事件源实现
+     * @param config        配置视图
+     * @param serverFactory 控制面服务工厂；每次启动调用一次以端口装配新实例
+     * @param encoder       数据面编码通道实现
+     * @param inputEvents   输入事件源实现
      */
     public static synchronized void start(
             Supplier<VistrelConfig> config,
-            SessionServer server,
+            SessionServerFactory serverFactory,
             EncoderChannel encoder,
             InputEventSource inputEvents
     ) {
-        start(config, server, encoder, inputEvents, new DownloadRegistry());
+        start(config, serverFactory, encoder, inputEvents, new DownloadRegistry());
     }
 
     /**
      * 依赖注入启动入口：额外注入一次性下载票据签发端口
      *
-     * @param config      配置视图
-     * @param server      控制面服务实现
-     * @param encoder     数据面编码通道实现
-     * @param inputEvents 输入事件源实现
-     * @param downloads   与信令服务共享的注册表实例
+     * @param config        配置视图
+     * @param serverFactory 控制面服务工厂；每次启动调用一次以端口装配新实例
+     * @param encoder       数据面编码通道实现
+     * @param inputEvents   输入事件源实现
+     * @param downloads     与信令服务共享的注册表实例
      */
     public static synchronized void start(
             Supplier<VistrelConfig> config,
-            SessionServer server,
+            SessionServerFactory serverFactory,
             EncoderChannel encoder,
             InputEventSource inputEvents,
             DownloadTicketIssuer downloads
@@ -162,18 +165,18 @@ public final class VistrelService {
             return;
         }
         Objects.requireNonNull(config, "配置视图不能为空");
-        Objects.requireNonNull(server, "SessionServer 不能为空");
+        Objects.requireNonNull(serverFactory, "SessionServerFactory 不能为空");
         Objects.requireNonNull(encoder, "EncoderChannel 不能为空");
         Objects.requireNonNull(inputEvents, "InputEventSource 不能为空");
         Objects.requireNonNull(downloads, "下载票据签发端口不能为空");
 
-        activeContext = new ServiceContext(config, server, encoder, inputEvents, downloads);
+        activeContext = new ServiceContext(config, serverFactory, null, encoder, inputEvents, downloads);
         joinNoticeSent = false;
 
         try {
             VistrelConfig cfg = Objects.requireNonNull(config.get(), "配置视图求值结果不能为空");
             // 1. 内容档位协调器：会话状态的唯一生产者（三路输入的阻塞 ask 汇聚点，ask 只在工作线程）
-            ProfileCoordinator profileCoordinator = new ProfileCoordinator(server::applyProfile);
+            ProfileCoordinator profileCoordinator = new ProfileCoordinator(encoder::applyProfile);
             // 2. 组装采集调度器：显存直通能力在此求值一次（本机是否有硬件编码能力），
             //    会话是否真的跑在硬编上由 applyState 里的 state.hardware() 二次判定——
             //    两者同时成立才启用显存直通
@@ -205,14 +208,17 @@ public final class VistrelService {
             profileCoordinator.addListener(videoScheduler::applySessionState);
             profileCoordinator.addListener(audioScheduler::applySessionState);
             profileCoordinator.addListener(VistrelService::applySessionState);
-            // 协调器注入信令面：offer 规划/落账与 WS 关闭复位都由信令面回调触发
-            server.setProfileCoordinator(profileCoordinator);
-            profileCoordinator.start();
+            // 6. 构造并启动 WebRTC 网络信令服务：协调器与文本出口在构造期一次注入，
+            //    服务实例每次启动独立装配
+            SessionServer server = Objects.requireNonNull(
+                    serverFactory.create(new SessionPorts(profileCoordinator, injector::enqueueText)),
+                    "SessionServerFactory 返回 null"
+            );
+            activeContext = new ServiceContext(config, serverFactory, server, encoder, inputEvents, downloads);
             activeProfileCoordinator = profileCoordinator;
-            // 6. 配置并启动 WebRTC 网络信令服务
+            profileCoordinator.start();
             server.setPassword(cfg.password());
             server.setAudioBitrate(cfg.audioBitrate());
-            server.setTextInputSink(injector::enqueueText);
             server.start(cfg.bindAddress(), cfg.port());
             if (!server.isRunning()) {
                 // 实现内部吞掉了启动异常（端口被占 / 引擎拒启等）：在此显式失败，
@@ -287,8 +293,6 @@ public final class VistrelService {
             } catch (Throwable t) {
                 Constants.LOG.warn("停止入口异常: {}", t.getMessage());
             }
-            // 文本出口随入口一并摘除
-            server.setTextInputSink(null);
         }
         activeVideoScheduler = null;
         activeAudioScheduler = null;
@@ -423,7 +427,7 @@ public final class VistrelService {
 
     /**
      * 编码停滞自愈：卡死线程弃置重建整套服务（换新编码线程、CUDA 上下文与槽位），带冷却防风暴；
-     * origin 已换代即信号过期跳过。按启动时选定的配置视图与同一套注入实例重建，
+     * origin 已换代即信号过期跳过。按启动时选定的配置视图、服务工厂与同一套数据面注入件重建，
      * 生产视图跟随全局 current，运行期改密在重启时自然生效
      */
     static void restartEngine(VideoCaptureScheduler origin) {
@@ -450,7 +454,7 @@ public final class VistrelService {
             return;
         }
         if (ctx != null) {
-            start(ctx.config(), ctx.server(), ctx.encoder(), ctx.inputEvents(), ctx.downloads());
+            start(ctx.config(), ctx.serverFactory(), ctx.encoder(), ctx.inputEvents(), ctx.downloads());
         } else {
             start();
         }
@@ -692,10 +696,11 @@ public final class VistrelService {
     }
 
     /**
-     * 启动时注入的三件套：配置、控制面服务、数据面通道
+     * 启动时注入的配置、控制面工厂与数据面通道，以及当次启动创建的控制面实例
      */
     private record ServiceContext(
             Supplier<VistrelConfig> config,
+            SessionServerFactory serverFactory,
             SessionServer server,
             EncoderChannel encoder,
             InputEventSource inputEvents,

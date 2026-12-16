@@ -61,13 +61,14 @@ class VistrelCommandsTest {
     void testApplyPasswordChangeUpdatesConfigAndRunningServer() {
         String original = VistrelConfig.current().password();
         VistrelService.stop();
-        FakeSessionServer fakeServer = new FakeSessionServer();
+        FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
         VistrelService.start(
                 () -> new VistrelConfig(30808, "old123", 128, false, true),
-                fakeServer,
+                factory,
                 new FakeSessionServer.FakeEncoderChannel(),
                 new FakeSessionServer.FakeEncoderChannel()
         );
+        FakeSessionServer fakeServer = factory.latest();
         try {
             String message = VistrelCommands.applyPasswordChange(" new456 ");
             Assertions.assertTrue(message.contains("new456"), "反馈须携带新密码");
@@ -114,7 +115,7 @@ class VistrelCommandsTest {
         VistrelService.stop();
         VistrelService.start(
                 () -> new VistrelConfig(30808, "old123", 128, false, true),
-                new FakeSessionServer(),
+                new FakeSessionServer.Factory(),
                 new FakeSessionServer.FakeEncoderChannel(),
                 new FakeSessionServer.FakeEncoderChannel()
         );
@@ -146,7 +147,7 @@ class VistrelCommandsTest {
         VistrelService.stop();
         VistrelService.start(
                 () -> new VistrelConfig(30808, "old123", 128, false, true),
-                new FakeSessionServer(),
+                new FakeSessionServer.Factory(),
                 new FakeSessionServer.FakeEncoderChannel(),
                 new FakeSessionServer.FakeEncoderChannel()
         );
@@ -187,8 +188,9 @@ class VistrelCommandsTest {
         FakeSessionServer.FakeEncoderChannel channel = new FakeSessionServer.FakeEncoderChannel();
         // 能力判定仍认为本机可硬编（显存直通门控据此放行）
         channel.vramDirectSupported = true;
-        FakeSessionServer server = new FakeSessionServer();
-        VistrelService.start(() -> new VistrelConfig(30808, "old123", 128, false, true), server, channel, channel);
+        FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
+        VistrelService.start(() -> new VistrelConfig(30808, "old123", 128, false, true), factory, channel, channel);
+        FakeSessionServer server = factory.latest();
         try {
             server.simulateClientConnected(1280, 720, 60, "software");
             String status = VistrelCommands.statusMessage().getString();
@@ -211,7 +213,7 @@ class VistrelCommandsTest {
         channel.vramDirectSupported = true;
         VistrelService.start(
                 () -> new VistrelConfig(30808, "old123", 128, false, true),
-                new FakeSessionServer(),
+                new FakeSessionServer.Factory(),
                 channel,
                 channel
         );
@@ -236,8 +238,9 @@ class VistrelCommandsTest {
                 EncoderCaps.State.CAPABILITIES,
                 List.of(new EncoderCaps.Backend("vulkan_video", List.of("H264", "H265"), "AMD Radeon RX 7900 XTX"))
         );
-        FakeSessionServer server = new FakeSessionServer();
-        VistrelService.start(() -> new VistrelConfig(30808, "old123", 128, false, true), server, channel, channel);
+        FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
+        VistrelService.start(() -> new VistrelConfig(30808, "old123", 128, false, true), factory, channel, channel);
+        FakeSessionServer server = factory.latest();
         try {
             server.simulateClientConnected(1280, 720, 60, "vulkan_video");
             String status = VistrelCommands.statusMessage().getString();
@@ -257,7 +260,7 @@ class VistrelCommandsTest {
         VistrelService.stop();
         VistrelService.start(
                 () -> new VistrelConfig(30808, "old123", 128, false, true),
-                new FakeSessionServer(),
+                new FakeSessionServer.Factory(),
                 new FakeSessionServer.FakeEncoderChannel(),
                 new FakeSessionServer.FakeEncoderChannel()
         );

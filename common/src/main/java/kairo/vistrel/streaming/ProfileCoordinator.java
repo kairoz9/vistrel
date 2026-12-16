@@ -27,7 +27,7 @@ import java.util.concurrent.locks.LockSupport;
  *
  * <p>拒绝不自动重试：旧档继续生效，失败只落日志。
  */
-public final class ProfileCoordinator {
+public final class ProfileCoordinator implements ProfileControl {
     private static final long STABILITY_WINDOW_NS = 1_000_000_000L;
     /**
      * Minecraft 帧率滑杆的 Unlimited 哨兵值：滑杆范围 10..260（步进 10），260 显示为「无限」
@@ -131,6 +131,7 @@ public final class ProfileCoordinator {
      *
      * @param listener 唤醒回调；{@code null} 忽略不注册，重复注册重复收
      */
+    @Override
     public void addListener(Runnable listener) {
         if (listener != null) {
             listeners.add(listener);
@@ -142,6 +143,7 @@ public final class ProfileCoordinator {
      *
      * @return 不可变状态；无会话时为 {@code null}
      */
+    @Override
     public SessionServer.SessionState current() {
         return published.get();
     }
@@ -236,6 +238,7 @@ public final class ProfileCoordinator {
      * @param viewportHeight 视口物理像素高度；null 表示本字段无变化
      * @param bpp            请求画质档位 (BPP)；null 表示本字段无变化
      */
+    @Override
     public void onClientSettings(Integer viewportWidth, Integer viewportHeight, Double bpp) {
         if (stopped) {
             return;
@@ -281,10 +284,12 @@ public final class ProfileCoordinator {
     /**
      * 当前视口物理像素上限（settings 同步的最新值），供 offer 规划在消息未携带视口时回退；0 = 无上限
      */
+    @Override
     public int viewportWidth() {
         return viewportWidth;
     }
 
+    @Override
     public int viewportHeight() {
         return viewportHeight;
     }
@@ -298,6 +303,7 @@ public final class ProfileCoordinator {
      * @param bpp            请求画质档位 (BPP)
      * @return 档位请求，只作为 ask 目标下发，并非最终生效档位
      */
+    @Override
     public SessionServer.Tier plan(int viewportWidth, int viewportHeight, double bpp) {
         ContentSnapshot snapshot = latestSnapshot;
         int width;
@@ -343,6 +349,7 @@ public final class ProfileCoordinator {
      * @param requestedBpp 请求的画质档位，用于种入去重锚
      * @return 落账的实际档位（Answer 的显示几何）；不可解析或字段缺失时为 {@code null}，状态保持不变
      */
+    @Override
     public SessionServer.Tier noteOfferAnswer(String answerJson, double requestedBpp) {
         if (stopped) {
             return null;
@@ -389,6 +396,7 @@ public final class ProfileCoordinator {
      *
      * <p>关闭无条件唤醒：内容暂停时消费者已处于暂停相位，去重会让复位丢失
      */
+    @Override
     public void onSessionClosed() {
         if (stopped) {
             return;

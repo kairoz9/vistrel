@@ -2,13 +2,12 @@ package kairo.vistrel.streaming.natives;
 
 import kairo.vistrel.Constants;
 import kairo.vistrel.streaming.ClientEvent;
-import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.DownloadTicketGate;
-import kairo.vistrel.streaming.DownloadRegistry;
+import kairo.vistrel.streaming.NativeResult;
+import kairo.vistrel.streaming.SessionPorts;
 import kairo.vistrel.streaming.SessionServer;
-import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.util.Addresses;
-import java.util.function.Consumer;
+import java.util.Objects;
 
 /**
  * 基于底层 JNI NativeBridge 的 WebRTC 网络与信令服务实现
@@ -18,11 +17,13 @@ public final class NativeSessionServer implements SessionServer {
     private volatile String currentPassword = null;
     private volatile boolean running = false;
 
-    public NativeSessionServer() {
-        this(new DownloadRegistry());
-    }
-
-    public NativeSessionServer(DownloadTicketGate downloadGate) {
+    /**
+     * @param downloadGate 一次性下载票据闸门，与业务层共享同一注册表实例
+     * @param ports        构造期端口集合（档位控制与文本输入出口）
+     */
+    public NativeSessionServer(DownloadTicketGate downloadGate, SessionPorts ports) {
+        Objects.requireNonNull(downloadGate, "downloadGate 不能为空");
+        Objects.requireNonNull(ports, "ports 不能为空");
         this.signalingServer = new kairo.vistrel.streaming.signaling.SignalingServer(
                 new kairo.vistrel.streaming.signaling.SignalingDelegate() {
                     @Override
@@ -56,7 +57,9 @@ public final class NativeSessionServer implements SessionServer {
                         NativeBridge.closeSession();
                     }
                 },
-                downloadGate
+                downloadGate,
+                ports.profile(),
+                ports.textInput()
         );
     }
 
@@ -150,30 +153,5 @@ public final class NativeSessionServer implements SessionServer {
     @Override
     public void pushEvent(ClientEvent event) {
         signalingServer.pushEvent(event);
-    }
-
-    @Override
-    public void setTextInputSink(Consumer<String> sink) {
-        signalingServer.setTextInputSink(sink);
-    }
-
-    /**
-     * 注入档位协调器：offer 快照/视口/BPP 与 Answer 落账转发给信令层直用。
-     *
-     * @param worker 档位协调器；信令面回调经它直达，须在信令开张前注入
-     */
-    public void setProfileCoordinator(ProfileCoordinator worker) {
-        signalingServer.setProfileCoordinator(worker);
-    }
-
-    @Override
-    public String applyProfile(int width, int height, int fps, double bpp) {
-        // JNI 声明为 float：原生侧按 f32 派生码率，边界上收窄一次
-        NativeResult result = NativeResult.parse(NativeBridge.applyProfile(width, height, fps, (float) bpp));
-        if (!result.ok()) {
-            Constants.LOG.debug("档位请求未生效 ({}): {}", result.status(), result.message());
-            return "";
-        }
-        return result.data() != null ? result.data().toString() : "";
     }
 }

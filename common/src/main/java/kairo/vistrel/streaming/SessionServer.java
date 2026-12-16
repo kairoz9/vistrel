@@ -46,24 +46,6 @@ public interface SessionServer {
     void pushEvent(ClientEvent event);
 
     /**
-     * 注册文本输入接收器：浏览器经信令 WS 发来的 GUI 文本（聊天/文本框输入），
-     * 实现在信令线程回调 sink，消费方自行跳线程；传 null 解除注册
-     */
-    void setTextInputSink(java.util.function.Consumer<String> sink);
-
-    /**
-     * 阻塞式应用编码档位（控制面 → Native 会话重配）：成功回生效档位 JSON，
-     * 无会话 / 引擎未启动 / 请求被拒回空串。调用方只能是后台 ask 线程。
-     */
-    String applyProfile(int width, int height, int fps, double bpp);
-
-    /**
-     * 注入档位协调器：信令面在 offer 协商成功时回调落账、会话关闭时投递复位。
-     * 默认空实现，无需协调链路的实现（如测试替身）不必覆写
-     */
-    default void setProfileCoordinator(ProfileCoordinator worker) {}
-
-    /**
      * 内容相位：STREAMING 内容在流动；PAUSED 会话在线但内容丢失
      */
     enum Phase {

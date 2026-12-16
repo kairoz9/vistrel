@@ -131,6 +131,33 @@ class SignalingServerTest {
     }
 
     /**
+     * 测试用信令服务：空协调器（未喂内容快照时按回退档位规划）与空文本出口
+     */
+    private static SignalingServer newTestServer(SignalingDelegate delegate) {
+        return newTestServer(delegate, new DownloadRegistry());
+    }
+
+    private static SignalingServer newTestServer(SignalingDelegate delegate, DownloadTicketGate downloads) {
+        return newTestServer(delegate, downloads, new ProfileCoordinator(null), text -> {});
+    }
+
+    private static SignalingServer newTestServer(
+            SignalingDelegate delegate,
+            java.util.function.Consumer<String> textInput
+    ) {
+        return newTestServer(delegate, new DownloadRegistry(), new ProfileCoordinator(null), textInput);
+    }
+
+    private static SignalingServer newTestServer(
+            SignalingDelegate delegate,
+            DownloadTicketGate downloads,
+            ProfileCoordinator worker,
+            java.util.function.Consumer<String> textInput
+    ) {
+        return new SignalingServer(delegate, downloads, worker, textInput);
+    }
+
+    /**
      * 唤醒时读当下状态（生效档位）
      */
     private static final class RecordingWorkerListener implements Runnable {
@@ -187,7 +214,7 @@ class SignalingServerTest {
 
     @Test
     void testWrongPasswordGetsAuthFailedThenDelayedClose() throws Exception {
-        SignalingServer server = new SignalingServer(new RecordingDelegate());
+        SignalingServer server = newTestServer(new RecordingDelegate());
         server.setPassword("pass123");
 
         EmbeddedChannel ch = openWebSocket(server);
@@ -210,7 +237,7 @@ class SignalingServerTest {
 
     @Test
     void testSecondAuthenticatedOfferPreemptsFirstSessionWith4001() {
-        SignalingServer server = new SignalingServer(new RecordingDelegate());
+        SignalingServer server = newTestServer(new RecordingDelegate());
         server.setPassword("pass123");
 
         EmbeddedChannel first = openWebSocket(server);
@@ -260,14 +287,14 @@ class SignalingServerTest {
 
     @Test
     void testCrossOriginWebSocketRejected() {
-        SignalingServer server = new SignalingServer(new RecordingDelegate());
+        SignalingServer server = newTestServer(new RecordingDelegate());
         String response = handshakeWith(server, "127.0.0.1:30808", "http://evil.example");
         Assertions.assertTrue(response.startsWith("HTTP/1.1 403"), "跨站页面发起的 WebSocket 必须被拒: " + response);
     }
 
     @Test
     void testSameOriginWebSocketAccepted() {
-        SignalingServer server = new SignalingServer(new RecordingDelegate());
+        SignalingServer server = newTestServer(new RecordingDelegate());
         String response = handshakeWith(server, "192.168.1.9:30808", "http://192.168.1.9:30808");
         Assertions.assertTrue(response.startsWith("HTTP/1.1 101"), "同源握手必须放行: " + response);
     }
@@ -290,7 +317,7 @@ class SignalingServerTest {
 
     @Test
     void testAuthEndpointReflectsPasswordRequirement() {
-        SignalingServer server = new SignalingServer(new RecordingDelegate());
+        SignalingServer server = newTestServer(new RecordingDelegate());
         server.setPassword("pass123");
         String enabled = httpGet(server, "/api/auth");
         Assertions.assertTrue(enabled.startsWith("HTTP/1.1 200"), "认证查询必须 200: " + enabled);
@@ -316,9 +343,8 @@ class SignalingServerTest {
     @Test
     void testTextInputForwardsToRegisteredSinkWhenAuthenticated() {
         List<String> received = new CopyOnWriteArrayList<>();
-        SignalingServer server = new SignalingServer(new RecordingDelegate());
+        SignalingServer server = newTestServer(new RecordingDelegate(), received::add);
         server.setPassword("pass123");
-        server.setTextInputSink(received::add);
 
         EmbeddedChannel ch = authenticatedWebSocket(server);
         String payload = "{\"type\":\"text_input\",\"text\":\"你好\"}";
@@ -330,9 +356,8 @@ class SignalingServerTest {
     @Test
     void testTextInputDroppedWithoutAuthentication() {
         List<String> received = new CopyOnWriteArrayList<>();
-        SignalingServer server = new SignalingServer(new RecordingDelegate());
+        SignalingServer server = newTestServer(new RecordingDelegate(), received::add);
         server.setPassword("pass123");
-        server.setTextInputSink(received::add);
 
         EmbeddedChannel ch = openWebSocket(server);
         String payload = "{\"type\":\"text_input\",\"text\":\"越权\"}";
@@ -341,13 +366,25 @@ class SignalingServerTest {
         ch.finishAndReleaseAll();
     }
 
+    @Test
+    void testTextInputDroppedAfterStopAccepting() {
+        List<String> received = new CopyOnWriteArrayList<>();
+        SignalingServer server = newTestServer(new RecordingDelegate(), received::add);
+        server.setPassword("pass123");
+
+        EmbeddedChannel ch = authenticatedWebSocket(server);
+        server.stopAccepting();
+        String payload = "{\"type\":\"text_input\",\"text\":\"迟到\"}";
+        ch.writeInbound(Unpooled.wrappedBuffer(maskedTextFrame(payload)));
+        Assertions.assertTrue(received.isEmpty(), "关入口后迟到文本必须丢弃");
+        ch.finishAndReleaseAll();
+    }
+
     /**
      * 换档推送：Answer 携带显示几何初值，只有几何实际变化的唤醒才下发
      */
     @Test
     void testTierChangePushesDisplayGeometry() throws Exception {
-        SignalingServer server = new SignalingServer(new RecordingDelegate());
-        server.setPassword("pass123");
         java.util.concurrent.CountDownLatch askLatch = new java.util.concurrent.CountDownLatch(1);
         ProfileCoordinator worker = newWorker(new ProfileCoordinator.ContentSnapshot(3840, 2160, 60, false, 0), new RecordingWorkerListener(), (
                                                                                                                                                        width,
@@ -359,7 +396,8 @@ class SignalingServerTest {
             return "{\"width\":1280,\"height\":720,\"fps\":60,\"bpp\":0.1,\"bitrate\":2000000}";
         });
         worker.start();
-        server.setProfileCoordinator(worker);
+        SignalingServer server = newTestServer(new RecordingDelegate(), new DownloadRegistry(), worker, text -> {});
+        server.setPassword("pass123");
 
         EmbeddedChannel ch = openWebSocket(server);
         sendOffer(ch, "pass123");
@@ -407,9 +445,8 @@ class SignalingServerTest {
     @Test
     void testTextInputTruncatedToTransportLimit() {
         List<String> received = new CopyOnWriteArrayList<>();
-        SignalingServer server = new SignalingServer(new RecordingDelegate());
+        SignalingServer server = newTestServer(new RecordingDelegate(), received::add);
         server.setPassword("pass123");
-        server.setTextInputSink(received::add);
 
         EmbeddedChannel ch = authenticatedWebSocket(server);
         // 反向剪贴板：常规粘贴长度（300 字符，低于 8192 上限）必须原样送达
@@ -427,7 +464,7 @@ class SignalingServerTest {
 
     @Test
     void testUnresolvableBindAddressFailsClosed() {
-        SignalingServer server = new SignalingServer(new RecordingDelegate());
+        SignalingServer server = newTestServer(new RecordingDelegate());
         Assertions.assertThrows(
                 Exception.class,
                 () -> server.start("no-such-host.invalid", 0, "pass123"),
@@ -438,7 +475,7 @@ class SignalingServerTest {
 
     @Test
     void testLoopbackBindAddressIsHonored() throws Exception {
-        SignalingServer server = new SignalingServer(new RecordingDelegate());
+        SignalingServer server = newTestServer(new RecordingDelegate());
         try {
             server.start("127.0.0.1", 0, "pass123");
             Assertions.assertTrue(server.boundPort() > 0, "监听端口必须可用");
@@ -452,7 +489,7 @@ class SignalingServerTest {
 
     @Test
     void testStopAcceptingReleasesPortButKeepsEngineRunning() throws Exception {
-        SignalingServer server = new SignalingServer(new RecordingDelegate());
+        SignalingServer server = newTestServer(new RecordingDelegate());
         try {
             server.start("127.0.0.1", 0, "pass123");
             int port = server.boundPort();
@@ -492,7 +529,7 @@ class SignalingServerTest {
 
     @Test
     void testConnectionCounterReleasedWhenChannelCloses() {
-        SignalingServer server = new SignalingServer(new RecordingDelegate());
+        SignalingServer server = newTestServer(new RecordingDelegate());
         // 逐个开关超过上限数量的连接：销账失效则第 65 个会被并发上限直接关掉
         for (int i = 0; i < 65; i++) {
             EmbeddedChannel ch = new EmbeddedChannel(server.new HttpAndWebSocketHandler());
@@ -503,7 +540,7 @@ class SignalingServerTest {
 
     @Test
     void testStaticFileDirectoryTraversalBlocked() {
-        SignalingServer server = new SignalingServer(new RecordingDelegate());
+        SignalingServer server = newTestServer(new RecordingDelegate());
         EmbeddedChannel ch = new EmbeddedChannel(server.new HttpAndWebSocketHandler());
         ch.writeInbound(Unpooled.wrappedBuffer("GET /../secret.txt HTTP/1.1\r\nHost: embedded\r\n\r\n"
             .getBytes(StandardCharsets.ISO_8859_1)
@@ -520,9 +557,11 @@ class SignalingServerTest {
     @Test
     void testWebSocketFragmentationAndDefensiveJson() throws Exception {
         RecordingDelegate rec = new RecordingDelegate();
-        SignalingServer server = new SignalingServer(rec);
-        // offer 处理要求协调器已注入（未就绪直接拒绝），注入空快照走回退档位
-        server.setProfileCoordinator(newWorker(null, null, SignalingServerTest::nullApplier));
+        SignalingServer server = newTestServer(rec, new DownloadRegistry(), newWorker(
+                null,
+                null,
+                SignalingServerTest::nullApplier
+        ), text -> {});
         // 用 0 让系统分配空闲端口：并行的测试任务（多版本）不会互相抢端口
         server.start("0.0.0.0", 0, "pass123");
         int port = server.boundPort();
@@ -597,11 +636,14 @@ class SignalingServerTest {
     @Test
     void testOfferErrorIsForwardedVerbatim() {
         RecordingDelegate rec = new RecordingDelegate();
-        SignalingServer server = new SignalingServer(rec);
-        server.setPassword("pass123");
         RecordingWorkerListener listener = new RecordingWorkerListener();
         ProfileCoordinator.ContentSnapshot snapshot = new ProfileCoordinator.ContentSnapshot(1920, 1080, 60, true, 60);
-        server.setProfileCoordinator(newWorker(snapshot, listener, SignalingServerTest::nullApplier));
+        SignalingServer server = newTestServer(rec, new DownloadRegistry(), newWorker(
+                snapshot,
+                listener,
+                SignalingServerTest::nullApplier
+        ), text -> {});
+        server.setPassword("pass123");
         rec.rejectNextOffer = true;
 
         EmbeddedChannel ch = openWebSocket(server);
@@ -649,11 +691,14 @@ class SignalingServerTest {
     @Test
     void testOfferWithoutGeometryPlansFromContentSnapshot() {
         RecordingDelegate rec = new RecordingDelegate();
-        SignalingServer server = new SignalingServer(rec);
-        server.setPassword("pass123");
         RecordingWorkerListener listener = new RecordingWorkerListener();
         ProfileCoordinator.ContentSnapshot snapshot = new ProfileCoordinator.ContentSnapshot(2560, 1440, 260, true, 165);
-        server.setProfileCoordinator(newWorker(snapshot, listener, SignalingServerTest::nullApplier));
+        SignalingServer server = newTestServer(rec, new DownloadRegistry(), newWorker(
+                snapshot,
+                listener,
+                SignalingServerTest::nullApplier
+        ), text -> {});
+        server.setPassword("pass123");
 
         EmbeddedChannel ch = openWebSocket(server);
         String offer =
@@ -687,12 +732,13 @@ class SignalingServerTest {
     @Test
     void testSettingsViewportForwardsWithoutReply() {
         RecordingDelegate rec = new RecordingDelegate();
-        SignalingServer server = new SignalingServer(rec);
-        server.setPassword("pass123");
         ProfileCoordinator.ContentSnapshot snapshot = new ProfileCoordinator.ContentSnapshot(3840, 2160, 60, false, 0);
-        server.setProfileCoordinator(
-                newWorker(snapshot, new RecordingWorkerListener(), SignalingServerTest::nullApplier)
-        );
+        SignalingServer server = newTestServer(rec, new DownloadRegistry(), newWorker(
+                snapshot,
+                new RecordingWorkerListener(),
+                SignalingServerTest::nullApplier
+        ), text -> {});
+        server.setPassword("pass123");
 
         EmbeddedChannel ch = authenticatedWebSocket(server);
         // 预拆分拼接：长字符串携带转义引号时格式化器再拆分会破坏转义，故手动拆成两段字面量
@@ -717,8 +763,6 @@ class SignalingServerTest {
     @Test
     void testSettingsBppForwardsWithoutInlineReply() throws Exception {
         RecordingDelegate rec = new RecordingDelegate();
-        SignalingServer server = new SignalingServer(rec);
-        server.setPassword("pass123");
         java.util.concurrent.CountDownLatch askLatch = new java.util.concurrent.CountDownLatch(1);
         AtomicReference<String> seenRequest = new AtomicReference<>();
         ProfileCoordinator worker = newWorker(null, new RecordingWorkerListener(), (w, h, f, b) -> {
@@ -727,7 +771,8 @@ class SignalingServerTest {
             return "{\"width\":1920,\"height\":1080,\"fps\":60,\"bpp\":0.25,\"bitrate\":4000000}";
         });
         worker.start();
-        server.setProfileCoordinator(worker);
+        SignalingServer server = newTestServer(rec, new DownloadRegistry(), worker, text -> {});
+        server.setPassword("pass123");
 
         EmbeddedChannel ch = authenticatedWebSocket(server);
         ch.writeInbound(Unpooled.wrappedBuffer(maskedTextFrame("{\"type\":\"settings\",\"bpp\":0.25}")));
@@ -746,13 +791,13 @@ class SignalingServerTest {
     void testSettingsBppIgnoredBeforeNegotiation() {
         RecordingDelegate rec = new RecordingDelegate();
         rec.failNextOffer = true;
-        SignalingServer server = new SignalingServer(rec);
-        server.setPassword("pass123");
         AtomicReference<String> seenRequest = new AtomicReference<>();
-        server.setProfileCoordinator(newWorker(null, new RecordingWorkerListener(), (w, h, f, b) -> {
+        ProfileCoordinator worker = newWorker(null, new RecordingWorkerListener(), (w, h, f, b) -> {
             seenRequest.set(w + "x" + h + "@" + f + " bpp=" + b);
             return null;
-        }));
+        });
+        SignalingServer server = newTestServer(rec, new DownloadRegistry(), worker, text -> {});
+        server.setPassword("pass123");
 
         EmbeddedChannel ch = openWebSocket(server);
         // 认证随 offer 完成：先发一次注定失败的 offer（认证已过、协商未成）
@@ -783,7 +828,7 @@ class SignalingServerTest {
     @Test
     void testChannelCloseNotifiesDelegateOnce() {
         RecordingDelegate rec = new RecordingDelegate();
-        SignalingServer server = new SignalingServer(rec);
+        SignalingServer server = newTestServer(rec);
         server.setPassword("pass123");
 
         EmbeddedChannel ch = authenticatedWebSocket(server);
@@ -857,7 +902,7 @@ class SignalingServerTest {
     @Test
     void testDownloadEventPushesRelativeUrlAndDownloadsOnce() throws Exception {
         DownloadRegistry registry = new DownloadRegistry();
-        SignalingServer server = new SignalingServer(new RecordingDelegate(), registry);
+        SignalingServer server = newTestServer(new RecordingDelegate(), registry);
         server.setPassword("pass123");
         server.start("127.0.0.1", 0, "pass123");
         EmbeddedChannel ws = null;
@@ -907,7 +952,7 @@ class SignalingServerTest {
     @Test
     void testDownloadServesRegisteredContentType() throws Exception {
         DownloadRegistry registry = new DownloadRegistry();
-        SignalingServer server = new SignalingServer(new RecordingDelegate(), registry);
+        SignalingServer server = newTestServer(new RecordingDelegate(), registry);
         server.setPassword("pass123");
         EmbeddedChannel ws = authenticatedWebSocket(server);
         Path file = tempDir.resolve("archive.zip");
@@ -925,7 +970,7 @@ class SignalingServerTest {
     @Test
     void testDownloadRejectsInvalidMissingDeletedAndInactiveCases() throws Exception {
         DownloadRegistry registry = new DownloadRegistry();
-        SignalingServer server = new SignalingServer(new RecordingDelegate(), registry);
+        SignalingServer server = newTestServer(new RecordingDelegate(), registry);
         server.setPassword("pass123");
         // 无活跃会话
         String malformed = httpGet(server, DownloadTicketGate.PATH_PREFIX + "not-a-token");
@@ -954,7 +999,7 @@ class SignalingServerTest {
     @Test
     void testDownloadInvalidatedWhenPreemptedByNewOffer() throws Exception {
         DownloadRegistry registry = new DownloadRegistry();
-        SignalingServer server = new SignalingServer(new RecordingDelegate(), registry);
+        SignalingServer server = newTestServer(new RecordingDelegate(), registry);
         server.setPassword("pass123");
 
         EmbeddedChannel first = authenticatedWebSocket(server);
@@ -973,7 +1018,7 @@ class SignalingServerTest {
     @Test
     void testDownloadHeadersNotInjectedByFileName() throws Exception {
         DownloadRegistry registry = new DownloadRegistry();
-        SignalingServer server = new SignalingServer(new RecordingDelegate(), registry);
+        SignalingServer server = newTestServer(new RecordingDelegate(), registry);
         server.setPassword("pass123");
         EmbeddedChannel ws = authenticatedWebSocket(server);
         Path file = tempDir.resolve("bad\"\r\nX-Injected: 1.png");

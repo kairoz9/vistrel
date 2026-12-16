@@ -39,6 +39,20 @@ public interface EncoderChannel {
     }
 
     /**
+     * 阻塞式应用编码档位：成功返回生效档位 JSON，无会话 / 引擎未启动 / 请求被拒返回空串。
+     * 调用方只能是后台 ask 线程。
+     *
+     * @param width  显示宽度（像素）
+     * @param height 显示高度（像素）
+     * @param fps    目标帧率
+     * @param bpp    画质档位 (BPP)
+     * @return 生效档位 JSON；无应答或失败时为空串
+     */
+    default String applyProfile(int width, int height, int fps, double bpp) {
+        return "";
+    }
+
+    /**
      * 把当前导出资源整批绑定到 Native 编码器。
      *
      * <p>整批处理：要么全成要么全败。绑定只对导入时取得的绑定句柄有效；编码器重建后

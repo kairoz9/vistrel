@@ -1,5 +1,6 @@
 package kairo.vistrel.streaming.natives;
 
+import kairo.vistrel.Constants;
 import kairo.vistrel.input.InputEventSource;
 import kairo.vistrel.streaming.ControlStatus;
 import kairo.vistrel.streaming.EncoderCaps;
@@ -59,6 +60,17 @@ public final class NativeEncoderChannel implements EncoderChannel, InputEventSou
             cachedCaps = parsed;
         }
         return parsed;
+    }
+
+    @Override
+    public String applyProfile(int width, int height, int fps, double bpp) {
+        // JNI 声明为 float：原生侧按 f32 派生码率，边界上收窄一次
+        NativeResult result = NativeResult.parse(NativeBridge.applyProfile(width, height, fps, (float) bpp));
+        if (!result.ok()) {
+            Constants.LOG.debug("档位请求未生效 ({}): {}", result.status(), result.message());
+            return "";
+        }
+        return result.data() != null ? result.data().toString() : "";
     }
 
     /**
