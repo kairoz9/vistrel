@@ -5,7 +5,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import kairo.vistrel.Constants;
-import kairo.vistrel.streaming.ProfileControl;
+import kairo.vistrel.streaming.ProfileCoordinatorPort;
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.DownloadTicketGate;
@@ -55,8 +55,8 @@ public final class SignalingServer {
     private static final long GEOMETRY_UNSENT = -1L;
     // 信令委托
     private final SignalingDelegate delegate;
-    // 档位控制端口：规划、落账、关闭复位与显示几何推送都由它驱动
-    private final ProfileControl profile;
+    // 档位协调端口：规划、落账、关闭复位与显示几何推送都由它驱动
+    private final ProfileCoordinatorPort profile;
     // 最近一次已下发（Answer 或推送）的显示几何；等值唤醒不重发
     private final AtomicLong sentGeometry = new AtomicLong(GEOMETRY_UNSENT);
     // 浏览器文本输入出口：认证通过的文本帧直达，关入口后静默丢弃
@@ -79,13 +79,13 @@ public final class SignalingServer {
     /**
      * @param delegate  信令委托
      * @param downloads 一次性下载票据闸门
-     * @param profile   档位控制端口：offer 规划 / Answer 落账 / 偏好同步 / 关闭复位经它直达
+     * @param profile   档位协调端口：offer 规划 / Answer 落账 / 偏好同步 / 关闭复位经它直达
      * @param textInput 浏览器文本输入出口，非 {@code null}
      */
     public SignalingServer(
             SignalingDelegate delegate,
             DownloadTicketGate downloads,
-            ProfileControl profile,
+            ProfileCoordinatorPort profile,
             Consumer<String> textInput
     ) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");

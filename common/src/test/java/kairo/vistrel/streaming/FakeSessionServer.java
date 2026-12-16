@@ -98,7 +98,7 @@ public class FakeSessionServer implements SessionServer {
     }
 
     private final List<ClientEvent> events = new CopyOnWriteArrayList<>();
-    private final ProfileControl profile;
+    private final ProfileCoordinatorPort profile;
     private final Consumer<String> textInput;
     private volatile boolean running = false;
     private volatile boolean accepting = false;
@@ -106,7 +106,7 @@ public class FakeSessionServer implements SessionServer {
     private volatile int audioBitrate = 0;
 
     /**
-     * @param ports 构造期端口集合（档位控制与文本输入出口）
+     * @param ports 构造期端口集合（档位协调与文本输入出口）
      */
     public FakeSessionServer(SessionPorts ports) {
         Objects.requireNonNull(ports, "ports 不能为空");

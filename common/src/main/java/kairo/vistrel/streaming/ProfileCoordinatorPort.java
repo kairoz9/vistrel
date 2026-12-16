@@ -1,12 +1,12 @@
 package kairo.vistrel.streaming;
 
 /**
- * 信令面所需的档位控制端口：内容规划、协商落账、偏好同步、会话关闭复位与状态唤醒。
+ * 档位协调端口：信令面所需的规划、协商落账、偏好同步、会话关闭复位与状态唤醒契约。
  *
- * <p>会话状态由实现方单点发布，调用方在动作点经 {@link #current()} 或规划/落账结果读取；
- * 监听器只收唤醒不带状态。
+ * <p>由 {@link ProfileCoordinator} 提供；会话状态由其单点发布，调用方在动作点经
+ * {@link #current()} 或规划/落账结果读取，监听器只收唤醒不带状态。
  */
-public interface ProfileControl {
+public interface ProfileCoordinatorPort {
     /**
      * 注册状态变化唤醒监听器
      *

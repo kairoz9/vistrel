@@ -19,7 +19,7 @@ public final class NativeSessionServer implements SessionServer {
 
     /**
      * @param downloadGate 一次性下载票据闸门，与业务层共享同一注册表实例
-     * @param ports        构造期端口集合（档位控制与文本输入出口）
+     * @param ports        构造期端口集合（档位协调与文本输入出口）
      */
     public NativeSessionServer(DownloadTicketGate downloadGate, SessionPorts ports) {
         Objects.requireNonNull(downloadGate, "downloadGate 不能为空");

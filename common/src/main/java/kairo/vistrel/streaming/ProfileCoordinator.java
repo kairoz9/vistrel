@@ -27,7 +27,7 @@ import java.util.concurrent.locks.LockSupport;
  *
  * <p>拒绝不自动重试：旧档继续生效，失败只落日志。
  */
-public final class ProfileCoordinator implements ProfileControl {
+public final class ProfileCoordinator implements ProfileCoordinatorPort {
     private static final long STABILITY_WINDOW_NS = 1_000_000_000L;
     /**
      * Minecraft 帧率滑杆的 Unlimited 哨兵值：滑杆范围 10..260（步进 10），260 显示为「无限」
