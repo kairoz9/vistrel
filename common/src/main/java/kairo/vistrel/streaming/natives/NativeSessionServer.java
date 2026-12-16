@@ -2,11 +2,13 @@ package kairo.vistrel.streaming.natives;
 
 import kairo.vistrel.Constants;
 import kairo.vistrel.streaming.ClientEvent;
-import kairo.vistrel.streaming.DownloadTicketGate;
 import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.ProfileCoordinatorPort;
 import kairo.vistrel.streaming.SessionServer;
+import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
+import kairo.vistrel.streaming.signaling.SignalingServer;
 import kairo.vistrel.util.Addresses;
+import java.util.List;
 import java.util.Objects;
 import java.util.function.Consumer;
 
@@ -14,24 +16,27 @@ import java.util.function.Consumer;
  * 基于底层 JNI NativeBridge 的 WebRTC 网络与信令服务实现
  */
 public final class NativeSessionServer implements SessionServer {
-    private final kairo.vistrel.streaming.signaling.SignalingServer signalingServer;
+    private final SignalingServer signalingServer;
     private volatile String currentPassword = null;
     private volatile boolean running = false;
 
     /**
-     * @param downloadGate 一次性下载票据闸门，与业务层共享同一注册表实例
-     * @param profile      档位协调端口
-     * @param textInput    浏览器文本输入出口
+     * @param profile          档位协调端口
+     * @param textInput        浏览器文本输入出口
+     * @param httpRoutes       信令 HTTP 路由表
+     * @param sessionListeners 活跃会话生命周期监听器
      */
     public NativeSessionServer(
-            DownloadTicketGate downloadGate,
             ProfileCoordinatorPort profile,
-            Consumer<String> textInput
+            Consumer<String> textInput,
+            List<HttpRoute> httpRoutes,
+            List<SignalingServer.SignalingSessionListener> sessionListeners
     ) {
-        Objects.requireNonNull(downloadGate, "downloadGate 不能为空");
         Objects.requireNonNull(profile, "profile 不能为空");
         Objects.requireNonNull(textInput, "textInput 不能为空");
-        this.signalingServer = new kairo.vistrel.streaming.signaling.SignalingServer(
+        Objects.requireNonNull(httpRoutes, "httpRoutes 不能为空");
+        Objects.requireNonNull(sessionListeners, "sessionListeners 不能为空");
+        this.signalingServer = new SignalingServer(
                 new kairo.vistrel.streaming.signaling.SignalingDelegate() {
                     @Override
                     public NativeResult onOffer(
@@ -64,9 +69,10 @@ public final class NativeSessionServer implements SessionServer {
                         NativeBridge.closeSession();
                     }
                 },
-                downloadGate,
                 profile,
-                textInput
+                textInput,
+                httpRoutes,
+                sessionListeners
         );
     }
 

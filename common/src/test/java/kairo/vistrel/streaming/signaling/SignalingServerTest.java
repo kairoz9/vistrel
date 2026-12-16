@@ -3,12 +3,17 @@ package kairo.vistrel.streaming.signaling;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import kairo.vistrel.streaming.ClientEvent;
+import kairo.vistrel.streaming.DownloadHttpEndpoint;
 import kairo.vistrel.streaming.DownloadTicketGate;
 import kairo.vistrel.streaming.DownloadRegistry;
 import kairo.vistrel.streaming.DownloadTicketIssuer;
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.SessionServer;
+import kairo.vistrel.streaming.http.HttpRequest;
+import kairo.vistrel.streaming.http.HttpResponse;
+import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
+import kairo.vistrel.streaming.http.HttpRouteTable.HttpRouteHandler;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
@@ -27,6 +32,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -154,7 +160,8 @@ class SignalingServerTest {
             ProfileCoordinator worker,
             java.util.function.Consumer<String> textInput
     ) {
-        return new SignalingServer(delegate, downloads, worker, textInput);
+        DownloadHttpEndpoint endpoint = new DownloadHttpEndpoint(downloads);
+        return new SignalingServer(delegate, worker, textInput, List.of(endpoint.route()), List.of(endpoint));
     }
 
     /**
@@ -536,6 +543,27 @@ class SignalingServerTest {
             Assertions.assertTrue(ch.isActive(), "第 " + (i + 1) + " 个连接不应被并发上限拒绝，前序连接均已关闭");
             ch.finishAndReleaseAll();
         }
+    }
+
+    @Test
+    void testStaticFilesServedThroughBuiltInFallbackRoute() {
+        SignalingServer server = newRouteServer(List.of());
+        String served = httpGet(server, "/probe.json?cache=1");
+        Assertions.assertTrue(served.startsWith("HTTP/1.1 200 OK"), "静态资源应经内置兜底路由返回 200: " + served);
+        Assertions.assertTrue(
+                served.contains("Content-Type: application/json; charset=utf-8"),
+                "静态资源 Content-Type 必须按扩展名推导: " + served
+        );
+        Assertions.assertTrue(served.endsWith("{\"probe\":true}\n"), "静态资源响应体必须原样返回: " + served);
+
+        String missing = httpGet(server, "/definitely-missing.json");
+        Assertions.assertTrue(missing.startsWith("HTTP/1.1 404"), "不存在的静态资源必须 404: " + missing);
+
+        Assertions.assertThrows(
+                IllegalArgumentException.class,
+                () -> newRouteServer(List.of(HttpRoute.fallback(request -> new HttpResponse.Error(404)))),
+                "内置静态兜底路由已占用，功能兜底路由必须在装配期拒绝"
+        );
     }
 
     @Test
@@ -1041,5 +1069,303 @@ class SignalingServerTest {
                 "引号与控制字符必须被过滤: " + headerBlock
         );
         ws.finishAndReleaseAll();
+    }
+
+    /**
+     * 自定义路由服务：无下载票据、无会话监听器，仅装配被测路由表
+     */
+    private static SignalingServer newRouteServer(List<HttpRoute> routes) {
+        return new SignalingServer(
+                new RecordingDelegate(),
+                new ProfileCoordinator(null),
+                    text -> {},
+                routes,
+                List.of()
+        );
+    }
+
+    /**
+     * 发送任意方法请求并读取完整响应文本（无文件体请求）
+     */
+    private static String httpRequest(SignalingServer server, String method, String uri) {
+        EmbeddedChannel ch = new EmbeddedChannel(server.new HttpAndWebSocketHandler());
+        ch.writeInbound(Unpooled.wrappedBuffer((method + " " + uri + " HTTP/1.1\r\nHost: embedded\r\n\r\n")
+            .getBytes(StandardCharsets.ISO_8859_1)
+        ));
+        ByteBuf resp = ch.readOutbound();
+        Assertions.assertNotNull(resp, "请求必须产生响应");
+        String response = resp.toString(StandardCharsets.ISO_8859_1);
+        resp.release();
+        ch.finishAndReleaseAll();
+        return response;
+    }
+
+    @Test
+    void testHttpRouteDispatchExactAndPrefixWithQueryStripped() {
+        AtomicReference<String> exactSeen = new AtomicReference<>();
+        AtomicReference<String> prefixSeen = new AtomicReference<>();
+        SignalingServer server = newRouteServer(List.of(
+                HttpRoute.get("/api/ping", request -> {
+                    exactSeen.set(request.path());
+                    return new HttpResponse.Bytes(
+                            200,
+                            "OK",
+                            "application/json; charset=utf-8",
+                            "{\"pong\":true}".getBytes(StandardCharsets.UTF_8)
+                    );
+                }),
+                HttpRoute.getPrefix("/api/items/", request -> {
+                    prefixSeen.set(request.path());
+                    return new HttpResponse.Bytes(
+                            200,
+                            "OK",
+                            "text/plain; charset=utf-8",
+                            request.path().getBytes(StandardCharsets.UTF_8)
+                    );
+                })
+        ));
+
+        String pong = httpGet(server, "/api/ping?probe=1");
+        Assertions.assertTrue(pong.startsWith("HTTP/1.1 200 OK"), "精确路由应 200: " + pong);
+        Assertions.assertTrue(
+                pong.contains("Content-Type: application/json; charset=utf-8"),
+                "响应 Content-Type 必须来自路由响应: " + pong
+        );
+        Assertions.assertTrue(pong.endsWith("{\"pong\":true}"), "响应体必须原样写出: " + pong);
+        Assertions.assertEquals("/api/ping", exactSeen.get(), "查询串必须剥离后再交路由");
+
+        String item = httpGet(server, "/api/items/42?q=1");
+        Assertions.assertTrue(item.startsWith("HTTP/1.1 200 OK"), "前缀路由应 200: " + item);
+        Assertions.assertEquals("/api/items/42", prefixSeen.get(), "前缀路由拿到去除查询串的完整路径");
+        Assertions.assertTrue(item.endsWith("/api/items/42"), "前缀路由响应体应回显路径: " + item);
+
+        String unmatched = httpGet(server, "/api/items");
+        Assertions.assertTrue(unmatched.startsWith("HTTP/1.1 404"), "缺尾斜杠不得命中前缀路由，应落入静态兜底 404: " + unmatched);
+    }
+
+    @Test
+    void testHttpExactRoutePrecedesPrefixAndBuiltInAuthStaysAuthoritative() {
+        SignalingServer server = newRouteServer(List.of(
+                HttpRoute.getPrefix("/api/download/", request -> new HttpResponse.Bytes(
+                        200,
+                        "OK",
+                        "text/plain; charset=utf-8",
+                        "prefix".getBytes(StandardCharsets.UTF_8)
+                )),
+                HttpRoute.get("/api/download/special", request -> new HttpResponse.Bytes(
+                        200,
+                        "OK",
+                        "text/plain; charset=utf-8",
+                        "exact".getBytes(StandardCharsets.UTF_8)
+                ))
+        ));
+
+        Assertions.assertTrue(httpGet(server, "/api/download/special").endsWith("exact"), "精确路由必须优先于前缀路由");
+        Assertions.assertTrue(httpGet(server, "/api/download/other").endsWith("prefix"), "未命中精确路由时回落到前缀路由");
+        String auth = httpGet(server, "/api/auth");
+        Assertions.assertTrue(auth.contains("\"passwordRequired\":false"), "内置认证查询必须照常响应: " + auth);
+        String authWithQuery = httpGet(server, "/api/auth?probe=1");
+        Assertions.assertTrue(authWithQuery.contains("\"passwordRequired\":false"), "内置认证路由必须剥离查询串: " + authWithQuery);
+        Assertions.assertThrows(
+                IllegalArgumentException.class,
+                () -> newRouteServer(List.of(HttpRoute.get("/api/auth", request -> new HttpResponse.Bytes(
+                        200,
+                        "OK",
+                        "text/plain; charset=utf-8",
+                        "hijacked".getBytes(StandardCharsets.UTF_8)
+                )))),
+                "内置 /api/auth 路由已占用，功能路由注册必须在装配期拒绝"
+        );
+    }
+
+    @Test
+    void testHttpRouteConstructionRejectsDuplicateAndOverlapping() {
+        HttpRouteHandler noop = request -> new HttpResponse.Error(404);
+        Assertions.assertThrows(
+                IllegalArgumentException.class,
+                () -> newRouteServer(List.of(HttpRoute.get("/api/a", noop), HttpRoute.get("/api/a", noop))),
+                "重复精确路由必须在装配期拒绝"
+        );
+        Assertions.assertThrows(
+                IllegalArgumentException.class,
+                () -> newRouteServer(List.of(
+                        HttpRoute.getPrefix("/api/a/", noop),
+                        HttpRoute.getPrefix("/api/a/b/", noop)
+                )),
+                "重叠前缀必须在装配期拒绝"
+        );
+        Assertions.assertThrows(
+                NullPointerException.class,
+                () -> newRouteServer(java.util.Arrays.asList(HttpRoute.get("/api/a", noop), null)),
+                "路由表不得含 null 元素"
+        );
+        Assertions.assertDoesNotThrow(
+                () -> newRouteServer(List.of(
+                        HttpRoute.getPrefix("/api/a/", noop),
+                        HttpRoute.getPrefix("/api/ab/", noop)
+                )),
+                "不重叠的相邻前缀应允许共存"
+        );
+    }
+
+    @Test
+    void testHttpRouteFailuresFoldInto500AndOnlyGetIsServed() {
+        AtomicInteger invoked = new AtomicInteger();
+        SignalingServer server = newRouteServer(List.of(
+                HttpRoute.get("/api/boom", request -> {
+                    invoked.incrementAndGet();
+                    throw new IllegalStateException("boom");
+                }),
+                HttpRoute.get("/api/null", request -> {
+                    invoked.incrementAndGet();
+                    return null;
+                }),
+                HttpRoute.get("/api/bad-header", request -> {
+                    invoked.incrementAndGet();
+                    return new HttpResponse.Bytes(200, "OK\r\nX-Injected: 1", "text/plain", new byte[0]);
+                })
+        ));
+
+        String boom = httpGet(server, "/api/boom");
+        Assertions.assertTrue(boom.startsWith("HTTP/1.1 500 Internal Server Error"), "处理器异常必须收敛为 500: " + boom);
+        Assertions.assertTrue(boom.endsWith("500 Internal Server Error"), "错误 body 由服务端统一生成: " + boom);
+
+        String nullResponse = httpGet(server, "/api/null");
+        Assertions.assertTrue(nullResponse.startsWith("HTTP/1.1 500"), "空响应必须收敛为 500: " + nullResponse);
+
+        String badHeader = httpGet(server, "/api/bad-header");
+        Assertions.assertTrue(badHeader.startsWith("HTTP/1.1 500"), "非法响应头必须构造期拒绝并收敛为 500: " + badHeader);
+        Assertions.assertFalse(badHeader.contains("X-Injected"), "非法头不得泄漏到响应: " + badHeader);
+
+        String post = httpRequest(server, "POST", "/api/boom");
+        Assertions.assertTrue(post.startsWith("HTTP/1.1 405 Method Not Allowed"), "非 GET 必须 405: " + post);
+        Assertions.assertEquals(3, invoked.get(), "非 GET 不得触达路由处理器");
+    }
+
+    @Test
+    void testHttpFileRouteStreamsAttachmentAndMissingIs404() throws Exception {
+        Path present = tempDir.resolve("blob.bin");
+        Files.write(present, new byte[] {1, 2, 3, 4});
+        SignalingServer server = newRouteServer(List.of(
+                HttpRoute.get("/api/file", request -> new HttpResponse.File(
+                        present,
+                        "blob.bin",
+                        "application/octet-stream"
+                )),
+                HttpRoute.get("/api/missing", request -> new HttpResponse.File(
+                        tempDir.resolve("absent.bin"),
+                        "absent.bin",
+                        "application/octet-stream"
+                ))
+        ));
+
+        String ok = httpGet(server, "/api/file");
+        Assertions.assertTrue(ok.startsWith("HTTP/1.1 200 OK"), "存在文件应 200: " + ok);
+        Assertions.assertTrue(ok.contains("Content-Type: application/octet-stream"), "Content-Type 应原样下发: " + ok);
+        Assertions.assertTrue(
+                ok.contains("Content-Disposition: attachment; filename=\"blob.bin\""),
+                "文件响应必须带附件语义: " + ok
+        );
+        Assertions.assertTrue(ok.contains("Content-Length: 4"), "长度必须来自文件大小: " + ok);
+        Assertions.assertTrue(ok.contains("Cache-Control: no-store"), "文件响应禁止缓存: " + ok);
+        Assertions.assertTrue(ok.contains("X-Content-Type-Options: nosniff"), "文件响应必须 nosniff: " + ok);
+
+        String missing = httpGet(server, "/api/missing");
+        Assertions.assertTrue(missing.startsWith("HTTP/1.1 404"), "不存在文件必须 404: " + missing);
+    }
+
+    @Test
+    void testHttpRouteRequestCarriesActiveSessionOnlyWhileSessionActive() throws Exception {
+        SignalingServer server = new SignalingServer(
+                new RecordingDelegate(),
+                new ProfileCoordinator(null),
+                    text -> {},
+                List.of(HttpRoute.get("/api/session", request -> new HttpResponse.Bytes(
+                        200,
+                        "OK",
+                        "text/plain; charset=utf-8",
+                        (request.activeSession() != null ? "active" : "none").getBytes(StandardCharsets.UTF_8)
+                ))),
+                List.of()
+        );
+        server.setPassword("pass123");
+        Assertions.assertTrue(httpGet(server, "/api/session").endsWith("none"), "无会话时请求视图不得带活跃会话");
+
+        EmbeddedChannel ws = openWebSocket(server);
+        sendOffer(ws, "pass123");
+        ByteBuf answer = ws.readOutbound();
+        Assertions.assertNotNull(answer, "合法 offer 应收到 Answer");
+        answer.release();
+        Assertions.assertTrue(httpGet(server, "/api/session").endsWith("active"), "活跃会话期间路由应拿到不透明会话身份");
+
+        ws.close();
+        ws.runPendingTasks();
+        Assertions.assertTrue(httpGet(server, "/api/session").endsWith("none"), "会话关闭后不得再带活跃会话身份");
+        ws.finishAndReleaseAll();
+    }
+
+    @Test
+    void testSessionListenersObserveLifecycleWithExceptionIsolation() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        SignalingServer.SignalingSessionListener failing = new SignalingServer.SignalingSessionListener() {
+            @Override
+            public void onSessionActivated(Object owner) {
+                throw new IllegalStateException("listener boom");
+            }
+
+            @Override
+            public void onSessionClosed(Object owner) {
+                throw new IllegalStateException("listener boom");
+            }
+
+            @Override
+            public void onSessionsCleared() {
+                throw new IllegalStateException("listener boom");
+            }
+        };
+        SignalingServer.SignalingSessionListener recording = new SignalingServer.SignalingSessionListener() {
+            @Override
+            public void onSessionActivated(Object owner) {
+                events.add("activated");
+            }
+
+            @Override
+            public void onSessionClosed(Object owner) {
+                events.add("closed");
+            }
+
+            @Override
+            public void onSessionsCleared() {
+                events.add("cleared");
+            }
+        };
+        SignalingServer server = new SignalingServer(
+                new RecordingDelegate(),
+                new ProfileCoordinator(null),
+                    text -> {},
+                List.of(),
+                List.of(failing, recording)
+        );
+        server.start("127.0.0.1", 0, "pass123");
+        try {
+            EmbeddedChannel first = authenticatedWebSocket(server);
+            Assertions.assertEquals(List.of("activated"), events, "认证成功应通知活跃会话激活，前序监听器异常不得中断后续");
+            EmbeddedChannel second = authenticatedWebSocket(server);
+            Assertions.assertEquals(
+                    List.of("activated", "closed", "activated"),
+                    events,
+                    "抢占必须先关闭旧会话再激活新会话，且关闭事件不得因连接收尾重复"
+            );
+            server.stopAccepting();
+            Assertions.assertEquals(
+                    List.of("activated", "closed", "activated", "cleared"),
+                    events,
+                    "关入口必须清理全部会话且不再补发单会话关闭"
+            );
+            first.finishAndReleaseAll();
+            second.finishAndReleaseAll();
+        } finally {
+            server.stop();
+        }
     }
 }

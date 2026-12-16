@@ -18,6 +18,7 @@ import kairo.vistrel.platform.Services;
 import kairo.vistrel.streaming.EncoderCaps;
 import kairo.vistrel.streaming.EncoderChannel;
 import kairo.vistrel.streaming.ClientEvent;
+import kairo.vistrel.streaming.DownloadHttpEndpoint;
 import kairo.vistrel.streaming.DownloadRegistry;
 import kairo.vistrel.streaming.DownloadTicketIssuer;
 import kairo.vistrel.streaming.SessionServer;
@@ -25,6 +26,7 @@ import kairo.vistrel.streaming.SessionServerFactory;
 import kairo.vistrel.util.Addresses;
 import java.net.URI;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
@@ -121,9 +123,16 @@ public final class VistrelService {
      */
     public static synchronized void start() {
         DownloadRegistry downloads = new DownloadRegistry();
+        // 组合根装配功能扩展：一次性下载路由与会话生命周期绑定共享同一注册表
+        DownloadHttpEndpoint downloadEndpoint = new DownloadHttpEndpoint(downloads);
         NativeEncoderChannel dataPlane = new NativeEncoderChannel();
         SessionServerFactory serverFactory =
-                (profile, textInput) -> new NativeSessionServer(downloads, profile, textInput);
+                (profile, textInput) -> new NativeSessionServer(
+                        profile,
+                        textInput,
+                        List.of(downloadEndpoint.route()),
+                        List.of(downloadEndpoint)
+        );
         start(VistrelConfig::current, serverFactory, dataPlane, dataPlane, downloads);
     }
 

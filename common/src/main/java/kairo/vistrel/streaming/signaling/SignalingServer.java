@@ -8,8 +8,14 @@ import kairo.vistrel.Constants;
 import kairo.vistrel.streaming.ProfileCoordinatorPort;
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.ClientEvent;
-import kairo.vistrel.streaming.DownloadTicketGate;
 import kairo.vistrel.streaming.SessionServer;
+import kairo.vistrel.streaming.http.HttpError;
+import kairo.vistrel.streaming.http.HttpRequest;
+import kairo.vistrel.streaming.http.HttpResponse;
+import kairo.vistrel.streaming.http.HttpResponseWriter;
+import kairo.vistrel.streaming.http.HttpRouteTable;
+import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
+import kairo.vistrel.streaming.http.HttpWire;
 import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.util.Addresses;
 import io.netty.bootstrap.ServerBootstrap;
@@ -25,14 +31,12 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.net.SocketAddress;
-import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -45,6 +49,33 @@ import java.util.function.Consumer;
  * 基于 Minecraft 原生 Netty 构建的轻量嵌入式 HTTP 与 WebSocket 信令服务
  */
 public final class SignalingServer {
+    /**
+     * 活跃信令会话生命周期监听端口
+     *
+     * <p>信令服务在活跃连接切换、断开与清理时回调，供会话作用域端口同步归属状态
+     * （如一次性下载票据闸门）。回调在信令通道事件循环上执行，实现不得阻塞。
+     */
+    public interface SignalingSessionListener {
+        /**
+         * 新连接成为活跃会话（首次认证通过或同连接重协商）
+         *
+         * @param owner 不透明会话身份，与 {@link kairo.vistrel.streaming.DownloadTicketGate} 的 owner 口径一致
+         */
+        void onSessionActivated(Object owner);
+
+        /**
+         * 指定会话结束（断开或被新会话抢占）
+         *
+         * @param owner 不透明会话身份
+         */
+        void onSessionClosed(Object owner);
+
+        /**
+         * 接客窗口关闭或服务停止：清理全部会话态
+         */
+        void onSessionsCleared();
+    }
+
     private static final Gson GSON = new Gson();
     private static final String WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     // 单条输入文本的传输上限：与正向剪贴板转发的 8192 对称，容纳反向粘贴
@@ -65,8 +96,10 @@ public final class SignalingServer {
     private volatile boolean textInputOpen = true;
     private final AtomicReference<String> password = new AtomicReference<>(null);
     private final AtomicReference<Channel> activeChannel = new AtomicReference<>(null);
-    // 一次性下载票据闸门（与业务层共享同一注册表实例）
-    private final DownloadTicketGate downloads;
+    // 装配期固化的路由表：精确优先于前缀，最后回落内置静态兜底
+    private final HttpRouteTable routeTable;
+    // 活跃会话生命周期监听器：构造期固定，回调在事件循环上按序执行
+    private final List<SignalingSessionListener> sessionListeners;
     // 认证节流器
     private final AuthThrottle throttle = new AuthThrottle();
     private final AtomicInteger connectionCount = new AtomicInteger();
@@ -77,23 +110,74 @@ public final class SignalingServer {
     private volatile boolean accepting = false;
 
     /**
-     * @param delegate  信令委托
-     * @param downloads 一次性下载票据闸门
-     * @param profile   档位协调端口：offer 规划 / Answer 落账 / 偏好同步 / 关闭复位经它直达
-     * @param textInput 浏览器文本输入出口，非 {@code null}
+     * @param delegate         信令委托
+     * @param profile          档位协调端口：offer 规划 / Answer 落账 / 偏好同步 / 关闭复位经它直达
+     * @param textInput        浏览器文本输入出口，非 {@code null}
+     * @param routes           GET 路由表（精确优先于前缀），与内置 /api/auth、静态兜底重复或前缀重叠在装配期抛出
+     * @param sessionListeners 活跃会话生命周期监听器，非 {@code null} 列表
+     * @throws IllegalArgumentException 路由重复、兜底重复或前缀重叠时抛出
      */
     public SignalingServer(
             SignalingDelegate delegate,
-            DownloadTicketGate downloads,
             ProfileCoordinatorPort profile,
-            Consumer<String> textInput
+            Consumer<String> textInput,
+            List<HttpRoute> routes,
+            List<SignalingSessionListener> sessionListeners
     ) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
-        this.downloads = Objects.requireNonNull(downloads, "downloads");
         this.profile = Objects.requireNonNull(profile, "profile");
         this.textInput = Objects.requireNonNull(textInput, "textInput");
+        this.sessionListeners = List.copyOf(Objects.requireNonNull(sessionListeners, "sessionListeners"));
+        List<HttpRoute> allRoutes = new ArrayList<>();
+        // 内置认证查询与静态兜底走同一路由分发管线，功能路由不可重复挂载或覆盖
+        allRoutes.add(HttpRoute.get("/api/auth", this::handleAuthQuery));
+        allRoutes.add(HttpRoute.fallback(this::handleStaticFile));
+        for (HttpRoute route : Objects.requireNonNull(routes, "routes")) {
+            allRoutes.add(Objects.requireNonNull(route, "routes 不能包含 null"));
+        }
+        this.routeTable = new HttpRouteTable(allRoutes);
         // 显示几何变化唤醒推给浏览器（Answer 已带初值，等值不重发）
         profile.addListener(this::onSessionStateChanged);
+    }
+
+    /**
+     * 内置认证查询：只暴露是否启用，不涉及密码本体
+     */
+    private HttpResponse handleAuthQuery(HttpRequest request) {
+        String expected = password.get();
+        boolean required = expected != null && !expected.isEmpty();
+        JsonObject authInfo = new JsonObject();
+        authInfo.addProperty("passwordRequired", required);
+        return new HttpResponse.Bytes(
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                GSON.toJson(authInfo).getBytes(StandardCharsets.UTF_8)
+        );
+    }
+
+    /**
+     * 内置静态资源兜底：类路径 /web/ 下的文件，路径穿越与不存在统一拒绝
+     */
+    private HttpResponse handleStaticFile(HttpRequest request) {
+        String path = request.path().replaceAll("^/+", "");
+        if (path.isEmpty()) {
+            path = "index.html";
+        }
+        if (path.contains("..") || path.contains("\\")) {
+            return new HttpResponse.Error(403);
+        }
+        String resourcePath = "/web/" + path;
+        try (InputStream in = getClass().getResourceAsStream(resourcePath)) {
+            if (in == null) {
+                return new HttpResponse.Error(404);
+            }
+            byte[] data = in.readAllBytes();
+            return new HttpResponse.Bytes(200, "OK", HttpWire.contentTypeForPath(path), data);
+        } catch (Exception e) {
+            Constants.LOG.error("读取静态资源异常: {}", resourcePath, e);
+            return new HttpResponse.Error(500);
+        }
     }
 
     /**
@@ -158,7 +242,7 @@ public final class SignalingServer {
             return;
         }
         accepting = false;
-        downloads.clear();
+        notifySessionsCleared();
 
         Channel cur = activeChannel.getAndSet(null);
         if (cur != null && cur.isActive()) {
@@ -181,7 +265,6 @@ public final class SignalingServer {
         if (!running) {
             return;
         }
-        downloads.clear();
         stopAccepting();
         running = false;
 
@@ -239,24 +322,6 @@ public final class SignalingServer {
     }
 
     /**
-     * 过滤下载文件名中的控制字符与引号/反斜杠，防止响应头注入
-     */
-    private static String sanitizeDownloadFilename(String raw) {
-        StringBuilder clean = new StringBuilder(raw.length());
-        for (int i = 0; i < raw.length(); i++) {
-            char c = raw.charAt(i);
-            if (c < 0x20 || c == 0x7f || c == '"' || c == '\\') {
-                continue;
-            }
-            clean.append(c);
-        }
-        if (clean.length() == 0) {
-            clean.append("vistrel-download.png");
-        }
-        return clean.toString();
-    }
-
-    /**
      * 档位协调器唤醒：把显示几何同步排到通道事件循环上。
      *
      * <p>唤醒可能来自渲染线程、后台 ask 线程或信令线程；收敛到事件循环后与信令帧写入串行，
@@ -299,6 +364,39 @@ public final class SignalingServer {
     }
 
     /**
+     * 通知活跃会话切换：逐个隔离异常，单个监听器失败不得中断信令会话建立
+     */
+    private void notifySessionActivated(Object owner) {
+        for (SignalingSessionListener listener : sessionListeners) {
+            try {
+                listener.onSessionActivated(owner);
+            } catch (Throwable t) {
+                Constants.LOG.warn("会话监听器 onSessionActivated 异常", t);
+            }
+        }
+    }
+
+    private void notifySessionClosed(Object owner) {
+        for (SignalingSessionListener listener : sessionListeners) {
+            try {
+                listener.onSessionClosed(owner);
+            } catch (Throwable t) {
+                Constants.LOG.warn("会话监听器 onSessionClosed 异常", t);
+            }
+        }
+    }
+
+    private void notifySessionsCleared() {
+        for (SignalingSessionListener listener : sessionListeners) {
+            try {
+                listener.onSessionsCleared();
+            } catch (Throwable t) {
+                Constants.LOG.warn("会话监听器 onSessionsCleared 异常", t);
+            }
+        }
+    }
+
+    /**
      * 取对端 IP；嵌入式通道没有 InetSocketAddress，统一归入同一桶
      */
     private static String clientIp(Channel channel) {
@@ -329,17 +427,6 @@ public final class SignalingServer {
     }
 
     /**
-     * HTTP 报文拼装常识：状态行与 "Name: value" 头行，各自自带 CRLF
-     */
-    private static String httpStatusLine(int code, String phrase) {
-        return "HTTP/1.1 " + code + " " + phrase + "\r\n";
-    }
-
-    private static String httpHeader(String name, String value) {
-        return name + ": " + value + "\r\n";
-    }
-
-    /**
      * RFC 6455 §4.2.2 的 101 Switching Protocols 握手应答：
      * Sec-WebSocket-Accept = Base64(SHA-1(客户端 Key + 固定 GUID))
      */
@@ -350,10 +437,10 @@ public final class SignalingServer {
                 .getInstance("SHA-1")
                 .digest((wsKey + WS_MAGIC_GUID).getBytes(StandardCharsets.ISO_8859_1))
             );
-        return httpStatusLine(101, "Switching Protocols")
-                + httpHeader("Upgrade", "websocket")
-                + httpHeader("Connection", "Upgrade")
-                + httpHeader("Sec-WebSocket-Accept", acceptKey)
+        return HttpWire.statusLine(101, "Switching Protocols")
+                + HttpWire.header("Upgrade", "websocket")
+                + HttpWire.header("Connection", "Upgrade")
+                + HttpWire.header("Sec-WebSocket-Accept", acceptKey)
                 // 空行终结头部区
         + "\r\n";
     }
@@ -374,26 +461,6 @@ public final class SignalingServer {
                 expected.getBytes(StandardCharsets.UTF_8),
                 candidate.trim().getBytes(StandardCharsets.UTF_8)
         );
-    }
-
-    private static String guessContentType(String path) {
-        int dot = path.lastIndexOf('.');
-        if (dot < 0) {
-            return "application/octet-stream";
-        }
-        String ext = path.substring(dot + 1).toLowerCase(Locale.ROOT);
-        return switch (ext) {
-            case "html", "htm" -> "text/html; charset=utf-8";
-            case "js", "mjs" -> "application/javascript; charset=utf-8";
-            case "css" -> "text/css; charset=utf-8";
-            case "json" -> "application/json; charset=utf-8";
-            case "svg" -> "image/svg+xml";
-            case "png" -> "image/png";
-            case "jpg", "jpeg" -> "image/jpeg";
-            case "ico" -> "image/x-icon";
-            case "wasm" -> "application/wasm";
-            default -> "application/octet-stream";
-        };
     }
 
     /**
@@ -461,17 +528,6 @@ public final class SignalingServer {
             case "settings" -> GSON.fromJson(root, Settings.class);
             default -> null;
         };
-    }
-
-    /**
-     * HTTP 错误应答常量表
-     */
-    private record HttpError(int code, String phrase) {
-        static final HttpError FORBIDDEN = new HttpError(403, "Forbidden");
-        static final HttpError NOT_FOUND = new HttpError(404, "Not Found");
-        static final HttpError METHOD_NOT_ALLOWED = new HttpError(405, "Method Not Allowed");
-        static final HttpError TOO_MANY_REQUESTS = new HttpError(429, "Too Many Requests");
-        static final HttpError INTERNAL_ERROR = new HttpError(500, "Internal Server Error");
     }
 
     /**
@@ -545,7 +601,7 @@ public final class SignalingServer {
                 handleHttp(ctx, headerText);
 
                 if (!isWebSocket) {
-                    // 普通静态资源请求由 sendHttpResponse 响应后直接关闭连接
+                    // 普通静态资源请求响应后直接关闭连接
                     return;
                 }
             }
@@ -595,13 +651,13 @@ public final class SignalingServer {
                 // 跨站页面能对本地端口发起 WS 连接，Origin 与 Host 不一致即拒绝
                 if (!isSameOrigin(originHeader, hostHeader)) {
                     Constants.LOG.warn("拒绝跨站 WebSocket 连接: Origin={} Host={}", originHeader, hostHeader);
-                    sendError(ctx, HttpError.FORBIDDEN);
+                    HttpResponseWriter.sendError(ctx, HttpError.FORBIDDEN);
                     return;
                 }
                 authAttempt = throttle.tryBegin(clientIp(ctx.channel()));
                 if (authAttempt == null) {
                     Constants.LOG.warn("认证请求被节流拒绝: {}", clientIp(ctx.channel()));
-                    sendError(ctx, HttpError.TOO_MANY_REQUESTS);
+                    HttpResponseWriter.sendError(ctx, HttpError.TOO_MANY_REQUESTS);
                     return;
                 }
                 // 执行 WebSocket 101 Switching Protocols 握手
@@ -616,159 +672,41 @@ public final class SignalingServer {
                 }
             } else if ("GET".equalsIgnoreCase(method)) {
                 String cleanUri = uri.indexOf('?') >= 0 ? uri.substring(0, uri.indexOf('?')) : uri;
-                if ("/api/auth".equals(cleanUri)) {
-                    // 网页客户端据此决定弹密码框还是直接进会话；只暴露是否启用，不涉及密码本体
-                    String expected = password.get();
-                    boolean required = expected != null && !expected.isEmpty();
-                    JsonObject authInfo = new JsonObject();
-                    authInfo.addProperty("passwordRequired", required);
-                    sendHttpResponse(
-                            ctx,
-                            200,
-                            "OK",
-                            "application/json; charset=utf-8",
-                            GSON.toJson(authInfo).getBytes(StandardCharsets.UTF_8)
-                    );
+                if (cleanUri.contains("..") || cleanUri.contains("\\")) {
+                    HttpResponseWriter.sendError(ctx, HttpError.FORBIDDEN);
                     return;
                 }
-                if (cleanUri.startsWith(DownloadTicketGate.PATH_PREFIX)) {
-                    String token = cleanUri.substring(DownloadTicketGate.PATH_PREFIX.length());
-                    handleDownload(ctx, token);
+                HttpRoute route = routeTable.match(cleanUri);
+                if (route == null) {
+                    HttpResponseWriter.sendError(ctx, HttpError.NOT_FOUND);
                     return;
                 }
-                // 静态文件分发
-                handleStaticFile(ctx, uri);
+                handleRoute(ctx, route, cleanUri);
             } else {
-                sendError(ctx, HttpError.METHOD_NOT_ALLOWED);
+                HttpResponseWriter.sendError(ctx, HttpError.METHOD_NOT_ALLOWED);
             }
         }
 
         /**
-         * 一次性下载：消费 token 并校验活跃会话与文件存在后流式返回附件；失败统一 404
+         * 执行命中的功能路由：处理器异常与空响应统一收口为 500，响应写出保持服务端统一格式
          */
-        private void handleDownload(ChannelHandlerContext ctx, String token) {
+        private void handleRoute(ChannelHandlerContext ctx, HttpRoute route, String cleanUri) {
             Channel active = activeChannel.get();
-            DownloadTicketGate.Entry entry = active != null && active.isActive() ? downloads.claim(token, active) : null;
-            if (entry == null) {
-                sendError(ctx, HttpError.NOT_FOUND);
-                return;
-            }
-            Path file = entry.path();
-            if (!Files.isRegularFile(file)) {
-                sendError(ctx, HttpError.NOT_FOUND);
-                return;
-            }
-            FileChannel fileChannel;
+            Object activeSession = active != null && active.isActive() ? active : null;
+            HttpResponse response;
             try {
-                fileChannel = FileChannel.open(file, StandardOpenOption.READ);
-            } catch (IOException e) {
-                sendError(ctx, HttpError.NOT_FOUND);
-                return;
-            }
-            long size;
-            try {
-                size = fileChannel.size();
-            } catch (IOException e) {
-                closeQuietly(fileChannel);
-                sendError(ctx, HttpError.NOT_FOUND);
-                return;
-            }
-
-            String headers = httpStatusLine(200, "OK")
-                    + httpHeader("Content-Type", entry.contentType())
-                    + httpHeader("Content-Length", Long.toString(size))
-                    + httpHeader(
-                            "Content-Disposition",
-                            "attachment; filename=\"" + sanitizeDownloadFilename(entry.downloadName()) + "\""
-            )
-                    + httpHeader("Cache-Control", "no-store")
-                    + httpHeader("X-Content-Type-Options", "nosniff")
-                    + httpHeader("Connection", "close")
-                    // 空行终结头部区
-            + "\r\n";
-            ByteBuf headerBuf = Unpooled.wrappedBuffer(headers.getBytes(StandardCharsets.ISO_8859_1));
-            DefaultFileRegion region = new DefaultFileRegion(fileChannel, 0, size);
-            try {
-                ctx.write(headerBuf);
-                ctx.writeAndFlush(region).addListener(future -> {
-                    closeQuietly(fileChannel);
-                    ctx.close();
-                });
+                response = route.handle(new HttpRequest(cleanUri, activeSession));
             } catch (Throwable t) {
-                closeQuietly(fileChannel);
-                ctx.close();
-            }
-        }
-
-        private static void closeQuietly(FileChannel fileChannel) {
-            try {
-                fileChannel.close();
-            } catch (IOException ignored) {
-                // 连接收尾：关闭失败不影响释放
-            }
-        }
-
-        private void handleStaticFile(ChannelHandlerContext ctx, String uri) {
-            String path = uri;
-            int q = path.indexOf('?');
-            if (q >= 0) {
-                path = path.substring(0, q);
-            }
-            path = path.replaceAll("^/+", "");
-            if (path.isEmpty()) {
-                path = "index.html";
-            }
-            // 目录穿越安全防护
-            if (path.contains("..") || path.contains("\\")) {
-                sendError(ctx, HttpError.FORBIDDEN);
+                Constants.LOG.error("HTTP 路由处理异常: {}", cleanUri, t);
+                HttpResponseWriter.sendError(ctx, HttpError.INTERNAL_ERROR);
                 return;
             }
-
-            String resourcePath = "/web/" + path;
-            try (InputStream in = getClass().getResourceAsStream(resourcePath)) {
-                if (in == null) {
-                    sendError(ctx, HttpError.NOT_FOUND);
-                    return;
-                }
-                byte[] data = in.readAllBytes();
-                String contentType = guessContentType(path);
-                sendHttpResponse(ctx, 200, "OK", contentType, data);
-            } catch (Exception e) {
-                Constants.LOG.error("读取静态资源异常: {}", resourcePath, e);
-                sendError(ctx, HttpError.INTERNAL_ERROR);
+            if (response == null) {
+                Constants.LOG.error("HTTP 路由返回空响应: {}", cleanUri);
+                HttpResponseWriter.sendError(ctx, HttpError.INTERNAL_ERROR);
+                return;
             }
-        }
-
-        /**
-         * 纯文本错误应答：body 由码与短语自动拼装，配对由 HttpError 常量表保证
-         */
-        private void sendError(ChannelHandlerContext ctx, HttpError error) {
-            sendHttpResponse(
-                    ctx,
-                    error.code(),
-                    error.phrase(),
-                    "text/plain; charset=utf-8",
-                    (error.code() + " " + error.phrase()).getBytes(StandardCharsets.UTF_8)
-            );
-        }
-
-        private void sendHttpResponse(
-                ChannelHandlerContext ctx,
-                int code,
-                String phrase,
-                String contentType,
-                byte[] body
-        ) {
-            String headers = httpStatusLine(code, phrase)
-                    + httpHeader("Content-Type", contentType)
-                    + httpHeader("Content-Length", Integer.toString(body.length))
-                    + httpHeader("Connection", "close")
-                    // 空行终结头部区
-            + "\r\n";
-            ByteBuf out = Unpooled.buffer(headers.length() + body.length);
-            out.writeBytes(headers.getBytes(StandardCharsets.ISO_8859_1));
-            out.writeBytes(body);
-            ctx.writeAndFlush(out).addListener(ChannelFutureListener.CLOSE);
+            HttpResponseWriter.send(ctx, response);
         }
 
         /**
@@ -852,12 +790,12 @@ public final class SignalingServer {
                 releaseAuthSlot();
                 authenticated = true;
             }
-            // 抢占旧会话并作废其未使用下载链接
+            // 抢占旧会话并通知会话作用域端口清理其状态
             Channel prev = activeChannel.getAndSet(ctx.channel());
             if (prev != null && prev != ctx.channel()) {
-                downloads.closeSession(prev);
+                notifySessionClosed(prev);
             }
-            downloads.activateSession(ctx.channel());
+            notifySessionActivated(ctx.channel());
             if (prev != null && prev != ctx.channel() && prev.isActive()) {
                 prev.writeAndFlush(WebSocketFrameCodec.closeFrame(4001, "Preempted by new session"));
                 prev.close();
@@ -938,9 +876,9 @@ public final class SignalingServer {
         @Override
         public void channelInactive(ChannelHandlerContext ctx) throws Exception {
             super.channelInactive(ctx);
-            downloads.closeSession(ctx.channel());
             releaseAuthSlot();
             if (activeChannel.compareAndSet(ctx.channel(), null)) {
+                notifySessionClosed(ctx.channel());
                 delegate.onSessionClosed();
                 // 会话状态只有一个生产者：关闭事件由观察者（本层）直接投给协调器
                 profile.onSessionClosed();
