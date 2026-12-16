@@ -188,7 +188,7 @@ class SignalingServerTest {
      * 经 EmbeddedChannel 完成 WebSocket 升级握手，返回已就绪的通道
      */
     private static EmbeddedChannel openWebSocket(SignalingServer server) {
-        EmbeddedChannel ch = new EmbeddedChannel(server.new HttpAndWebSocketHandler());
+        EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
         String handshake =
                 "GET /ws HTTP/1.1\r\n"
                 + "Host: embedded\r\n"
@@ -273,7 +273,7 @@ class SignalingServerTest {
      * 以自定义 Host / Origin 头做一次握手，返回响应首行文本
      */
     private static String handshakeWith(SignalingServer server, String hostHeader, String originHeader) {
-        EmbeddedChannel ch = new EmbeddedChannel(server.new HttpAndWebSocketHandler());
+        EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
         String handshake = "GET /ws HTTP/1.1\r\n"
                 + "Host: "
                 + hostHeader
@@ -310,7 +310,7 @@ class SignalingServerTest {
      * 以普通 GET 访问指定路径，返回完整响应文本
      */
     private static String httpGet(SignalingServer server, String uri) {
-        EmbeddedChannel ch = new EmbeddedChannel(server.new HttpAndWebSocketHandler());
+        EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
         ch.writeInbound(Unpooled.wrappedBuffer(("GET " + uri + " HTTP/1.1\r\nHost: embedded\r\n\r\n")
             .getBytes(StandardCharsets.ISO_8859_1)
         ));
@@ -539,7 +539,7 @@ class SignalingServerTest {
         SignalingServer server = newTestServer(new RecordingDelegate());
         // 逐个开关超过上限数量的连接：销账失效则第 65 个会被并发上限直接关掉
         for (int i = 0; i < 65; i++) {
-            EmbeddedChannel ch = new EmbeddedChannel(server.new HttpAndWebSocketHandler());
+            EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
             Assertions.assertTrue(ch.isActive(), "第 " + (i + 1) + " 个连接不应被并发上限拒绝，前序连接均已关闭");
             ch.finishAndReleaseAll();
         }
@@ -569,7 +569,7 @@ class SignalingServerTest {
     @Test
     void testStaticFileDirectoryTraversalBlocked() {
         SignalingServer server = newTestServer(new RecordingDelegate());
-        EmbeddedChannel ch = new EmbeddedChannel(server.new HttpAndWebSocketHandler());
+        EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
         ch.writeInbound(Unpooled.wrappedBuffer("GET /../secret.txt HTTP/1.1\r\nHost: embedded\r\n\r\n"
             .getBytes(StandardCharsets.ISO_8859_1)
         ));
@@ -1088,7 +1088,7 @@ class SignalingServerTest {
      * 发送任意方法请求并读取完整响应文本（无文件体请求）
      */
     private static String httpRequest(SignalingServer server, String method, String uri) {
-        EmbeddedChannel ch = new EmbeddedChannel(server.new HttpAndWebSocketHandler());
+        EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
         ch.writeInbound(Unpooled.wrappedBuffer((method + " " + uri + " HTTP/1.1\r\nHost: embedded\r\n\r\n")
             .getBytes(StandardCharsets.ISO_8859_1)
         ));
