@@ -206,6 +206,16 @@ class WebSocketFrameCodecTest {
     }
 
     @Test
+    void testHandshakeResponseComputesAcceptKey() throws Exception {
+        String response = WebSocketFrameCodec.handshakeResponse("dGhlIHNhbXBsZSBub25jZQ==");
+        Assertions.assertTrue(response.startsWith("HTTP/1.1 101 Switching Protocols\r\n"));
+        Assertions.assertTrue(response.contains("Upgrade: websocket\r\n"));
+        Assertions.assertTrue(response.contains("Connection: Upgrade\r\n"));
+        Assertions.assertTrue(response.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
+        Assertions.assertTrue(response.endsWith("\r\n\r\n"), "必须以空行终结头部区");
+    }
+
+    @Test
     void testEncodedFramesDecodeBackRoundTrip() {
         // 编解码往返自证（弱于手搓 oracle，但钉住编解码对称性）
         WebSocketFrameCodec fresh = new WebSocketFrameCodec();

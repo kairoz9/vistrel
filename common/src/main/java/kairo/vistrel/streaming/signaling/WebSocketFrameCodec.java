@@ -3,6 +3,10 @@ package kairo.vistrel.streaming.signaling;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Base64;
+import kairo.vistrel.streaming.http.HttpWire;
 
 /**
  * WebSocket 帧编解码 (RFC 6455)，
@@ -19,6 +23,10 @@ final class WebSocketFrameCodec {
      * 单帧载荷上限
      */
     private static final long MAX_FRAME_PAYLOAD = 10L * 1024 * 1024;
+    /**
+     * RFC 6455 §1.3 固定 GUID：与客户端 Sec-WebSocket-Key 拼接后求 SHA-1
+     */
+    private static final String WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     // ===== RFC 6455 §5.2 线格式常量 =====
     /**
      * 首字节 FIN 位：该帧为消息末帧
@@ -234,6 +242,25 @@ final class WebSocketFrameCodec {
         writeLength(buf, pingPayload.length);
         buf.writeBytes(pingPayload);
         return buf;
+    }
+
+    /**
+     * RFC 6455 §4.2.2 的 101 Switching Protocols 握手应答：
+     * Sec-WebSocket-Accept = Base64(SHA-1(客户端 Key + 固定 GUID))
+     */
+    static String handshakeResponse(String wsKey) throws NoSuchAlgorithmException {
+        String acceptKey = Base64
+            .getEncoder()
+            .encodeToString(MessageDigest
+                .getInstance("SHA-1")
+                .digest((wsKey + WS_MAGIC_GUID).getBytes(StandardCharsets.ISO_8859_1))
+            );
+        return HttpWire.statusLine(101, "Switching Protocols")
+                + HttpWire.header("Upgrade", "websocket")
+                + HttpWire.header("Connection", "Upgrade")
+                + HttpWire.header("Sec-WebSocket-Accept", acceptKey)
+                // 空行终结头部区
+        + "\r\n";
     }
 
     /**
