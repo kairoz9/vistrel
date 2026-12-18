@@ -56,6 +56,18 @@
                         <select class="setting-select" id="encoderBackendSelect" disabled></select>
                     </div>
                     <p class="setting-desc">变更在重新连接后生效。</p>
+                    <div class="openh264-panel" id="openh264Block" hidden>
+                        <div class="openh264-head">
+                            <span class="openh264-title">软件编码（OpenH264）</span>
+                            <span class="openh264-status" id="openh264Status" role="status" data-tone="pending">检测中…</span>
+                        </div>
+                        <p class="setting-desc" id="openh264Lead">请先从 Cisco 官方下载二进制文件，再在此导入安装。</p>
+                        <div class="openh264-actions" id="openh264Actions" hidden>
+                            <a class="openh264-link" id="openh264DownloadLink" target="_blank" rel="noopener" hidden>从 Cisco 官方下载</a>
+                            <label class="openh264-upload" id="openh264UploadLabel">导入<input type="file" id="openh264FileInput" accept=".bz2,.dll,.so" hidden></label>
+                        </div>
+                        <p class="setting-desc openh264-hint" id="openh264Hint" hidden></p>
+                    </div>
                 </div>
                 <div class="settings-block">
                     <div class="setting-label-row">
@@ -63,19 +75,6 @@
                         <select class="setting-select" id="codecSelect" disabled></select>
                     </div>
                     <p class="setting-desc">变更在重新连接后生效。</p>
-                </div>
-
-                <div class="settings-block" id="openh264Block" hidden>
-                    <div class="setting-label-row">
-                        <span class="setting-label">软件编码（OpenH264）</span>
-                        <span class="openh264-status" id="openh264Status" role="status" data-tone="pending">检测中…</span>
-                    </div>
-                    <p class="setting-desc" id="openh264Lead">请先从 Cisco 官方下载二进制文件，再在此导入安装。</p>
-                    <div class="openh264-actions" id="openh264Actions" hidden>
-                        <a class="openh264-link" id="openh264DownloadLink" target="_blank" rel="noopener" hidden>从 Cisco 官方下载</a>
-                        <label class="openh264-upload" id="openh264UploadLabel">导入<input type="file" id="openh264FileInput" accept=".bz2,.dll,.so" hidden></label>
-                    </div>
-                    <p class="setting-desc openh264-hint" id="openh264Hint" hidden></p>
                 </div>
 
                 <div class="settings-block">

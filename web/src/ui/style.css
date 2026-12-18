@@ -1016,7 +1016,34 @@ video {
     color: var(--text);
 }
 
-/* 软件编码（OpenH264）安装区块 */
+/* 软件编码（OpenH264）安装区：嵌在编码后端区块内的子面板 */
+.openh264-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 2px;
+    padding: 10px 12px;
+    background: rgba(255, 255, 255, 0.02);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+}
+
+.openh264-panel[hidden] {
+    display: none;
+}
+
+.openh264-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.openh264-title {
+    font-size: 12px;
+    color: var(--text-dim);
+}
+
 .openh264-status {
     display: inline-flex;
     align-items: center;
