@@ -14,14 +14,28 @@ final class SignalingMessages {
     private SignalingMessages() {
     }
 
-    private record TextSignal(String type, String message, Boolean retryable) {
+    private record TextSignal(String type, String message, Boolean retryable, String token) {
+        static TextSignal authOk(String token) {
+            return new TextSignal("auth_ok", null, null, token);
+        }
+
         static TextSignal authFailed(String message) {
-            return new TextSignal("auth_failed", message, null);
+            return new TextSignal("auth_failed", message, null, null);
         }
 
         static TextSignal error(String message, boolean retryable) {
-            return new TextSignal("error", message, retryable);
+            return new TextSignal("error", message, retryable, null);
         }
+    }
+
+    /**
+     * 认证成功提示帧 JSON：携带会话访问令牌，供后续 HTTP 受保护接口使用
+     *
+     * @param token 会话访问令牌明文
+     * @return 可直接写入 WS 文本帧的 JSON 文本
+     */
+    static String authOkText(String token) {
+        return GSON.toJson(TextSignal.authOk(token));
     }
 
     /**

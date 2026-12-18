@@ -1,4 +1,10 @@
-import { BPP_TIERS, FIT_MODES, parseCodecToken } from "../streaming/protocol.js";
+import { BPP_TIERS, FIT_MODES, parseCodecToken, resolveAutoCodec } from "../streaming/protocol.js";
+import {
+    describeOpenH264Status,
+    fetchOpenH264Status,
+    installOpenH264,
+    shouldShowOpenH264Actions,
+} from "../streaming/openh264.js";
 import { MetricRow, StatusDot, Modal, DiscreteSlider, Button } from "./components.js";
 import { DraggablePanel } from "./draggable-panel.js";
 import { copyTextWithFallback, downloadBlob, openExternalUrl } from "../utils.js";
@@ -154,6 +160,15 @@ export class UIManager {
                 actionsAlignCenter: true,
                 onChange: onModalChange,
             }),
+            rejected: new Modal({
+                id: "rejectedModal",
+                eyebrow: "协商失败",
+                title: "连接被拒绝",
+                content: this.cloneTemplate("rejectedBodyTpl"),
+                actions: [{ label: "重试", primary: true, onClick: () => this.reconnect() }],
+                actionsAlignCenter: true,
+                onChange: onModalChange,
+            }),
             about: new Modal({
                 id: "aboutModal",
                 eyebrow: "Vistrel",
@@ -178,6 +193,7 @@ export class UIManager {
         this.passwordInput = document.getElementById("passwordInput");
         this.passwordError = document.getElementById("passwordError");
         this.submitPasswordBtn = this.modals.password.buttons[0];
+        this.rejectedReason = this.modals.rejected.element.querySelector("#rejectedReason");
 
         // 页面里的按钮统一包成 Button：状态、无障碍属性与就地提示都只在 button.js 里改 DOM
         this.hudActions = document.getElementById("hudActions");
@@ -251,14 +267,181 @@ export class UIManager {
             this.encoderPref = this.encoderSelect.value;
             this.renderCodecOptions();
             this.saveProfilePreference();
+            this.updateOpenH264Visibility();
         });
         this.codecSelect.addEventListener("change", () => {
             this.codecPref = this.codecSelect.value;
             this.saveProfilePreference();
+            this.updateOpenH264Visibility();
         });
 
         this.restoreProfilePreference();
+        this.initOpenH264Panel();
         this.initHudPanel();
+    }
+
+    /* ---------------- OpenH264 编码库安装 ---------------- */
+
+    initOpenH264Panel() {
+        const root = this.modals.settings.element;
+        this.openH264 = {
+            block: root.querySelector("#openh264Block"),
+            status: root.querySelector("#openh264Status"),
+            lead: root.querySelector("#openh264Lead"),
+            actions: root.querySelector("#openh264Actions"),
+            downloadLink: root.querySelector("#openh264DownloadLink"),
+            uploadLabel: root.querySelector("#openh264UploadLabel"),
+            fileInput: root.querySelector("#openh264FileInput"),
+            hint: root.querySelector("#openh264Hint"),
+        };
+        this.openH264TokenProvider = null;
+        if (this.openH264.fileInput) {
+            this.openH264.fileInput.addEventListener("change", () => {
+                const file = this.openH264.fileInput.files?.[0];
+                this.handleOpenH264File(file);
+            });
+        }
+        this.updateOpenH264Visibility();
+    }
+
+    /** 当前偏好下实际生效的 codec：手动选择直取；自动按选中后端能力与浏览器解码能力推导 */
+    effectiveCodec() {
+        if (this.codecPref !== "auto") return this.codecPref;
+        const backend =
+            this.encoderPref === "auto"
+                ? this.encoderOptions?.[0]
+                : this.encoderOptions?.find((b) => b.kind === this.encoderPref);
+        return resolveAutoCodec(backend?.codecs, this.browserDecodableCodecs());
+    }
+
+    /** 面板可见条件：服务端能力清单含软编、选中软编且实际 codec 为 H.264（自动解析到或手动选择） */
+    isOpenH264PanelVisible() {
+        const softwareOffered = this.encoderOptions?.some((b) => b.kind === "software");
+        return !!softwareOffered && this.encoderPref === "software" && this.effectiveCodec() === "h264";
+    }
+
+    /** 仅当面板条件成立时展示安装区块；展示时按需刷新状态 */
+    updateOpenH264Visibility() {
+        const els = this.openH264;
+        if (!els?.block) return;
+        const visible = this.isOpenH264PanelVisible();
+        els.block.hidden = !visible;
+        if (visible && this.modals.settings.visible) {
+            this.refreshOpenH264();
+        }
+    }
+
+    /** 注入当前会话访问令牌读取函数（设置面板的安装操作统一携带它的 Bearer 凭据） */
+    bindAuthTokenProvider(provider) {
+        this.openH264TokenProvider = provider;
+    }
+
+    currentAuthToken() {
+        try {
+            return this.openH264TokenProvider ? this.openH264TokenProvider() : null;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    /** 设置状态徽标文案与色调（pending / ok / warn / error / muted） */
+    setOpenH264Status(text, tone = "muted") {
+        const els = this.openH264;
+        if (!els?.status) return;
+        els.status.textContent = text;
+        els.status.dataset.tone = tone;
+    }
+
+    /** 设置提示文案，空串时收起该行避免占位 */
+    setOpenH264Hint(text) {
+        const els = this.openH264;
+        if (!els?.hint) return;
+        els.hint.textContent = text || "";
+        els.hint.hidden = !text;
+    }
+
+    /** 下载与导入仅在尚未安装且平台受支持时展示；已安装或就绪后整组收起 */
+    setOpenH264ActionsVisible(visible) {
+        const els = this.openH264;
+        if (!els?.actions) return;
+        els.actions.hidden = !visible;
+        if (els.lead) els.lead.hidden = !visible;
+        if (!visible) els.downloadLink.hidden = true;
+    }
+
+    /** 设置面板打开时刷新安装状态；认证未完成或请求失败均就地提示，不抛异常 */
+    async refreshOpenH264() {
+        const els = this.openH264;
+        if (!els?.status || !this.isOpenH264PanelVisible()) return;
+        this.setOpenH264Status("检测中…", "pending");
+        this.setOpenH264Hint("");
+        this.setOpenH264ActionsVisible(false);
+        this.setOpenH264InputEnabled(false);
+        const token = this.currentAuthToken();
+        if (!token) {
+            this.setOpenH264Status("未认证", "muted");
+            this.setOpenH264Hint("连接并完成认证后，可在此安装软件编码库。");
+            return;
+        }
+        const result = await fetchOpenH264Status(token);
+        if (!result.ok) {
+            const unauthorized = result.code === "unauthorized";
+            this.setOpenH264Status(unauthorized ? "未认证" : "状态未知", unauthorized ? "warn" : "error");
+            this.setOpenH264Hint(result.message);
+            return;
+        }
+        this.renderOpenH264(result);
+    }
+
+    /** 渲染服务端返回的安装状态与平台对应的官方下载入口 */
+    renderOpenH264(data) {
+        const els = this.openH264;
+        const summary = describeOpenH264Status(data);
+        const showActions = shouldShowOpenH264Actions(data);
+        this.setOpenH264Status(summary.statusText, summary.tone);
+        this.setOpenH264Hint(summary.hint);
+        this.setOpenH264ActionsVisible(showActions);
+        if (showActions && data.downloadUrl) {
+            els.downloadLink.href = data.downloadUrl;
+            els.downloadLink.hidden = false;
+        }
+        this.setOpenH264InputEnabled(showActions && !!this.currentAuthToken());
+    }
+
+    setOpenH264InputEnabled(enabled) {
+        const els = this.openH264;
+        if (!els) return;
+        if (els.fileInput) {
+            els.fileInput.disabled = !enabled;
+            if (enabled) els.fileInput.value = "";
+        }
+        els.uploadLabel?.classList.toggle("is-disabled", !enabled);
+    }
+
+    /** 用户选定文件后上传：成功刷新状态，失败就地保留原因 */
+    async handleOpenH264File(file) {
+        if (!file) return;
+        const token = this.currentAuthToken();
+        if (!token) {
+            await this.refreshOpenH264();
+            return;
+        }
+        this.setOpenH264Status("上传中…", "pending");
+        this.setOpenH264Hint(`正在上传 ${file.name}…`);
+        this.setOpenH264InputEnabled(false);
+        const result = await installOpenH264(token, file);
+        if (result.ok) {
+            this.showToast(result.restartRequired ? "OpenH264 已安装，重启游戏后生效" : "OpenH264 已就绪");
+            await this.refreshOpenH264();
+            return;
+        }
+        if (result.code === "unauthorized") {
+            await this.refreshOpenH264();
+            return;
+        }
+        this.setOpenH264Status("安装失败", "error");
+        this.setOpenH264Hint(result.message || "安装失败");
+        this.setOpenH264InputEnabled(true);
     }
 
     initHudPanel() {
@@ -304,6 +487,11 @@ export class UIManager {
         } catch (_) {
             // 隐私模式下写入失败，仅本次会话内生效
         }
+    }
+
+    /** 当前是否有非自动的编码偏好（编码后端或 Codec） */
+    hasCustomEncodingPreferences() {
+        return this.encoderPref !== "auto" || this.codecPref !== "auto";
     }
 
     /** 恢复上次的偏好；存档缺失或形状不符保持默认 */
@@ -358,6 +546,7 @@ export class UIManager {
         this.encoderOptions = options;
         this.renderEncoderOptions();
         this.renderCodecOptions();
+        this.updateOpenH264Visibility();
     }
 
     /** 编码后端选项表：自动 + 回执清单；回执未到前只有自动且禁用 */
@@ -627,8 +816,16 @@ export class UIManager {
         }
     }
 
+    /** 无法自动恢复的协商拒绝：收起密码弹窗，展示原因并等待手动重试 */
+    showRejectedModal(message) {
+        this.modals.password.hide();
+        if (this.rejectedReason) this.rejectedReason.textContent = message || "协商被拒绝";
+        this.modals.rejected.show();
+    }
+
     showSettingsModal() {
         this.modals.settings.show();
+        this.updateOpenH264Visibility();
     }
 
     showAboutModal() {
@@ -672,9 +869,10 @@ export class UIManager {
         this.reconnectHandler = onReconnect;
     }
 
-    /** 重新连接：先收起断线弹窗再交给外部重建会话 */
+    /** 重新连接：先收起打断弹窗再交给外部重建会话 */
     reconnect() {
         this.modals.kicked.hide();
+        this.modals.rejected.hide();
         if (this.reconnectHandler) this.reconnectHandler();
     }
 

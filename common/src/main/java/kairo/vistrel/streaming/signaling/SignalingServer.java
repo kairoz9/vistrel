@@ -94,6 +94,8 @@ public final class SignalingServer {
     private final List<SignalingSessionListener> sessionListeners;
     // 认证节流器
     private final AuthThrottle throttle = new AuthThrottle();
+    // 会话访问令牌：HTTP POST/PUT 等受保护接口只认这里签发的令牌，不重复校验密码
+    private final AccessTokens accessTokens;
     private final AtomicInteger connectionCount = new AtomicInteger();
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
@@ -105,8 +107,9 @@ public final class SignalingServer {
      * @param delegate         信令委托
      * @param profile          档位协调端口：offer 规划 / Answer 落账 / 偏好同步 / 关闭复位经它直达
      * @param textInput        浏览器文本输入出口，非 {@code null}
-     * @param routes           GET 路由表（精确优先于前缀），与内置 /api/auth、静态兜底重复或前缀重叠在装配期抛出
+     * @param routes           HTTP 路由表（精确优先于前缀），与内置 /api/auth、静态兜底重复或前缀重叠在装配期抛出
      * @param sessionListeners 活跃会话生命周期监听器，非 {@code null} 列表
+     * @param accessTokens     会话访问令牌登记表，与受保护 HTTP 接口共享同一实例
      * @throws IllegalArgumentException 路由重复、兜底重复或前缀重叠时抛出
      */
     public SignalingServer(
@@ -114,12 +117,14 @@ public final class SignalingServer {
             ProfileCoordinatorPort profile,
             Consumer<String> textInput,
             List<HttpRoute> routes,
-            List<SignalingSessionListener> sessionListeners
+            List<SignalingSessionListener> sessionListeners,
+            AccessTokens accessTokens
     ) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.profile = Objects.requireNonNull(profile, "profile");
         this.textInput = Objects.requireNonNull(textInput, "textInput");
         this.sessionListeners = List.copyOf(Objects.requireNonNull(sessionListeners, "sessionListeners"));
+        this.accessTokens = Objects.requireNonNull(accessTokens, "accessTokens");
         List<HttpRoute> allRoutes = new ArrayList<>();
         // 内置认证查询与静态兜底走同一路由分发管线，功能路由不可重复挂载或覆盖
         allRoutes.add(HttpRoute.get("/api/auth", this::handleAuthQuery));
@@ -230,6 +235,7 @@ public final class SignalingServer {
      */
     public synchronized void stopAccepting() {
         textInputOpen = false;
+        accessTokens.clear();
         if (!accepting) {
             return;
         }
@@ -272,7 +278,8 @@ public final class SignalingServer {
     }
 
     /**
-     * 设置访问密码；null 或空串表示禁用密码认证，任何连接免密直连
+     * 设置访问密码；null 或空串表示禁用密码认证，任何连接免密直连。
+     * 改密即吊销既有会话访问令牌，旧连接须重新认证才能调用受保护接口
      *
      * @param newPassword 新访问口令（先 trim 后生效）
      */
@@ -282,6 +289,7 @@ public final class SignalingServer {
         } else {
             password.set(newPassword.trim());
         }
+        accessTokens.clear();
     }
 
     public boolean isRunning() {
@@ -477,6 +485,7 @@ public final class SignalingServer {
     void activateSession(Channel channel) {
         Channel prev = activeChannel.getAndSet(channel);
         if (prev != null && prev != channel) {
+            accessTokens.revokeOwner(prev);
             notifySessionClosed(prev);
         }
         notifySessionActivated(channel);
@@ -491,11 +500,31 @@ public final class SignalingServer {
      */
     void deactivateSession(Channel channel) {
         if (activeChannel.compareAndSet(channel, null)) {
+            accessTokens.revokeOwner(channel);
             notifySessionClosed(channel);
             delegate.onSessionClosed();
             // 会话状态只有一个生产者：关闭事件由观察者（本层）直接投给协调器
             profile.onSessionClosed();
         }
+    }
+
+    /**
+     * 为已认证且成为活跃会话的连接签发会话令牌
+     *
+     * @param channel 当前活跃连接
+     * @return 令牌明文，仅下发到该连接
+     */
+    String issueAccessToken(Channel channel) {
+        return accessTokens.issue(channel);
+    }
+
+    /**
+     * 连接关闭时吊销其令牌（仅归属匹配时生效）
+     *
+     * @param channel 已关闭的连接
+     */
+    void revokeAccessToken(Channel channel) {
+        accessTokens.revokeOwner(channel);
     }
 
     boolean isActiveSession(Channel channel) {

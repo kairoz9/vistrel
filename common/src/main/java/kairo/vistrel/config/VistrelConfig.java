@@ -45,7 +45,7 @@ public final class VistrelConfig {
      */
     private static final String KEY_VRAM_DIRECT = "vramDirect";
     /**
-     * 软件编码开关：关闭后不下载、不加载 OpenH264
+     * 软件编码开关：关闭后不加载 OpenH264
      * （Cisco Binary License 要求最终用户可控制该编解码器的启用与停用）
      */
     private static final String KEY_SOFTWARE_ENCODER = "softwareEncoder";
@@ -73,7 +73,7 @@ public final class VistrelConfig {
      * @param password        访问密码；空串表示禁用密码认证（任何连接免密直连）
      * @param audioBitrate    音频推流比特率 (kbps)
      * @param vramDirect      显存直通开关；关闭后恒定使用内存回读管线
-     * @param softwareEncoder 软件编码开关；关闭后不下载、不加载 OpenH264
+     * @param softwareEncoder 软件编码开关；关闭后不加载 OpenH264
      */
     public VistrelConfig(int port, String password, int audioBitrate, boolean vramDirect, boolean softwareEncoder) {
         this(port, DEFAULT_BIND_ADDRESS, password, audioBitrate, vramDirect, softwareEncoder, false);
@@ -172,7 +172,7 @@ public final class VistrelConfig {
     }
 
     /**
-     * 衍生一份更换软件编码开关的配置快照，本实例不变；关闭后不下载、不加载 OpenH264
+     * 衍生一份更换软件编码开关的配置快照，本实例不变；关闭后不加载 OpenH264
      *
      * @param newSoftwareEncoder 新软件编码开关
      * @return 仅软件编码字段不同的新不可变实例
@@ -370,7 +370,7 @@ public final class VistrelConfig {
             props.setProperty(KEY_VRAM_DIRECT, String.valueOf(DEFAULT_VRAM_DIRECT));
             modified = true;
         }
-        // 5. 软件编码开关 (默认 true)；关闭后不下载、不加载 OpenH264
+        // 5. 软件编码开关 (默认 true)；关闭后不加载 OpenH264
         boolean parsedSoftwareEncoder = DEFAULT_SOFTWARE_ENCODER;
         String rawSoftwareEncoder = props.getProperty(KEY_SOFTWARE_ENCODER);
         if (rawSoftwareEncoder != null) {

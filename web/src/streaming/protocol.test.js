@@ -9,6 +9,7 @@ import {
     WS_IN,
     WS_OUT,
     parseCodecToken,
+    resolveAutoCodec,
 } from "./protocol.js";
 
 describe("parseCodecToken", () => {
@@ -42,6 +43,25 @@ describe("parseCodecToken", () => {
         expect(parseCodecToken("video/H265")).toBe("h265");
         expect(parseCodecToken("video/AV1")).toBe("av1");
         expect(parseCodecToken("video/H264")).toBe("h264");
+    });
+});
+
+describe("resolveAutoCodec", () => {
+    it("按 AV1 → H.265 → H.264 优先级取首个后端支持且浏览器可解码者", () => {
+        expect(resolveAutoCodec(["h264", "h265", "av1"], null)).toBe("av1");
+        expect(resolveAutoCodec(["h264", "h265"], null)).toBe("h265");
+        expect(resolveAutoCodec(["h264"], null)).toBe("h264");
+    });
+
+    it("浏览器不能解码的 codec 跳过", () => {
+        const decodable = new Set(["h264"]);
+        expect(resolveAutoCodec(["av1", "h265", "h264"], decodable)).toBe("h264");
+        expect(resolveAutoCodec(["av1", "h265"], new Set(["h265", "h264"]))).toBe("h265");
+    });
+
+    it("后端不支持 AV1/H.265 时回退 H.264", () => {
+        expect(resolveAutoCodec([], new Set(["av1", "h265", "h264"]))).toBe("h264");
+        expect(resolveAutoCodec(undefined, new Set(["av1"]))).toBe("h264");
     });
 });
 

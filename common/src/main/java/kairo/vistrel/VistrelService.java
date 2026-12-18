@@ -21,11 +21,15 @@ import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.DownloadHttpEndpoint;
 import kairo.vistrel.streaming.DownloadRegistry;
 import kairo.vistrel.streaming.DownloadTicketIssuer;
+import kairo.vistrel.streaming.OpenH264HttpEndpoint;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.SessionServerFactory;
+import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
+import kairo.vistrel.streaming.signaling.AccessTokens;
 import kairo.vistrel.util.Addresses;
 import java.net.URI;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -125,13 +129,20 @@ public final class VistrelService {
         DownloadRegistry downloads = new DownloadRegistry();
         // 组合根装配功能扩展：一次性下载路由与会话生命周期绑定共享同一注册表
         DownloadHttpEndpoint downloadEndpoint = new DownloadHttpEndpoint(downloads);
+        // 会话访问令牌在信令服务与受保护 HTTP 端点之间共享同一实例
+        AccessTokens accessTokens = new AccessTokens();
+        OpenH264HttpEndpoint openH264Endpoint = new OpenH264HttpEndpoint(accessTokens);
+        List<HttpRoute> httpRoutes = new ArrayList<>();
+        httpRoutes.add(downloadEndpoint.route());
+        httpRoutes.addAll(openH264Endpoint.routes());
         NativeEncoderChannel dataPlane = new NativeEncoderChannel();
         SessionServerFactory serverFactory =
                 (profile, textInput) -> new NativeSessionServer(
                         profile,
                         textInput,
-                        List.of(downloadEndpoint.route()),
-                        List.of(downloadEndpoint)
+                        httpRoutes,
+                        List.of(downloadEndpoint),
+                        accessTokens
         );
         start(VistrelConfig::current, serverFactory, dataPlane, dataPlane, downloads);
     }

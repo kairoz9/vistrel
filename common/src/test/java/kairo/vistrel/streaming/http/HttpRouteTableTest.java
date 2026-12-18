@@ -30,6 +30,23 @@ class HttpRouteTableTest {
     }
 
     @Test
+    void testMatchIsMethodAware() {
+        HttpRoute getRoute = HttpRoute.get("/api/thing", NOOP);
+        HttpRoute postRoute = HttpRoute.post("/api/thing", NOOP);
+        HttpRouteTable table = new HttpRouteTable(List.of(getRoute, postRoute));
+
+        Assertions.assertSame(getRoute, table.match("GET", "/api/thing"), "GET 只命中 GET 路由");
+        Assertions.assertSame(postRoute, table.match("POST", "/api/thing"), "POST 只命中 POST 路由");
+        Assertions.assertSame(postRoute, table.match("post", "/api/thing"), "方法名大小写不敏感");
+        Assertions.assertNull(table.match("POST", "/api/other"), "POST 不参与前缀/兜底匹配");
+        Assertions.assertThrows(
+                IllegalArgumentException.class,
+                () -> new HttpRouteTable(List.of(HttpRoute.post("/api/a", NOOP), HttpRoute.post("/api/a", NOOP))),
+                "同方法重复精确路由必须拒绝"
+        );
+    }
+
+    @Test
     void testMatchWithoutFallbackReturnsNull() {
         HttpRouteTable table = new HttpRouteTable(List.of(HttpRoute.get("/api/ping", NOOP)));
         Assertions.assertNotNull(table.match("/api/ping"));

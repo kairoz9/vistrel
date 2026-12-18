@@ -34,6 +34,11 @@ export const SESSION_EVENTS = Object.freeze({
     TORN_DOWN: "torn-down",
     /** 服务端下发的信令错误（含编码偏好不可满足的拒绝原因），负载为错误文案 */
     ERROR: "error",
+    /**
+     * 不可重试的协商拒绝：会话已完成收口（isFatal、REJECTED、WS 置空）后发出，
+     * 负载 { message }；订阅方可直接重置偏好并重新发起连接
+     */
+    REJECTED: "rejected",
     /** 当前生效显示几何 {width, height}：Answer 给初值、服务端推送更新，不含编码对齐补齐边 */
     DISPLAY_GEOMETRY: "display_geometry",
 });
@@ -114,6 +119,7 @@ export class StreamingSession {
         this.lastInboundBytesTs = 0;
 
         this.currentPassword = "";
+        this.authToken = null;
         this.isKicked = false;
         this.isAuthFailed = false;
         this.isFatal = false;
@@ -172,6 +178,16 @@ export class StreamingSession {
         this.emit(SESSION_EVENTS.AUTH, result);
     }
 
+    /**
+     * 会话访问令牌：同源 WS 认证成功后的 auth_ok 帧下发，HTTP 受保护接口以 Bearer 携带；
+     * 重连 / 断线 / 认证失败即清空
+     *
+     * @returns {string|null} 当前令牌明文；未认证时为 null
+     */
+    getAuthToken() {
+        return this.authToken;
+    }
+
     getInputDataChannel() {
         return this.dataChannel;
     }
@@ -186,6 +202,7 @@ export class StreamingSession {
         this.isAuthFailed = false;
         this.isFatal = false;
         this.auth = "pending";
+        this.authToken = null;
         this.offerSent = false;
         this.currentPassword = password;
         this.clearReconnectTimer();
@@ -211,6 +228,7 @@ export class StreamingSession {
         };
 
         this.ws.onclose = (event) => {
+            this.authToken = null;
             if (this.isKicked || this.isAuthFailed || this.isFatal) return;
             this.setStatus(ConnectStatus.CLOSED);
             this.cleanupPeer();
@@ -282,7 +300,11 @@ export class StreamingSession {
     async handleSignalingMessage(rawData) {
         try {
             const msg = JSON.parse(rawData);
-            if (msg.type === WS_IN.ANSWER) {
+            if (msg.type === WS_IN.AUTH_OK) {
+                if (typeof msg.token === "string" && msg.token) {
+                    this.authToken = msg.token;
+                }
+            } else if (msg.type === WS_IN.ANSWER) {
                 const rawSdp = msg.sdp && msg.sdp.sdp ? msg.sdp.sdp : typeof msg.sdp === "string" ? msg.sdp : "";
                 const ackCodec = parseCodecToken(rawSdp);
                 const desc = msg.sdp && msg.sdp.sdp ? msg.sdp : { type: "answer", sdp: msg.sdp || msg };
@@ -311,6 +333,7 @@ export class StreamingSession {
             } else if (msg.type === WS_IN.AUTH_FAILED) {
                 this.isAuthFailed = true;
                 this.currentPassword = "";
+                this.authToken = null;
                 this.clearReconnectTimer();
                 this.cleanupPeer();
                 closeQuietly(this.ws);
@@ -319,20 +342,24 @@ export class StreamingSession {
             } else if (msg.type === WS_IN.ERROR) {
                 const message = msg.message || "unknown";
                 console.error("Vistrel: Signaling error from server:", message);
-                // 拒绝原因（如编码偏好不可满足）必须上屏，否则用户只看到断线而不知原因
-                this.emit(SESSION_EVENTS.ERROR, message);
                 if (msg.retryable === false) {
-                    // 永久拒绝：同一 offer 与偏好重试不会成功，停住重连闭环
+                    // 永久拒绝：先完成会话状态收口再发事件，订阅方可在回调中直接用新偏好重连，
+                    // 不会被这里后续的状态写入覆盖
                     this.isFatal = true;
+                    this.authToken = null;
                     this.clearReconnectTimer();
                     this.setStatus(ConnectStatus.REJECTED);
                     this.cleanupPeer();
                     closeQuietly(this.ws);
                     this.ws = null;
+                    this.emit(SESSION_EVENTS.ERROR, message);
+                    this.emit(SESSION_EVENTS.REJECTED, { message });
                     return;
                 }
+                // 拒绝原因必须上屏，否则用户只看到断线而不知原因
+                this.emit(SESSION_EVENTS.ERROR, message);
+                // 可恢复：转 DISCONNECTED，关闭信令连接走 onclose 的 3 秒重连闭环
                 this.setStatus(ConnectStatus.DISCONNECTED);
-                // 可恢复：关闭信令连接，走 onclose 的 3 秒重连闭环
                 if (this.ws && this.ws.readyState === WebSocket.OPEN) {
                     this.ws.close();
                 }

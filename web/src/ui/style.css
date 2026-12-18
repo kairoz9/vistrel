@@ -973,6 +973,10 @@ video {
     border-top: 1px solid var(--line);
 }
 
+.settings-block[hidden] {
+    display: none;
+}
+
 .setting-label-row {
     display: flex;
     align-items: center;
@@ -1010,6 +1014,122 @@ video {
 .setting-select option {
     background-color: var(--surface);
     color: var(--text);
+}
+
+/* OpenH264 编码库安装区：嵌在 Codec 区块内的子面板 */
+.openh264-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 2px;
+    padding: 10px 12px;
+    background: rgba(255, 255, 255, 0.02);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+}
+
+.openh264-panel[hidden] {
+    display: none;
+}
+
+.openh264-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.openh264-title {
+    font-size: 12px;
+    color: var(--text-dim);
+}
+
+.openh264-status {
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: nowrap;
+    color: var(--text-dim);
+}
+
+.openh264-status[data-tone="ok"] {
+    color: var(--ok);
+}
+
+.openh264-status[data-tone="warn"] {
+    color: var(--warn);
+}
+
+.openh264-status[data-tone="error"] {
+    color: var(--err);
+}
+
+.openh264-actions {
+    display: flex;
+    gap: 8px;
+}
+
+.openh264-actions[hidden],
+.openh264-link[hidden],
+.openh264-hint[hidden] {
+    display: none;
+}
+
+.openh264-link,
+.openh264-upload {
+    display: inline-flex;
+    flex: 1 1 0;
+    align-items: center;
+    justify-content: center;
+    height: 30px;
+    padding: 0 12px;
+    font-size: 12px;
+    line-height: 1;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    text-decoration: none;
+    transition:
+        border-color 0.16s ease,
+        background-color 0.16s ease,
+        color 0.16s ease,
+        opacity 0.16s ease;
+}
+
+.openh264-link {
+    color: var(--text-dim);
+    background: transparent;
+}
+
+.openh264-link:hover {
+    color: var(--text);
+    border-color: var(--text-mute);
+    background: rgba(255, 255, 255, 0.03);
+}
+
+.openh264-upload {
+    color: var(--text);
+    background: rgba(255, 255, 255, 0.07);
+    border-color: rgba(255, 255, 255, 0.2);
+}
+
+.openh264-upload:hover {
+    background: rgba(255, 255, 255, 0.11);
+    border-color: var(--text-mute);
+}
+
+.openh264-link:focus-visible,
+.openh264-upload:focus-visible {
+    outline: 1px solid rgba(255, 255, 255, 0.36);
+    outline-offset: 2px;
+}
+
+.openh264-upload.is-disabled {
+    opacity: 0.45;
+    pointer-events: none;
+}
+
+.openh264-hint {
+    margin-top: -2px;
 }
 
 /* --------------------------------------------------------------------------

@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use bytes::Bytes;
@@ -27,6 +28,21 @@ use crate::encode::{
 /// Cisco OpenH264 库的文件系统路径，由 `startEngine` 导出入口在引擎启动前注入。
 /// 游戏侧进程内不变，OnceLock 保留首个注入值；值为解压后的最终库路径。
 static OPENH264_LIB_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// 配置项 `softwareEncoder` 的启动期快照：决定软编后端是否进入能力清单与协商候选。
+/// 与库是否已安装分开：配置启用时即使库尚未安装也保持可选中（设置面板据此提供导入入口），
+/// 真正创建编码器时才因缺库显式失败。未调用 `startEngine` 的测试路径按默认启用处理。
+static SOFTWARE_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// 记录配置项 `softwareEncoder`（由 `startEngine` 入口调用）
+pub fn set_enabled(enabled: bool) {
+    SOFTWARE_ENABLED.store(enabled, Ordering::SeqCst);
+}
+
+/// 软件编码后端是否按配置启用
+pub fn is_enabled() -> bool {
+    SOFTWARE_ENABLED.load(Ordering::SeqCst)
+}
 
 /// 注入库路径；重复注入幂等。`.bz2` 先解压并白名单校验，失败删除产物且不注入。
 pub fn init_library(path: &str) {

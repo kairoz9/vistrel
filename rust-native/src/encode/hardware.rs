@@ -368,20 +368,30 @@ fn software_entry() -> serde_json::Value {
     .to_wire_json()
 }
 
-/// 指定后端是否可选：软编恒可选，硬编须在探测清单内
+/// 指定后端是否可选：软编看配置项 `softwareEncoder` 是否启用，硬编须在探测清单内
 ///
 /// 这是协商白名单的唯一判定点——`streaming.rs` 拒掉清单外后端时用它，
 /// 不必先构造整份可选清单。
 pub fn is_selectable(kind: EncodeBackendKind) -> bool {
-    kind == EncodeBackendKind::Software
-        || HARDWARE_CAPS
-            .load_full()
-            .backends()
-            .is_some_and(|list| list.iter().any(|p| p.backend_type == kind))
+    is_selectable_with(kind, crate::encode::software::is_enabled())
 }
 
-/// 协商回执的 `backends` 字段：`[{kind, codecs, gpu}]`，硬编按优先级序、软编收尾
+fn is_selectable_with(kind: EncodeBackendKind, software_enabled: bool) -> bool {
+    match kind {
+        EncodeBackendKind::Software => software_enabled,
+        _ => HARDWARE_CAPS
+            .load_full()
+            .backends()
+            .is_some_and(|list| list.iter().any(|p| p.backend_type == kind)),
+    }
+}
+
+/// 协商回执的 `backends` 字段：`[{kind, codecs, gpu}]`，硬编按优先级序，软编启用时排末尾
 pub fn encoder_caps_options_json() -> Vec<serde_json::Value> {
+    encoder_caps_options_json_with(crate::encode::software::is_enabled())
+}
+
+fn encoder_caps_options_json_with(software_enabled: bool) -> Vec<serde_json::Value> {
     let mut entries: Vec<_> = HARDWARE_CAPS
         .load_full()
         .backends()
@@ -389,8 +399,10 @@ pub fn encoder_caps_options_json() -> Vec<serde_json::Value> {
         .iter()
         .map(|p| p.to_wire_json())
         .collect();
-    // 软编恒排末尾
-    entries.push(software_entry());
+    if software_enabled {
+        // 软编启用时恒排末尾
+        entries.push(software_entry());
+    }
     entries
 }
 
@@ -534,14 +546,18 @@ mod tests {
         );
     }
 
-    /// 白名单判定：软编恒可选；硬编须在探测清单内
+    /// 白名单判定：软编随配置启用/禁用；硬编须在探测清单内
     #[test]
     fn test_is_selectable() {
         bootstrap_hardware_caps();
 
         assert!(
-            is_selectable(EncodeBackendKind::Software),
-            "软编不依赖探测，恒可选"
+            !is_selectable_with(EncodeBackendKind::Software, false),
+            "softwareEncoder=false 时软编不可选"
+        );
+        assert!(
+            is_selectable_with(EncodeBackendKind::Software, true),
+            "softwareEncoder=true 时软编可选（库缺失在创建阶段显式失败）"
         );
 
         let list = hardware_backends();
@@ -555,6 +571,23 @@ mod tests {
                 "{kind:?} 的可选性必须与探测清单一致"
             );
         }
+    }
+
+    /// 能力清单只在软编配置启用时附带软编条目，且恒排末尾
+    #[test]
+    fn test_encoder_caps_options_respects_software_enabled() {
+        let disabled = encoder_caps_options_json_with(false);
+        assert!(
+            disabled.iter().all(|entry| entry["kind"] != "software"),
+            "softwareEncoder=false 时能力清单不得出现软编"
+        );
+
+        let enabled = encoder_caps_options_json_with(true);
+        assert_eq!(
+            enabled.last(),
+            Some(&software_entry()),
+            "softwareEncoder=true 时软编条目必须排在末尾"
+        );
     }
 
     /// 探测已并入 `bootstrap_hardware_caps`，没有绕开快照的旁路。并行执行时两个用例

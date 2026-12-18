@@ -16,7 +16,7 @@ use jni::Env;
 use jni::errors::LogErrorAndDefault;
 use jni::native_method;
 use jni::objects::{JByteBuffer, JClass, JPrimitiveArray, JString};
-use jni::sys::{jfloat, jint, jlong};
+use jni::sys::{jboolean, jfloat, jint, jlong};
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -34,7 +34,7 @@ const _: jni::NativeMethod = native_method! {
     java_type = "kairo.vistrel.streaming.natives.NativeBridge",
     export = "Java_kairo_vistrel_streaming_natives_NativeBridge_startEngine",
     error_policy = LogErrorAndDefault,
-    static fn start_engine(openh264_lib: JString, udp_bind: JString) -> void,
+    static fn start_engine(openh264_lib: JString, udp_bind: JString, software_enabled: jboolean) -> void,
 };
 
 fn start_engine<'caller>(
@@ -42,6 +42,7 @@ fn start_engine<'caller>(
     class: JClass<'caller>,
     openh264_lib: JString<'caller>,
     udp_bind: JString<'caller>,
+    software_enabled: jboolean,
 ) -> jni::errors::Result<()> {
     let state = get_global();
     if state.is_running.load(Ordering::SeqCst) {
@@ -75,6 +76,13 @@ fn start_engine<'caller>(
 
     state.is_running.store(true, Ordering::SeqCst);
 
+    // 配置项 softwareEncoder 是启动期快照：决定能力清单与协商候选是否包含软编后端；
+    // 与库是否安装解耦，配置启用但未安装时仍可选软编以便设置面板提供导入入口
+    encode::software::set_enabled(software_enabled);
+    if !software_enabled {
+        log::info!("startEngine: softwareEncoder=false，软件编码后端已禁用");
+    }
+
     // 注入软件编码库路径（Java 已从 jar 提取到配置目录）。必须先于 VideoPipeline::spawn：
     // EncoderActor 启动即构造软件编码。路径缺失只降级软编，硬件路径照常。
     let openh264_path = if openh264_lib.is_null() {
@@ -82,8 +90,8 @@ fn start_engine<'caller>(
     } else {
         openh264_lib.try_to_string(env).unwrap_or_default()
     };
-    if openh264_path.is_empty() {
-        log::warn!("startEngine 未携带 openh264 库路径，软件编码不可用，仅剩硬件编码");
+    if software_enabled && openh264_path.is_empty() {
+        log::warn!("startEngine 未携带 openh264 库路径，软件编码不可用");
     }
     encode::software::init_library(&openh264_path);
 
