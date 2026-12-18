@@ -43,39 +43,16 @@ describe("describeOpenH264Status", () => {
         expect(result.tone).toBe("warn");
     });
 
-    it("未安装时提示先下载再导入", () => {
+    it("未安装时状态为未安装且不附带提示", () => {
         const result = describeOpenH264Status({
             platform: "linux",
             installed: false,
             loaded: false,
-            enabled: true,
         });
         expect(result.statusText).toBe("未安装");
-        expect(result.hint).toContain("下载");
+        expect(result.hint).toBe("");
         expect(result.ready).toBe(false);
-    });
-
-    it("已就绪但配置停用时记为 warn", () => {
-        const result = describeOpenH264Status({
-            platform: "linux",
-            installed: true,
-            loaded: true,
-            enabled: false,
-        });
-        expect(result.statusText).toBe("已就绪");
-        expect(result.ready).toBe(true);
-        expect(result.tone).toBe("warn");
-    });
-
-    it("配置停用时在提示里说明 softwareEncoder=false", () => {
-        const result = describeOpenH264Status({
-            platform: "linux",
-            installed: true,
-            loaded: false,
-            enabled: false,
-        });
-        expect(result.statusText).toBe("已安装，重启后生效");
-        expect(result.hint).toContain("softwareEncoder=false");
+        expect(result.tone).toBe("muted");
     });
 
     it("不支持平台给出明确结论", () => {

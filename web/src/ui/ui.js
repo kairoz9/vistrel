@@ -160,6 +160,15 @@ export class UIManager {
                 actionsAlignCenter: true,
                 onChange: onModalChange,
             }),
+            rejected: new Modal({
+                id: "rejectedModal",
+                eyebrow: "协商失败",
+                title: "连接被拒绝",
+                content: this.cloneTemplate("rejectedBodyTpl"),
+                actions: [{ label: "重试", primary: true, onClick: () => this.reconnect() }],
+                actionsAlignCenter: true,
+                onChange: onModalChange,
+            }),
             about: new Modal({
                 id: "aboutModal",
                 eyebrow: "Vistrel",
@@ -184,6 +193,7 @@ export class UIManager {
         this.passwordInput = document.getElementById("passwordInput");
         this.passwordError = document.getElementById("passwordError");
         this.submitPasswordBtn = this.modals.password.buttons[0];
+        this.rejectedReason = this.modals.rejected.element.querySelector("#rejectedReason");
 
         // 页面里的按钮统一包成 Button：状态、无障碍属性与就地提示都只在 button.js 里改 DOM
         this.hudActions = document.getElementById("hudActions");
@@ -304,11 +314,17 @@ export class UIManager {
         return resolveAutoCodec(backend?.codecs, this.browserDecodableCodecs());
     }
 
-    /** 仅当编码后端为软件编码且实际 codec 为 H.264（自动解析到或手动选择）时展示面板；展示时按需刷新状态 */
+    /** 面板可见条件：服务端能力清单含软编、选中软编且实际 codec 为 H.264（自动解析到或手动选择） */
+    isOpenH264PanelVisible() {
+        const softwareOffered = this.encoderOptions?.some((b) => b.kind === "software");
+        return !!softwareOffered && this.encoderPref === "software" && this.effectiveCodec() === "h264";
+    }
+
+    /** 仅当面板条件成立时展示安装区块；展示时按需刷新状态 */
     updateOpenH264Visibility() {
         const els = this.openH264;
         if (!els?.block) return;
-        const visible = this.encoderPref === "software" && this.effectiveCodec() === "h264";
+        const visible = this.isOpenH264PanelVisible();
         els.block.hidden = !visible;
         if (visible && this.modals.settings.visible) {
             this.refreshOpenH264();
@@ -356,7 +372,7 @@ export class UIManager {
     /** 设置面板打开时刷新安装状态；认证未完成或请求失败均就地提示，不抛异常 */
     async refreshOpenH264() {
         const els = this.openH264;
-        if (!els?.status || this.encoderPref !== "software" || this.effectiveCodec() !== "h264") return;
+        if (!els?.status || !this.isOpenH264PanelVisible()) return;
         this.setOpenH264Status("检测中…", "pending");
         this.setOpenH264Hint("");
         this.setOpenH264ActionsVisible(false);
@@ -471,6 +487,11 @@ export class UIManager {
         } catch (_) {
             // 隐私模式下写入失败，仅本次会话内生效
         }
+    }
+
+    /** 当前是否有非自动的编码偏好（编码后端或 Codec） */
+    hasCustomEncodingPreferences() {
+        return this.encoderPref !== "auto" || this.codecPref !== "auto";
     }
 
     /** 恢复上次的偏好；存档缺失或形状不符保持默认 */
@@ -795,6 +816,13 @@ export class UIManager {
         }
     }
 
+    /** 无法自动恢复的协商拒绝：收起密码弹窗，展示原因并等待手动重试 */
+    showRejectedModal(message) {
+        this.modals.password.hide();
+        if (this.rejectedReason) this.rejectedReason.textContent = message || "协商被拒绝";
+        this.modals.rejected.show();
+    }
+
     showSettingsModal() {
         this.modals.settings.show();
         this.updateOpenH264Visibility();
@@ -841,9 +869,10 @@ export class UIManager {
         this.reconnectHandler = onReconnect;
     }
 
-    /** 重新连接：先收起断线弹窗再交给外部重建会话 */
+    /** 重新连接：先收起打断弹窗再交给外部重建会话 */
     reconnect() {
         this.modals.kicked.hide();
+        this.modals.rejected.hide();
         if (this.reconnectHandler) this.reconnectHandler();
     }
 

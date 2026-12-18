@@ -158,7 +158,6 @@ public final class OpenH264Loader {
         String path = resolveLibraryPath(cacheDir, spec);
         if (path == null) {
             loadedAtStart = false;
-            Constants.LOG.warn("未找到 OpenH264 软件编码库：请打开网页设置 → 软件编码，按引导从 Cisco 官方下载并导入安装");
             return "";
         }
         loadedAtStart = true;

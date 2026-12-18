@@ -1,6 +1,7 @@
 package kairo.vistrel.streaming.natives;
 
 import kairo.vistrel.Constants;
+import kairo.vistrel.config.VistrelConfig;
 import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.ProfileCoordinatorPort;
@@ -98,7 +99,11 @@ public final class NativeSessionServer implements SessionServer {
             NativeBridge.setLocalIceCandidateSink(signalingServer::sendToActiveClient);
             // 软编库只读本地已安装文件（用户经网页设置导入），不发起网络下载
             // 媒体面与信令共用监听地址与端口号：固定端口，防火墙一条 TCP+UDP 规则就能放行
-            NativeBridge.startEngine(OpenH264Loader.ensureLibrary(), mediaBindAddress(address, port));
+            NativeBridge.startEngine(
+                    OpenH264Loader.ensureLibrary(),
+                    mediaBindAddress(address, port),
+                    VistrelConfig.current().softwareEncoder()
+            );
             signalingServer.start(address, port, currentPassword);
             running = true;
         } catch (Throwable t) {

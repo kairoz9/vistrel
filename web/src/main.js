@@ -16,16 +16,41 @@ window.addEventListener("DOMContentLoaded", () => {
     let recordingController = null;
     let inputController = null;
 
+    // 协商被永久拒绝时，仅本次重试临时使用自动编码偏好
+    let fallbackToAutoPreferences = false;
+
     // 建立浏览器侧串流会话：构造只接环境与输入，输出全部走订阅。
     // 串流偏好束每次建连现读：设置面板的变更在下次连接生效
     const session = new StreamingSession({
         videoElement: ui.video,
         audioElement: ui.audio,
-        getPreferences: () => ui.streamPreferences,
+        getPreferences: () => {
+            const preferences = ui.streamPreferences;
+            return fallbackToAutoPreferences
+                ? { ...preferences, encoder: "auto", codec: "auto" }
+                : preferences;
+        },
         getViewport: () => ui.videoViewport(),
     });
     // 设置面板的 HTTP 管理请求携带 WS 认证后下发的会话令牌
     ui.bindAuthTokenProvider(() => session.getAuthToken());
+
+    // 自定义编码偏好在当前环境不可行时：临时改用自动偏好并重试一次
+    let preferenceRecoveryAttempted = false;
+    const resetPreferenceRecovery = () => {
+        preferenceRecoveryAttempted = false;
+        fallbackToAutoPreferences = false;
+    };
+    const handlePreferenceRejected = (message) => {
+        if (!preferenceRecoveryAttempted && ui.hasCustomEncodingPreferences()) {
+            preferenceRecoveryAttempted = true;
+            fallbackToAutoPreferences = true;
+            ui.showToast(`所选编码配置当前不可用，已临时改用自动配置重试：${message}`);
+            session.start(currentPassword);
+            return;
+        }
+        ui.showRejectedModal(message);
+    };
 
     // 会话状态与协商结果 → UI；start() 只在认证链末尾调用，订阅一定先于首批事件
     session.on(SESSION_EVENTS.STATUS, (status) => {
@@ -72,6 +97,7 @@ window.addEventListener("DOMContentLoaded", () => {
     session.on(SESSION_EVENTS.KICKED, () => ui.modals.kicked.show());
     // 服务端信令错误（含编码偏好不可满足的拒绝）必须可见：重连闭环里无声失败最难排查
     session.on(SESSION_EVENTS.ERROR, (message) => ui.showToast(`连接被拒绝：${message}`));
+    session.on(SESSION_EVENTS.REJECTED, ({ message }) => handlePreferenceRejected(message));
 
     // 播放流录制控制器：断线时由会话拆除通知触发自动保存
     recordingController = new RecordingController({
@@ -180,10 +206,12 @@ window.addEventListener("DOMContentLoaded", () => {
     ui.bindPasswordSubmit((password) => {
         tryUnmuteAudio(ui.audio);
         currentPassword = password;
+        resetPreferenceRecovery();
         session.start(currentPassword);
     });
 
     ui.bindReconnect(() => {
+        resetPreferenceRecovery();
         session.resetKicked();
         session.start(currentPassword);
     });

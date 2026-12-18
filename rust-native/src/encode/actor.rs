@@ -446,9 +446,12 @@ impl EncoderActor {
         preferred_backend: Option<EncodeBackendKind>,
     ) -> Result<(StreamingProfile, VideoCodec, EncodeBackendKind), ControlStatus> {
         let candidates = Self::candidate_backends(preferred_backend);
+        let Some(&preferred) = candidates.first() else {
+            log::error!("协商落账失败：softwareEncoder 已禁用且本机无可用硬件编码器");
+            return Err(ControlStatus::EncoderUnavailable);
+        };
 
         // 在位后端仍是首选候选时只重配不重建（省一次设备上下文构建）
-        let preferred = candidates[0];
         // 目标即软编时请求先顶格（几何钳 + codec 钳 H264）：重配与重建两条路吃同一份钳制
         let (preferred_request, preferred_codec) = Self::clamp_for(preferred, request, codec);
         let preferred_profile = Self::derive_for(preferred, preferred_request, preferred_codec);
@@ -531,16 +534,28 @@ impl EncoderActor {
 
     /// 本次协商的后端候选序列（按尝试次序）
     ///
-    /// 自动偏好按探测清单原序（厂商优先级）逐个尝试，软编恒收尾——软编永远是可行的
-    /// 兜底目标，因为它不需要驱动背书。
+    /// 自动偏好按探测清单原序（厂商优先级）逐个尝试；软编仅在配置启用时作为收尾候选，
+    /// 禁用时不进入候选。显式指定已禁用的软编时返回空列表，由调用方按无可用后端失败。
     fn candidate_backends(preferred: Option<EncodeBackendKind>) -> Vec<EncodeBackendKind> {
+        Self::candidate_backends_with(preferred, crate::encode::software::is_enabled())
+    }
+
+    fn candidate_backends_with(
+        preferred: Option<EncodeBackendKind>,
+        software_enabled: bool,
+    ) -> Vec<EncodeBackendKind> {
         if let Some(kind) = preferred {
+            if kind == EncodeBackendKind::Software && !software_enabled {
+                return Vec::new();
+            }
             return vec![kind];
         }
         let mut candidates: Vec<_> = crate::encode::hardware_backends()
             .map(|list| list.iter().map(|p| p.backend_type).collect())
             .unwrap_or_default();
-        candidates.push(EncodeBackendKind::Software);
+        if software_enabled {
+            candidates.push(EncodeBackendKind::Software);
+        }
         candidates
     }
 
@@ -901,6 +916,34 @@ mod tests {
     }
 
     const FAKE_DEVICE_DOMAIN: usize = 0xDEAD_BEEF;
+
+    /// softwareEncoder 禁用时软编不进入候选：自动不再兜底软编，显式指定软编也没有候选
+    #[test]
+    fn test_candidate_backends_respects_software_enabled() {
+        assert!(
+            !EncoderActor::candidate_backends_with(None, false)
+                .contains(&EncodeBackendKind::Software),
+            "softwareEncoder=false 时自动候选不得含软编"
+        );
+        assert_eq!(
+            EncoderActor::candidate_backends_with(Some(EncodeBackendKind::Software), false),
+            Vec::new(),
+            "softwareEncoder=false 时显式软编没有候选"
+        );
+        assert_eq!(
+            EncoderActor::candidate_backends_with(Some(EncodeBackendKind::Nvenc), false),
+            vec![EncodeBackendKind::Nvenc]
+        );
+        assert_eq!(
+            EncoderActor::candidate_backends_with(Some(EncodeBackendKind::Software), true),
+            vec![EncodeBackendKind::Software]
+        );
+        assert_eq!(
+            EncoderActor::candidate_backends_with(None, true).last(),
+            Some(&EncodeBackendKind::Software),
+            "softwareEncoder=true 时软编恒排自动候选末尾"
+        );
+    }
 
     /// 用例定档请求：bpp 落下限，与旧构造路径（MIN_BPP 档）的派生值完全一致。
     /// codec 不在请求里，派生时按用例在位常量传入

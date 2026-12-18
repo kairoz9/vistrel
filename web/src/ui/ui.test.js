@@ -1,5 +1,19 @@
 import { describe, expect, it, vi } from "vitest";
-import { downloadFile } from "./ui.js";
+import { UIManager, downloadFile } from "./ui.js";
+
+describe("编码偏好选择", () => {
+    it("仅当编码后端与 Codec 均为自动时不算自定义偏好", () => {
+        const ui = Object.create(UIManager.prototype);
+        ui.encoderPref = "auto";
+        ui.codecPref = "auto";
+        expect(ui.hasCustomEncodingPreferences()).toBe(false);
+        ui.codecPref = "h264";
+        expect(ui.hasCustomEncodingPreferences()).toBe(true);
+        ui.codecPref = "auto";
+        ui.encoderPref = "software";
+        expect(ui.hasCustomEncodingPreferences()).toBe(true);
+    });
+});
 
 describe("downloadFile", () => {
     it("成功：no-store fetch + blob 后以给定文件名触发保存", async () => {

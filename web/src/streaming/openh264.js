@@ -28,7 +28,6 @@ export function shouldShowOpenH264Actions(status) {
  * @returns {{statusText: string, hint: string, ready: boolean, tone: string}} ready 表示本次已加载就绪（下载与导入入口应收起）
  */
 export function describeOpenH264Status(status) {
-    const enabled = status?.enabled !== false;
     if (!status || !SUPPORTED_PLATFORMS.has(status.platform)) {
         return {
             statusText: "当前平台不支持",
@@ -40,28 +39,22 @@ export function describeOpenH264Status(status) {
     if (status.loaded) {
         return {
             statusText: "已就绪",
-            hint: enabled
-                ? "软件编码可用。"
-                : "配置项 softwareEncoder=false：软件编码已停用，改回 true 并重启后生效。",
+            hint: "软件编码可用。",
             ready: true,
-            tone: enabled ? "ok" : "warn",
+            tone: "ok",
         };
     }
     if (status.installed) {
         return {
             statusText: "已安装，重启后生效",
-            hint: enabled
-                ? "重启 Minecraft，或执行 /vistrel stop 后再 /vistrel start。"
-                : "配置项 softwareEncoder=false：软件编码已停用，改回 true 并重启后生效。",
+            hint: "重启 Minecraft，或执行 /vistrel stop 后再 /vistrel start。",
             ready: false,
             tone: "warn",
         };
     }
     return {
         statusText: "未安装",
-        hint: enabled
-            ? "请先下载 Cisco 官方文件，再选择文件导入安装。"
-            : "配置项 softwareEncoder=false：软件编码已停用；仍可预先下载安装。",
+        hint: "",
         ready: false,
         tone: "muted",
     };

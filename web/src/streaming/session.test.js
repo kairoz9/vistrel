@@ -348,6 +348,42 @@ describe("信令下行分流", () => {
         expect(FakeWebSocket.instances).toHaveLength(2);
     });
 
+    it("不可重试 error 先完成会话收口再发 rejected 事件，订阅方可直接重连", async () => {
+        const { session } = makeSession();
+        const seen = [];
+        session.on("rejected", ({ message }) => {
+            seen.push({
+                message,
+                isFatal: session.isFatal,
+                wsCleared: session.ws === null,
+                status: session.status,
+            });
+            // 与 main.js 的自动恢复一致：在事件回调内直接用新偏好发起连接
+            session.start("pw");
+        });
+        session.start("");
+        const ws = session.ws;
+        ws.readyState = FakeWebSocket.OPEN;
+        await session.handleSignalingMessage(
+            JSON.stringify({
+                type: "error",
+                message: "指定的编码后端不在本机能力清单内",
+                retryable: false,
+            }),
+        );
+        expect(seen).toEqual([
+            {
+                message: "指定的编码后端不在本机能力清单内",
+                isFatal: true,
+                wsCleared: true,
+                status: ConnectStatus.REJECTED,
+            },
+        ]);
+        expect(ws.closeCalls).toBe(1);
+        expect(FakeWebSocket.instances).toHaveLength(2);
+        expect(session.isFatal).toBe(false);
+    });
+
     it("控制通道动作转 action 事件", async () => {
         const { session } = makeSession();
         const actions = [];
