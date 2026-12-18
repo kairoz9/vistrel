@@ -26,9 +26,7 @@ window.addEventListener("DOMContentLoaded", () => {
         audioElement: ui.audio,
         getPreferences: () => {
             const preferences = ui.streamPreferences;
-            return fallbackToAutoPreferences
-                ? { ...preferences, encoder: "auto", codec: "auto" }
-                : preferences;
+            return fallbackToAutoPreferences ? { ...preferences, encoder: "auto", codec: "auto" } : preferences;
         },
         getViewport: () => ui.videoViewport(),
     });
