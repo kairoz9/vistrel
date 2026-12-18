@@ -114,6 +114,7 @@ export class StreamingSession {
         this.lastInboundBytesTs = 0;
 
         this.currentPassword = "";
+        this.authToken = null;
         this.isKicked = false;
         this.isAuthFailed = false;
         this.isFatal = false;
@@ -172,6 +173,16 @@ export class StreamingSession {
         this.emit(SESSION_EVENTS.AUTH, result);
     }
 
+    /**
+     * 会话访问令牌：同源 WS 认证成功后的 auth_ok 帧下发，HTTP 受保护接口以 Bearer 携带；
+     * 重连 / 断线 / 认证失败即清空
+     *
+     * @returns {string|null} 当前令牌明文；未认证时为 null
+     */
+    getAuthToken() {
+        return this.authToken;
+    }
+
     getInputDataChannel() {
         return this.dataChannel;
     }
@@ -186,6 +197,7 @@ export class StreamingSession {
         this.isAuthFailed = false;
         this.isFatal = false;
         this.auth = "pending";
+        this.authToken = null;
         this.offerSent = false;
         this.currentPassword = password;
         this.clearReconnectTimer();
@@ -211,6 +223,7 @@ export class StreamingSession {
         };
 
         this.ws.onclose = (event) => {
+            this.authToken = null;
             if (this.isKicked || this.isAuthFailed || this.isFatal) return;
             this.setStatus(ConnectStatus.CLOSED);
             this.cleanupPeer();
@@ -282,7 +295,11 @@ export class StreamingSession {
     async handleSignalingMessage(rawData) {
         try {
             const msg = JSON.parse(rawData);
-            if (msg.type === WS_IN.ANSWER) {
+            if (msg.type === WS_IN.AUTH_OK) {
+                if (typeof msg.token === "string" && msg.token) {
+                    this.authToken = msg.token;
+                }
+            } else if (msg.type === WS_IN.ANSWER) {
                 const rawSdp = msg.sdp && msg.sdp.sdp ? msg.sdp.sdp : typeof msg.sdp === "string" ? msg.sdp : "";
                 const ackCodec = parseCodecToken(rawSdp);
                 const desc = msg.sdp && msg.sdp.sdp ? msg.sdp : { type: "answer", sdp: msg.sdp || msg };
@@ -311,6 +328,7 @@ export class StreamingSession {
             } else if (msg.type === WS_IN.AUTH_FAILED) {
                 this.isAuthFailed = true;
                 this.currentPassword = "";
+                this.authToken = null;
                 this.clearReconnectTimer();
                 this.cleanupPeer();
                 closeQuietly(this.ws);
@@ -324,6 +342,7 @@ export class StreamingSession {
                 if (msg.retryable === false) {
                     // 永久拒绝：同一 offer 与偏好重试不会成功，停住重连闭环
                     this.isFatal = true;
+                    this.authToken = null;
                     this.clearReconnectTimer();
                     this.setStatus(ConnectStatus.REJECTED);
                     this.cleanupPeer();

@@ -24,6 +24,8 @@ window.addEventListener("DOMContentLoaded", () => {
         getPreferences: () => ui.streamPreferences,
         getViewport: () => ui.videoViewport(),
     });
+    // 设置面板的 HTTP 管理请求携带 WS 认证后下发的会话令牌
+    ui.bindAuthTokenProvider(() => session.getAuthToken());
 
     // 会话状态与协商结果 → UI；start() 只在认证链末尾调用，订阅一定先于首批事件
     session.on(SESSION_EVENTS.STATUS, (status) => {

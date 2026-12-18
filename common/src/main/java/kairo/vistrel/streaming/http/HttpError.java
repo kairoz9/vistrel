@@ -12,6 +12,10 @@ public record HttpError(int code, String phrase) {
      */
     public static final HttpError BAD_REQUEST = new HttpError(400, "Bad Request");
     /**
+     * 401 Unauthorized
+     */
+    public static final HttpError UNAUTHORIZED = new HttpError(401, "Unauthorized");
+    /**
      * 403 Forbidden
      */
     public static final HttpError FORBIDDEN = new HttpError(403, "Forbidden");
@@ -23,6 +27,10 @@ public record HttpError(int code, String phrase) {
      * 405 Method Not Allowed
      */
     public static final HttpError METHOD_NOT_ALLOWED = new HttpError(405, "Method Not Allowed");
+    /**
+     * 413 Payload Too Large
+     */
+    public static final HttpError PAYLOAD_TOO_LARGE = new HttpError(413, "Payload Too Large");
     /**
      * 429 Too Many Requests
      */
@@ -41,9 +49,11 @@ public record HttpError(int code, String phrase) {
     public static HttpError of(int status) {
         return switch (status) {
             case 400 -> BAD_REQUEST;
+            case 401 -> UNAUTHORIZED;
             case 403 -> FORBIDDEN;
             case 404 -> NOT_FOUND;
             case 405 -> METHOD_NOT_ALLOWED;
+            case 413 -> PAYLOAD_TOO_LARGE;
             case 429 -> TOO_MANY_REQUESTS;
             case 500 -> INTERNAL_ERROR;
             default -> new HttpError(status, "Error");

@@ -6,6 +6,7 @@ import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.ProfileCoordinatorPort;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
+import kairo.vistrel.streaming.signaling.AccessTokens;
 import kairo.vistrel.streaming.signaling.SignalingServer;
 import kairo.vistrel.util.Addresses;
 import java.util.List;
@@ -25,17 +26,20 @@ public final class NativeSessionServer implements SessionServer {
      * @param textInput        浏览器文本输入出口
      * @param httpRoutes       信令 HTTP 路由表
      * @param sessionListeners 活跃会话生命周期监听器
+     * @param accessTokens     会话访问令牌登记表，与受保护 HTTP 接口共享同一实例
      */
     public NativeSessionServer(
             ProfileCoordinatorPort profile,
             Consumer<String> textInput,
             List<HttpRoute> httpRoutes,
-            List<SignalingServer.SignalingSessionListener> sessionListeners
+            List<SignalingServer.SignalingSessionListener> sessionListeners,
+            AccessTokens accessTokens
     ) {
         Objects.requireNonNull(profile, "profile 不能为空");
         Objects.requireNonNull(textInput, "textInput 不能为空");
         Objects.requireNonNull(httpRoutes, "httpRoutes 不能为空");
         Objects.requireNonNull(sessionListeners, "sessionListeners 不能为空");
+        Objects.requireNonNull(accessTokens, "accessTokens 不能为空");
         this.signalingServer = new SignalingServer(
                 new kairo.vistrel.streaming.signaling.SignalingDelegate() {
                     @Override
@@ -72,7 +76,8 @@ public final class NativeSessionServer implements SessionServer {
                 profile,
                 textInput,
                 httpRoutes,
-                sessionListeners
+                sessionListeners,
+                accessTokens
         );
     }
 
@@ -91,7 +96,7 @@ public final class NativeSessionServer implements SessionServer {
         try {
             // 服务端 trickle 的候选经信令层推给当前活跃连接
             NativeBridge.setLocalIceCandidateSink(signalingServer::sendToActiveClient);
-            // 软编库运行期获取：阻塞式确保缓存/下载就绪后启动引擎
+            // 软编库只读本地已安装文件（用户经网页设置导入），不发起网络下载
             // 媒体面与信令共用监听地址与端口号：固定端口，防火墙一条 TCP+UDP 规则就能放行
             NativeBridge.startEngine(OpenH264Loader.ensureLibrary(), mediaBindAddress(address, port));
             signalingServer.start(address, port, currentPassword);

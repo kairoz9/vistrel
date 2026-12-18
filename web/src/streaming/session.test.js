@@ -678,6 +678,41 @@ describe("统计轮询", () => {
     });
 });
 
+// ---------- 会话访问令牌 ----------
+
+describe("会话访问令牌", () => {
+    it("auth_ok 帧保存令牌，认证失败时清空", async () => {
+        const { session } = makeSession();
+        session.start("pw");
+        const ws = session.ws;
+        expect(session.getAuthToken()).toBeNull();
+        await session.handleSignalingMessage(JSON.stringify({ type: "auth_ok", token: "tok-1" }));
+        expect(session.getAuthToken()).toBe("tok-1");
+        await session.handleSignalingMessage(JSON.stringify({ type: "auth_ok", token: "" }));
+        expect(session.getAuthToken()).toBe("tok-1");
+        await session.handleSignalingMessage(JSON.stringify({ type: "auth_failed" }));
+        expect(session.getAuthToken()).toBeNull();
+        expect(ws.closeCalls).toBe(1);
+    });
+
+    it("连接关闭与重新启动都会清空旧令牌", async () => {
+        const { session } = makeSession();
+        session.start("pw");
+        const first = session.ws;
+        await session.handleSignalingMessage(JSON.stringify({ type: "auth_ok", token: "tok-1" }));
+        first.onclose({ code: 1006 });
+        expect(session.getAuthToken()).toBeNull();
+
+        session.start("pw");
+        const second = session.ws;
+        await session.handleSignalingMessage(JSON.stringify({ type: "auth_ok", token: "tok-2" }));
+        expect(session.getAuthToken()).toBe("tok-2");
+        session.start("pw");
+        expect(session.getAuthToken()).toBeNull();
+        expect(second.closeCalls).toBe(1);
+    });
+});
+
 // ---------- 事件总线 ----------
 
 describe("事件总线", () => {

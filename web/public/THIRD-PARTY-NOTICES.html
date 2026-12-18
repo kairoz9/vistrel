@@ -49,11 +49,11 @@
             <p>生成日期：GENERATION_DATE</p>
         </div>
 
-        <h2>随 jar 分发的二进制组件</h2>
+        <h2>二进制组件与可选外部库</h2>
         <section>
-            <h3>Cisco OpenH264 2.6.0（运行期下载，<code>libopenh264.so</code> / <code>openh264.dll</code>）</h3>
+            <h3>Cisco OpenH264 2.6.0（用户导入安装，<code>libopenh264.so</code> / <code>openh264.dll</code>）</h3>
             <p><strong>OpenH264 Video Codec provided by Cisco Systems, Inc.</strong></p>
-            <p>OpenH264 二进制不随 jar 分发：首次需要软编时从 Cisco 官方源（<a href="https://ciscobinary.openh264.org">ciscobinary.openh264.org</a>）下载 2.6.0 预编译归档，解压后经 <code>openh264-sys2</code> 内嵌的 SHA-256 白名单校验方可加载。该下载与使用行为依 <a href="https://www.openh264.org/BINARY_LICENSE.txt">BINARY_LICENSE</a> 授权，最终用户可通过配置键 <code>softwareEncoder</code> 启用或停用。</p>
+            <p>OpenH264 二进制不随 jar 分发，模组也不在运行期自行下载：用户需在网页设置 → 软件编码中，从 Cisco 官方源（<a href="https://ciscobinary.openh264.org">ciscobinary.openh264.org</a>）手动下载 2.6.0 预编译归档，再通过同一面板导入到主机；导入与加载均经 <code>openh264-sys2</code> 内嵌的 SHA-256 白名单校验。该下载与使用行为依 <a href="https://www.openh264.org/BINARY_LICENSE.txt">BINARY_LICENSE</a> 授权，最终用户可通过配置键 <code>softwareEncoder</code> 启用或停用。</p>
             <h3>NVIDIA 视频编码头文件（<code>third_party/nv-codec-headers/nvEncodeAPI.h</code>）</h3>
             <p>来自 FFmpeg 维护的 <a href="https://github.com/FFmpeg/nv-codec-headers">nv-codec-headers</a> 项目，头文件自带 NVIDIA 宽松许可声明（Copyright (c) 2010-2023 NVIDIA Corporation，MIT 式条款，允许再分发，需保留声明全文，见头文件头部）。运行期仅通过 dlopen 从已安装的 NVIDIA 驱动加载编码库，本 jar 不分发任何 NVIDIA 二进制。</p>
             <h3>Vulkan / Khronos</h3>

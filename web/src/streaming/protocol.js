@@ -35,6 +35,7 @@ export const WS_OUT = {
 export const WS_IN = {
     ANSWER: "answer",
     CANDIDATE: "candidate",
+    AUTH_OK: "auth_ok",
     AUTH_FAILED: "auth_failed",
     ERROR: "error",
     // 显示几何更新（ClientEvent.DisplayGeometry）：宽高是画面可见区域，不含编码对齐补齐边；

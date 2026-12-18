@@ -1012,6 +1012,49 @@ video {
     color: var(--text);
 }
 
+/* 软件编码（OpenH264）安装区块 */
+.openh264-status {
+    font-size: 12px;
+    color: var(--text-dim);
+}
+
+.openh264-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.openh264-link,
+.openh264-upload {
+    display: inline-flex;
+    align-items: center;
+    height: 24px;
+    padding: 0 10px;
+    font-size: 12px;
+    line-height: 1;
+    color: var(--text);
+    background-color: var(--surface);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    text-decoration: none;
+}
+
+.openh264-link:hover,
+.openh264-upload:hover {
+    border-color: var(--text-mute);
+}
+
+.openh264-link[hidden] {
+    display: none;
+}
+
+.openh264-upload.is-disabled {
+    opacity: 0.45;
+    pointer-events: none;
+}
+
 /* --------------------------------------------------------------------------
    窄屏适配
    -------------------------------------------------------------------------- */
