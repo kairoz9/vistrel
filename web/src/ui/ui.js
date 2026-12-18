@@ -1,4 +1,4 @@
-import { BPP_TIERS, FIT_MODES, parseCodecToken } from "../streaming/protocol.js";
+import { BPP_TIERS, FIT_MODES, parseCodecToken, resolveAutoCodec } from "../streaming/protocol.js";
 import {
     describeOpenH264Status,
     fetchOpenH264Status,
@@ -262,6 +262,7 @@ export class UIManager {
         this.codecSelect.addEventListener("change", () => {
             this.codecPref = this.codecSelect.value;
             this.saveProfilePreference();
+            this.updateOpenH264Visibility();
         });
 
         this.restoreProfilePreference();
@@ -293,11 +294,21 @@ export class UIManager {
         this.updateOpenH264Visibility();
     }
 
-    /** 仅在选择软件编码后端时展示安装区块；切换到软件编码后按需刷新状态 */
+    /** 当前偏好下实际生效的 codec：手动选择直取；自动按选中后端能力与浏览器解码能力推导 */
+    effectiveCodec() {
+        if (this.codecPref !== "auto") return this.codecPref;
+        const backend =
+            this.encoderPref === "auto"
+                ? this.encoderOptions?.[0]
+                : this.encoderOptions?.find((b) => b.kind === this.encoderPref);
+        return resolveAutoCodec(backend?.codecs, this.browserDecodableCodecs());
+    }
+
+    /** 仅当 codec 为 H.264（自动解析到或手动选择）时展示安装面板；展示时按需刷新状态 */
     updateOpenH264Visibility() {
         const els = this.openH264;
         if (!els?.block) return;
-        const visible = this.encoderPref === "software";
+        const visible = this.effectiveCodec() === "h264";
         els.block.hidden = !visible;
         if (visible && this.modals.settings.visible) {
             this.refreshOpenH264();
@@ -345,7 +356,7 @@ export class UIManager {
     /** 设置面板打开时刷新安装状态；认证未完成或请求失败均就地提示，不抛异常 */
     async refreshOpenH264() {
         const els = this.openH264;
-        if (!els?.status || this.encoderPref !== "software") return;
+        if (!els?.status || this.effectiveCodec() !== "h264") return;
         this.setOpenH264Status("检测中…", "pending");
         this.setOpenH264Hint("");
         this.setOpenH264ActionsVisible(false);

@@ -1016,7 +1016,7 @@ video {
     color: var(--text);
 }
 
-/* OpenH264 编码库安装区：嵌在编码后端区块内的子面板 */
+/* OpenH264 编码库安装区：嵌在 Codec 区块内的子面板 */
 .openh264-panel {
     display: flex;
     flex-direction: column;

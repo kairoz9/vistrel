@@ -56,18 +56,6 @@
                         <select class="setting-select" id="encoderBackendSelect" disabled></select>
                     </div>
                     <p class="setting-desc">变更在重新连接后生效。</p>
-                    <div class="openh264-panel" id="openh264Block" hidden>
-                        <div class="openh264-head">
-                            <span class="openh264-title">OpenH264 编码库</span>
-                            <span class="openh264-status" id="openh264Status" role="status" data-tone="pending">检测中…</span>
-                        </div>
-                        <p class="setting-desc" id="openh264Lead">请先从 Cisco 官方下载二进制文件，再在此导入安装。</p>
-                        <div class="openh264-actions" id="openh264Actions" hidden>
-                            <a class="openh264-link" id="openh264DownloadLink" target="_blank" rel="noopener" hidden>从 Cisco 官方下载</a>
-                            <label class="openh264-upload" id="openh264UploadLabel">导入<input type="file" id="openh264FileInput" accept=".bz2,.dll,.so" hidden></label>
-                        </div>
-                        <p class="setting-desc openh264-hint" id="openh264Hint" hidden></p>
-                    </div>
                 </div>
                 <div class="settings-block">
                     <div class="setting-label-row">
@@ -75,6 +63,18 @@
                         <select class="setting-select" id="codecSelect" disabled></select>
                     </div>
                     <p class="setting-desc">变更在重新连接后生效。</p>
+                    <div class="openh264-panel" id="openh264Block" hidden>
+                        <div class="openh264-head">
+                            <span class="openh264-title">OpenH264 编码库</span>
+                            <span class="openh264-status" id="openh264Status" role="status" data-tone="pending">检测中…</span>
+                        </div>
+                        <p class="setting-desc" id="openh264Lead">请从 Cisco 官方下载二进制文件，在此导入安装。</p>
+                        <div class="openh264-actions" id="openh264Actions" hidden>
+                            <a class="openh264-link" id="openh264DownloadLink" target="_blank" rel="noopener" hidden>从 Cisco 官方下载</a>
+                            <label class="openh264-upload" id="openh264UploadLabel">导入<input type="file" id="openh264FileInput" accept=".bz2,.dll,.so" hidden></label>
+                        </div>
+                        <p class="setting-desc openh264-hint" id="openh264Hint" hidden></p>
+                    </div>
                 </div>
 
                 <div class="settings-block">
@@ -94,7 +94,7 @@
 
         <template id="aboutBodyTpl">
             <p class="modal-desc">游戏画面、声音与键鼠输入经加密 WebRTC 在浏览器与游戏实例之间点对点直连：不经中转服务器，也不存储任何传输内容。</p>
-            <p class="modal-desc">软件编码采用 OpenH264 Video Codec provided by Cisco Systems, Inc.（Cisco 官方预编译库，模组不分发也不在运行期下载；由用户在网页设置 → 编码后端中选择软件编码后，从 Cisco 官方源下载并导入，经 SHA-256 校验后加载，可在配置中停用）。许可条款见 <a href="https://www.openh264.org/BINARY_LICENSE.txt" target="_blank" rel="noopener">BINARY_LICENSE</a>。</p>
+            <p class="modal-desc">软件编码采用 OpenH264 Video Codec provided by Cisco Systems, Inc.（Cisco 官方预编译库，模组不分发也不在运行期下载；由用户在网页设置 → Codec 中选择 H.264（或自动解析为 H.264）后，从 Cisco 官方源下载并导入，经 SHA-256 校验后加载，可在配置中停用）。许可条款见 <a href="https://www.openh264.org/BINARY_LICENSE.txt" target="_blank" rel="noopener">BINARY_LICENSE</a>。</p>
             <p class="modal-desc about-disclaimer">NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.<br>本页面为第三方作品，未经 Mojang / Microsoft 官方认可，也不与其有任何隶属关系。</p>
             <p class="modal-desc">本项目基于 <a href="https://github.com/kairoz9/vistrel/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a> 开源，第三方组件声明见 <a href="/THIRD-PARTY-NOTICES.html" target="_blank" rel="noopener">THIRD-PARTY-NOTICES</a>。</p>
         </template>

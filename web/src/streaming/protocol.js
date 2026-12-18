@@ -184,3 +184,23 @@ export function parseCodecToken(codec) {
     if (s.includes("vp8")) return "vp8";
     return "h264";
 }
+
+/**
+ * 自动 codec 解析：按服务端优先级 AV1 → H.265 → H.264 取首个后端支持且浏览器可解码者
+ *
+ * 与服务端 resolve_codec 的 auto 语义一致：H.264 恒可行并作兜底，
+ * 其他 codec 必须同时出现在后端能力清单与浏览器解码集合内。
+ *
+ * @param {string[]|null|undefined} supportedCodecs 编码后端支持的 codec 清单
+ * @param {Set<string>|null|undefined} decodableCodecs 浏览器可解码 token 集合；null/undefined 表示不设限
+ * @returns {"av1"|"h265"|"h264"}
+ */
+export function resolveAutoCodec(supportedCodecs, decodableCodecs) {
+    const supported = new Set((supportedCodecs ?? []).map(parseCodecToken));
+    for (const token of ["av1", "h265", "h264"]) {
+        if (token !== "h264" && !supported.has(token)) continue;
+        if (decodableCodecs && !decodableCodecs.has(token)) continue;
+        return token;
+    }
+    return "h264";
+}
