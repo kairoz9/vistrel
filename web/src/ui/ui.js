@@ -304,11 +304,11 @@ export class UIManager {
         return resolveAutoCodec(backend?.codecs, this.browserDecodableCodecs());
     }
 
-    /** 仅当 codec 为 H.264（自动解析到或手动选择）时展示安装面板；展示时按需刷新状态 */
+    /** 仅当编码后端为软件编码且实际 codec 为 H.264（自动解析到或手动选择）时展示面板；展示时按需刷新状态 */
     updateOpenH264Visibility() {
         const els = this.openH264;
         if (!els?.block) return;
-        const visible = this.effectiveCodec() === "h264";
+        const visible = this.encoderPref === "software" && this.effectiveCodec() === "h264";
         els.block.hidden = !visible;
         if (visible && this.modals.settings.visible) {
             this.refreshOpenH264();
@@ -356,7 +356,7 @@ export class UIManager {
     /** 设置面板打开时刷新安装状态；认证未完成或请求失败均就地提示，不抛异常 */
     async refreshOpenH264() {
         const els = this.openH264;
-        if (!els?.status || this.effectiveCodec() !== "h264") return;
+        if (!els?.status || this.encoderPref !== "software" || this.effectiveCodec() !== "h264") return;
         this.setOpenH264Status("检测中…", "pending");
         this.setOpenH264Hint("");
         this.setOpenH264ActionsVisible(false);
