@@ -269,7 +269,7 @@ export class UIManager {
         this.initHudPanel();
     }
 
-    /* ---------------- 软件编码（OpenH264）安装 ---------------- */
+    /* ---------------- OpenH264 编码库安装 ---------------- */
 
     initOpenH264Panel() {
         const root = this.modals.settings.element;
