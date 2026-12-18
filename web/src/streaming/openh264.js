@@ -11,10 +11,21 @@ export const OPENH264_INSTALL_PATH = "/api/openh264/install";
 const SUPPORTED_PLATFORMS = new Set(["windows", "linux"]);
 
 /**
- * 把状态查询结果映射为设置面板的状态文案与说明
+ * 下载与导入入口是否展示：仅在平台受支持且尚未安装或就绪时展示
  *
  * @param {object} status GET /api/openh264/status 的响应体
- * @returns {{statusText: string, hint: string}}
+ * @returns {boolean} 已安装（含已加载就绪）或不支持平台时返回 false
+ */
+export function shouldShowOpenH264Actions(status) {
+    if (!status || !SUPPORTED_PLATFORMS.has(status.platform)) return false;
+    return !status.installed && !status.loaded;
+}
+
+/**
+ * 把状态查询结果映射为设置面板的状态徽标文案、提示与色调
+ *
+ * @param {object} status GET /api/openh264/status 的响应体
+ * @returns {{statusText: string, hint: string, ready: boolean, tone: string}} ready 表示本次已加载就绪（下载与导入入口应收起）
  */
 export function describeOpenH264Status(status) {
     const enabled = status?.enabled !== false;
@@ -22,6 +33,8 @@ export function describeOpenH264Status(status) {
         return {
             statusText: "当前平台不支持",
             hint: "软件编码仅支持 Windows x64 与 Linux x86_64。",
+            ready: false,
+            tone: "muted",
         };
     }
     if (status.loaded) {
@@ -30,6 +43,8 @@ export function describeOpenH264Status(status) {
             hint: enabled
                 ? "软件编码可用。"
                 : "配置项 softwareEncoder=false：软件编码已停用，改回 true 并重启后生效。",
+            ready: true,
+            tone: enabled ? "ok" : "warn",
         };
     }
     if (status.installed) {
@@ -38,6 +53,8 @@ export function describeOpenH264Status(status) {
             hint: enabled
                 ? "重启 Minecraft，或执行 /vistrel stop 后再 /vistrel start。"
                 : "配置项 softwareEncoder=false：软件编码已停用，改回 true 并重启后生效。",
+            ready: false,
+            tone: "warn",
         };
     }
     return {
@@ -45,6 +62,8 @@ export function describeOpenH264Status(status) {
         hint: enabled
             ? "请先下载 Cisco 官方文件，再选择文件导入安装。"
             : "配置项 softwareEncoder=false：软件编码已停用；仍可预先下载安装。",
+        ready: false,
+        tone: "muted",
     };
 }
 

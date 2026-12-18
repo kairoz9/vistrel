@@ -1,5 +1,10 @@
 import { BPP_TIERS, FIT_MODES, parseCodecToken } from "../streaming/protocol.js";
-import { describeOpenH264Status, fetchOpenH264Status, installOpenH264 } from "../streaming/openh264.js";
+import {
+    describeOpenH264Status,
+    fetchOpenH264Status,
+    installOpenH264,
+    shouldShowOpenH264Actions,
+} from "../streaming/openh264.js";
 import { MetricRow, StatusDot, Modal, DiscreteSlider, Button } from "./components.js";
 import { DraggablePanel } from "./draggable-panel.js";
 import { copyTextWithFallback, downloadBlob, openExternalUrl } from "../utils.js";
@@ -271,8 +276,9 @@ export class UIManager {
         this.openH264 = {
             block: root.querySelector("#openh264Block"),
             status: root.querySelector("#openh264Status"),
+            lead: root.querySelector("#openh264Lead"),
+            actions: root.querySelector("#openh264Actions"),
             downloadLink: root.querySelector("#openh264DownloadLink"),
-            fileName: root.querySelector("#openh264FileName"),
             uploadLabel: root.querySelector("#openh264UploadLabel"),
             fileInput: root.querySelector("#openh264FileInput"),
             hint: root.querySelector("#openh264Hint"),
@@ -311,24 +317,50 @@ export class UIManager {
         }
     }
 
+    /** 设置状态徽标文案与色调（pending / ok / warn / error / muted） */
+    setOpenH264Status(text, tone = "muted") {
+        const els = this.openH264;
+        if (!els?.status) return;
+        els.status.textContent = text;
+        els.status.dataset.tone = tone;
+    }
+
+    /** 设置提示文案，空串时收起该行避免占位 */
+    setOpenH264Hint(text) {
+        const els = this.openH264;
+        if (!els?.hint) return;
+        els.hint.textContent = text || "";
+        els.hint.hidden = !text;
+    }
+
+    /** 下载与导入仅在尚未安装且平台受支持时展示；已安装或就绪后整组收起 */
+    setOpenH264ActionsVisible(visible) {
+        const els = this.openH264;
+        if (!els?.actions) return;
+        els.actions.hidden = !visible;
+        if (els.lead) els.lead.hidden = !visible;
+        if (!visible) els.downloadLink.hidden = true;
+    }
+
     /** 设置面板打开时刷新安装状态；认证未完成或请求失败均就地提示，不抛异常 */
     async refreshOpenH264() {
         const els = this.openH264;
         if (!els?.status || this.encoderPref !== "software") return;
-        els.status.textContent = "检测中…";
-        els.hint.textContent = "";
-        els.downloadLink.hidden = true;
+        this.setOpenH264Status("检测中…", "pending");
+        this.setOpenH264Hint("");
+        this.setOpenH264ActionsVisible(false);
         this.setOpenH264InputEnabled(false);
         const token = this.currentAuthToken();
         if (!token) {
-            els.status.textContent = "未认证";
-            els.hint.textContent = "连接并完成认证后，可在此安装软件编码库。";
+            this.setOpenH264Status("未认证", "muted");
+            this.setOpenH264Hint("连接并完成认证后，可在此安装软件编码库。");
             return;
         }
         const result = await fetchOpenH264Status(token);
         if (!result.ok) {
-            els.status.textContent = "状态未知";
-            els.hint.textContent = result.message;
+            const unauthorized = result.code === "unauthorized";
+            this.setOpenH264Status(unauthorized ? "未认证" : "状态未知", unauthorized ? "warn" : "error");
+            this.setOpenH264Hint(result.message);
             return;
         }
         this.renderOpenH264(result);
@@ -337,18 +369,16 @@ export class UIManager {
     /** 渲染服务端返回的安装状态与平台对应的官方下载入口 */
     renderOpenH264(data) {
         const els = this.openH264;
-        const supported = data.platform === "windows" || data.platform === "linux";
         const summary = describeOpenH264Status(data);
-        els.status.textContent = summary.statusText;
-        els.hint.textContent = summary.hint;
-        if (supported && data.downloadUrl) {
+        const showActions = shouldShowOpenH264Actions(data);
+        this.setOpenH264Status(summary.statusText, summary.tone);
+        this.setOpenH264Hint(summary.hint);
+        this.setOpenH264ActionsVisible(showActions);
+        if (showActions && data.downloadUrl) {
             els.downloadLink.href = data.downloadUrl;
-            els.fileName.textContent = data.archiveName || "";
             els.downloadLink.hidden = false;
-        } else {
-            els.downloadLink.hidden = true;
         }
-        this.setOpenH264InputEnabled(supported && !!this.currentAuthToken());
+        this.setOpenH264InputEnabled(showActions && !!this.currentAuthToken());
     }
 
     setOpenH264InputEnabled(enabled) {
@@ -364,14 +394,13 @@ export class UIManager {
     /** 用户选定文件后上传：成功刷新状态，失败就地保留原因 */
     async handleOpenH264File(file) {
         if (!file) return;
-        const els = this.openH264;
         const token = this.currentAuthToken();
         if (!token) {
             await this.refreshOpenH264();
             return;
         }
-        els.status.textContent = "上传中…";
-        els.hint.textContent = `正在上传 ${file.name}…`;
+        this.setOpenH264Status("上传中…", "pending");
+        this.setOpenH264Hint(`正在上传 ${file.name}…`);
         this.setOpenH264InputEnabled(false);
         const result = await installOpenH264(token, file);
         if (result.ok) {
@@ -383,8 +412,8 @@ export class UIManager {
             await this.refreshOpenH264();
             return;
         }
-        els.status.textContent = "安装失败";
-        els.hint.textContent = result.message || "安装失败";
+        this.setOpenH264Status("安装失败", "error");
+        this.setOpenH264Hint(result.message || "安装失败");
         this.setOpenH264InputEnabled(true);
     }
 
