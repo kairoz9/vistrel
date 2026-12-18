@@ -252,6 +252,7 @@ export class UIManager {
             this.encoderPref = this.encoderSelect.value;
             this.renderCodecOptions();
             this.saveProfilePreference();
+            this.updateOpenH264Visibility();
         });
         this.codecSelect.addEventListener("change", () => {
             this.codecPref = this.codecSelect.value;
@@ -268,6 +269,7 @@ export class UIManager {
     initOpenH264Panel() {
         const root = this.modals.settings.element;
         this.openH264 = {
+            block: root.querySelector("#openh264Block"),
             status: root.querySelector("#openh264Status"),
             downloadLink: root.querySelector("#openh264DownloadLink"),
             fileName: root.querySelector("#openh264FileName"),
@@ -281,6 +283,18 @@ export class UIManager {
                 const file = this.openH264.fileInput.files?.[0];
                 this.handleOpenH264File(file);
             });
+        }
+        this.updateOpenH264Visibility();
+    }
+
+    /** 仅在选择软件编码后端时展示安装区块；切换到软件编码后按需刷新状态 */
+    updateOpenH264Visibility() {
+        const els = this.openH264;
+        if (!els?.block) return;
+        const visible = this.encoderPref === "software";
+        els.block.hidden = !visible;
+        if (visible && this.modals.settings.visible) {
+            this.refreshOpenH264();
         }
     }
 
@@ -300,7 +314,7 @@ export class UIManager {
     /** 设置面板打开时刷新安装状态；认证未完成或请求失败均就地提示，不抛异常 */
     async refreshOpenH264() {
         const els = this.openH264;
-        if (!els?.status) return;
+        if (!els?.status || this.encoderPref !== "software") return;
         els.status.textContent = "检测中…";
         els.hint.textContent = "";
         els.downloadLink.hidden = true;
@@ -471,6 +485,7 @@ export class UIManager {
         this.encoderOptions = options;
         this.renderEncoderOptions();
         this.renderCodecOptions();
+        this.updateOpenH264Visibility();
     }
 
     /** 编码后端选项表：自动 + 回执清单；回执未到前只有自动且禁用 */
@@ -742,7 +757,7 @@ export class UIManager {
 
     showSettingsModal() {
         this.modals.settings.show();
-        this.refreshOpenH264();
+        this.updateOpenH264Visibility();
     }
 
     showAboutModal() {
