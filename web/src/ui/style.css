@@ -1045,54 +1045,22 @@ video {
 }
 
 .openh264-status {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 2px 8px;
-    font-size: 11px;
+    font-size: 12px;
     line-height: 1.5;
     white-space: nowrap;
     color: var(--text-dim);
-    background: rgba(255, 255, 255, 0.03);
-    border: 1px solid var(--line);
-    border-radius: 999px;
-}
-
-.openh264-status::before {
-    content: "";
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: currentColor;
-    opacity: 0.75;
-}
-
-.openh264-status[data-tone="pending"]::before {
-    animation: openh264-pulse 1.2s ease-in-out infinite;
-}
-
-@keyframes openh264-pulse {
-    50% {
-        opacity: 0.25;
-    }
 }
 
 .openh264-status[data-tone="ok"] {
     color: var(--ok);
-    background: rgba(99, 168, 124, 0.08);
-    border-color: rgba(99, 168, 124, 0.32);
 }
 
 .openh264-status[data-tone="warn"] {
     color: var(--warn);
-    background: rgba(198, 160, 95, 0.08);
-    border-color: rgba(198, 160, 95, 0.32);
 }
 
 .openh264-status[data-tone="error"] {
     color: var(--err);
-    background: rgba(201, 122, 113, 0.08);
-    border-color: rgba(201, 122, 113, 0.32);
 }
 
 .openh264-actions {
