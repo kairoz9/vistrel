@@ -18,10 +18,10 @@ import kairo.vistrel.platform.Services;
  * Cisco OpenH264 运行期库定位与本地安装器
  *
  * <p>
- * 模组不在运行期下载任何二进制：OpenH264 由用户按设置面板引导，从 Cisco 官方源下载后经本地
+ * 模组不在运行期下载任何二进制：OpenH264 由远程玩家按设置面板引导，从 Cisco 官方源下载后经本地
  * HTTP 接口上传导入，落盘到加载器配置目录下的 {@code vistrel/natives/}。本类只做三件事：
  * 启动引擎前定位已安装的库（解压后的库文件或官方 {@code .bz2} 归档）、查询安装状态、
- * 校验用户上传字节的 SHA-256 白名单后原子落盘。
+ * 校验上传字节的 SHA-256 白名单后原子落盘。
  *
  * <p>
  * 白名单为 Cisco OpenH264 2.6.0 官方两平台归档与解压后二进制的 SHA-256；校验不通过一律拒绝，
@@ -96,7 +96,7 @@ public final class OpenH264Loader {
      * 安装结果
      *
      * @param status  结果分类
-     * @param message 面向用户的中文说明
+     * @param message 面向远程玩家的中文说明
      */
     public record InstallResult(InstallStatus status, String message) {
         /**
@@ -115,7 +115,7 @@ public final class OpenH264Loader {
      * @param installed   磁盘上存在校验通过的库文件或官方归档
      * @param loaded      本次引擎启动时已成功注入库路径
      * @param enabled     配置项 {@code softwareEncoder} 当前值
-     * @param platform    当前主机平台（{@code windows} / {@code linux} / {@code unsupported}）
+     * @param platform    当前平台（{@code windows} / {@code linux} / {@code unsupported}）
      * @param archiveName 当前平台官方归档文件名；不支持平台时为空串
      * @param downloadUrl 当前平台官方归档下载地址；不支持平台时为空串
      */
@@ -174,14 +174,14 @@ public final class OpenH264Loader {
     }
 
     /**
-     * 校验并安装用户上传的 OpenH264 文件：接受当前平台的官方 {@code .bz2} 归档或解压后的库文件
+     * 校验并安装远程玩家上传的 OpenH264 文件：接受当前平台的官方 {@code .bz2} 归档或解压后的库文件
      *
      * <p>
      * 只接受 SHA-256 白名单命中的两种输入；写入采用同目录临时文件 + 原子改名，失败不留半成品。
      * 安装完成后需重启引擎（重启游戏，或 {@code /vistrel stop} 后再 {@code /vistrel start}）生效。
      *
-     * @param data 上传文件字节，不得为 {@code null}
-     * @return 安装结果；失败时携带面向用户的说明
+     * @param data 上传文件字节；{@code null} 或空数组返回 {@link InstallStatus#INVALID_FILE}
+     * @return 安装结果；失败时携带面向远程玩家的说明
      */
     public static InstallResult install(byte[] data) {
         return install(cacheDir(), currentSpec(), data);
@@ -208,12 +208,12 @@ public final class OpenH264Loader {
         try {
             Files.createDirectories(cacheDir);
             if (spec.libSha256().equalsIgnoreCase(sha)) {
-                Files.deleteIfExists(archive);
-                if (isValidLibrary(finalLib, spec)) {
+                if (!isValidLibrary(finalLib, spec)) {
                     // 已就绪的同版本库不再重写：Windows 上已加载的 DLL 会被锁定，覆盖必然失败
-                    return new InstallResult(InstallStatus.INSTALLED, "OpenH264 库已安装");
+                    writeAtomic(cacheDir, finalLib, data);
                 }
-                writeAtomic(cacheDir, finalLib, data);
+                // 新库原子就位后才清理旧归档：写入失败不得销毁原有可用安装
+                deleteQuietly(archive);
                 return new InstallResult(InstallStatus.INSTALLED, "OpenH264 库已安装");
             }
             if (spec.archiveSha256().equalsIgnoreCase(sha)) {
@@ -221,9 +221,9 @@ public final class OpenH264Loader {
                     // 已存在校验通过的同版本库，无需再次落归档
                     return new InstallResult(InstallStatus.INSTALLED, "OpenH264 库已安装");
                 }
-                // 旧库先移除，确保下次启动优先解压新归档而不是加载旧文件
-                Files.deleteIfExists(finalLib);
                 writeAtomic(cacheDir, archive, data);
+                // 新归档就位后再移除旧库，确保下次启动解压新归档而不是加载旧文件
+                deleteQuietly(finalLib);
                 return new InstallResult(InstallStatus.INSTALLED, "OpenH264 归档已安装，重启后生效");
             }
             return new InstallResult(
@@ -261,6 +261,17 @@ public final class OpenH264Loader {
         return sha256Hex(file).map(expectedSha256::equalsIgnoreCase).orElse(false);
     }
 
+    /**
+     * 尽力删除旧文件：新产物已就位，清理失败只影响目录整洁，不得把成功安装报成失败
+     */
+    private static void deleteQuietly(Path file) {
+        try {
+            Files.deleteIfExists(file);
+        } catch (IOException e) {
+            Constants.LOG.warn("清理 OpenH264 旧文件失败 ({}): {}", file, e.getMessage());
+        }
+    }
+
     private static void writeAtomic(Path dir, Path target, byte[] data) throws IOException {
         Path temp = Files.createTempFile(dir, "." + target.getFileName() + "-", ".tmp");
         try {
@@ -290,7 +301,13 @@ public final class OpenH264Loader {
     }
 
     private static String platformName(PlatformSpec spec) {
-        return spec == WINDOWS ? "windows" : "linux";
+        if (spec == WINDOWS) {
+            return "windows";
+        }
+        if (spec == LINUX) {
+            return "linux";
+        }
+        return "unsupported";
     }
 
     private static String sha256Hex(byte[] data) {

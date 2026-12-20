@@ -4,7 +4,6 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicReference;
 import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
@@ -65,6 +64,10 @@ class OpenH264HttpEndpointTest {
         return new HttpRequest(method, path, headers, body, null);
     }
 
+    private static HttpResponse respond(HttpRoute route, HttpRequest request) {
+        return route.handle(request).toCompletableFuture().join();
+    }
+
     private static JsonObject json(HttpResponse response) {
         Assertions.assertInstanceOf(HttpResponse.Bytes.class, response);
         HttpResponse.Bytes bytes = (HttpResponse.Bytes) response;
@@ -94,12 +97,12 @@ class OpenH264HttpEndpointTest {
 
         for (String auth : new String[] {null, "", "Bearer ", "Bearer wrong-token", "Basic abc"}) {
             HttpResponse statusResponse =
-                    statusRoute.handle(request("GET", OpenH264HttpEndpoint.STATUS_PATH, auth, new byte[0]));
+                    respond(statusRoute, request("GET", OpenH264HttpEndpoint.STATUS_PATH, auth, new byte[0]));
             Assertions.assertEquals(401, ((HttpResponse.Bytes) statusResponse).status(), "无效凭据必须 401: " + auth);
             Assertions.assertEquals("unauthorized", json(statusResponse).get("code").getAsString());
 
             HttpResponse installResponse =
-                    installRoute.handle(request("POST", OpenH264HttpEndpoint.INSTALL_PATH, auth, BODY));
+                    respond(installRoute, request("POST", OpenH264HttpEndpoint.INSTALL_PATH, auth, BODY));
             Assertions.assertEquals(401, ((HttpResponse.Bytes) installResponse).status());
         }
         Assertions.assertEquals(0, library.statusCalls, "未通过鉴权不得触达库操作");
@@ -114,8 +117,10 @@ class OpenH264HttpEndpointTest {
         library.status = status(true, false);
         OpenH264HttpEndpoint endpoint = new OpenH264HttpEndpoint(tokens, library);
 
-        HttpResponse response = route(endpoint, "GET", OpenH264HttpEndpoint.STATUS_PATH)
-            .handle(request("GET", OpenH264HttpEndpoint.STATUS_PATH, "bearer " + token, new byte[0]));
+        HttpResponse response = respond(
+                route(endpoint, "GET", OpenH264HttpEndpoint.STATUS_PATH),
+                request("GET", OpenH264HttpEndpoint.STATUS_PATH, "bearer " + token, new byte[0])
+        );
 
         Assertions.assertEquals(200, ((HttpResponse.Bytes) response).status());
         JsonObject obj = json(response);
@@ -130,7 +135,7 @@ class OpenH264HttpEndpointTest {
     }
 
     @Test
-    void testInstallSuccessForgwardsBodyAndReportsRestartRequirement() {
+    void testInstallSuccessForwardsBodyAndReportsRestartRequirement() {
         AccessTokens tokens = new AccessTokens();
         String token = tokens.issue(new Object());
         FakeLibrary library = new FakeLibrary();
@@ -138,8 +143,10 @@ class OpenH264HttpEndpointTest {
         library.installResult = new OpenH264Loader.InstallResult(OpenH264Loader.InstallStatus.INSTALLED, "OpenH264 已安装");
         OpenH264HttpEndpoint endpoint = new OpenH264HttpEndpoint(tokens, library);
 
-        HttpResponse response = route(endpoint, "POST", OpenH264HttpEndpoint.INSTALL_PATH)
-            .handle(request("POST", OpenH264HttpEndpoint.INSTALL_PATH, "Bearer " + token, BODY));
+        HttpResponse response = respond(
+                route(endpoint, "POST", OpenH264HttpEndpoint.INSTALL_PATH),
+                request("POST", OpenH264HttpEndpoint.INSTALL_PATH, "Bearer " + token, BODY)
+        );
 
         Assertions.assertEquals(200, ((HttpResponse.Bytes) response).status());
         Assertions.assertArrayEquals(BODY, library.installedBytes);
@@ -148,8 +155,10 @@ class OpenH264HttpEndpointTest {
         Assertions.assertTrue(obj.get("restartRequired").getAsBoolean(), "library 尚未 loaded 时必须提示重启生效");
 
         library.status = status(true, true);
-        HttpResponse ready = route(endpoint, "POST", OpenH264HttpEndpoint.INSTALL_PATH)
-            .handle(request("POST", OpenH264HttpEndpoint.INSTALL_PATH, "Bearer " + token, BODY));
+        HttpResponse ready = respond(
+                route(endpoint, "POST", OpenH264HttpEndpoint.INSTALL_PATH),
+                request("POST", OpenH264HttpEndpoint.INSTALL_PATH, "Bearer " + token, BODY)
+        );
         Assertions.assertFalse(json(ready).get("restartRequired").getAsBoolean(), "已加载时无需再提示重启");
     }
 
@@ -160,8 +169,10 @@ class OpenH264HttpEndpointTest {
         FakeLibrary library = new FakeLibrary();
         OpenH264HttpEndpoint endpoint = new OpenH264HttpEndpoint(tokens, library);
 
-        HttpResponse response = route(endpoint, "POST", OpenH264HttpEndpoint.INSTALL_PATH)
-            .handle(request("POST", OpenH264HttpEndpoint.INSTALL_PATH, "Bearer " + token, new byte[0]));
+        HttpResponse response = respond(
+                route(endpoint, "POST", OpenH264HttpEndpoint.INSTALL_PATH),
+                request("POST", OpenH264HttpEndpoint.INSTALL_PATH, "Bearer " + token, new byte[0])
+        );
 
         Assertions.assertEquals(400, ((HttpResponse.Bytes) response).status());
         Assertions.assertEquals("empty_body", json(response).get("code").getAsString());
@@ -178,7 +189,7 @@ class OpenH264HttpEndpointTest {
 
         library.installResult = new OpenH264Loader.InstallResult(OpenH264Loader.InstallStatus.INVALID_FILE, "校验未通过");
         HttpResponse invalid =
-                installRoute.handle(request("POST", OpenH264HttpEndpoint.INSTALL_PATH, "Bearer " + token, BODY));
+                respond(installRoute, request("POST", OpenH264HttpEndpoint.INSTALL_PATH, "Bearer " + token, BODY));
         Assertions.assertEquals(422, ((HttpResponse.Bytes) invalid).status());
         Assertions.assertEquals("invalid_file", json(invalid).get("code").getAsString());
         Assertions.assertEquals("校验未通过", json(invalid).get("message").getAsString());
@@ -188,15 +199,38 @@ class OpenH264HttpEndpointTest {
                 "不支持"
         );
         HttpResponse unsupported =
-                installRoute.handle(request("POST", OpenH264HttpEndpoint.INSTALL_PATH, "Bearer " + token, BODY));
+                respond(installRoute, request("POST", OpenH264HttpEndpoint.INSTALL_PATH, "Bearer " + token, BODY));
         Assertions.assertEquals(422, ((HttpResponse.Bytes) unsupported).status());
         Assertions.assertEquals("unsupported_platform", json(unsupported).get("code").getAsString());
 
         library.installResult = new OpenH264Loader.InstallResult(OpenH264Loader.InstallStatus.IO_ERROR, "写入失败");
         HttpResponse ioError =
-                installRoute.handle(request("POST", OpenH264HttpEndpoint.INSTALL_PATH, "Bearer " + token, BODY));
+                respond(installRoute, request("POST", OpenH264HttpEndpoint.INSTALL_PATH, "Bearer " + token, BODY));
         Assertions.assertEquals(500, ((HttpResponse.Bytes) ioError).status());
         Assertions.assertEquals("io_error", json(ioError).get("code").getAsString());
+    }
+
+    @Test
+    void testLibraryWorkCompletesOnInjectedExecutor() throws Exception {
+        AccessTokens tokens = new AccessTokens();
+        String token = tokens.issue(new Object());
+        FakeLibrary library = new FakeLibrary();
+        library.status = status(false, false);
+        java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            OpenH264HttpEndpoint endpoint = new OpenH264HttpEndpoint(tokens, library, executor);
+            HttpRoute statusRoute = route(endpoint, "GET", OpenH264HttpEndpoint.STATUS_PATH);
+
+            HttpResponse response = statusRoute
+                .handle(request("GET", OpenH264HttpEndpoint.STATUS_PATH, "Bearer " + token, new byte[0]))
+                .toCompletableFuture()
+                .get(5, java.util.concurrent.TimeUnit.SECONDS);
+
+            Assertions.assertEquals(200, ((HttpResponse.Bytes) response).status());
+            Assertions.assertEquals(1, library.statusCalls);
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     @Test
@@ -210,7 +244,8 @@ class OpenH264HttpEndpointTest {
 
         Assertions.assertEquals(
                 200,
-                ((HttpResponse.Bytes) statusRoute.handle(
+                ((HttpResponse.Bytes) respond(
+                        statusRoute,
                         request("GET", OpenH264HttpEndpoint.STATUS_PATH, "Bearer " + token, new byte[0])
                 ))
                     .status()
@@ -218,7 +253,8 @@ class OpenH264HttpEndpointTest {
         tokens.clear();
         Assertions.assertEquals(
                 401,
-                ((HttpResponse.Bytes) statusRoute.handle(
+                ((HttpResponse.Bytes) respond(
+                        statusRoute,
                         request("GET", OpenH264HttpEndpoint.STATUS_PATH, "Bearer " + token, new byte[0])
                 ))
                     .status()

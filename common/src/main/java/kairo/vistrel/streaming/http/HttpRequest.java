@@ -9,7 +9,7 @@ import java.util.Objects;
  *
  * <p>{@code method} 为大写方法名；{@code path} 为去掉查询串的请求路径；
  * {@code headers} 的键为小写头名；{@code body} 仅在 POST 等有正文的方法上非空，
- * 构造期复制以防路由处理器改写调用方缓冲。{@code activeSession} 语义与旧双参构造一致。
+ * 构造与读取都复制，路由处理器拿到的永远是独立副本。
  *
  * @param method        HTTP 方法（大写）
  * @param path          去掉查询串后的请求路径
@@ -27,13 +27,13 @@ public record HttpRequest(String method, String path, Map<String, String> header
     }
 
     /**
-     * GET 请求视图（无头无体）：供既有 GET 路由与测试沿用
+     * 请求体字节的独立副本：记录内部数组不外泄
      *
-     * @param path          去掉查询串后的请求路径
-     * @param activeSession 活跃会话不透明身份
+     * @return 本次请求体的副本
      */
-    public HttpRequest(String path, Object activeSession) {
-        this("GET", path, Map.of(), new byte[0], activeSession);
+    @Override
+    public byte[] body() {
+        return body.clone();
     }
 
     /**

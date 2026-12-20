@@ -80,6 +80,19 @@ class OpenH264LoaderTest {
     }
 
     @Test
+    void testFailedLibraryWriteKeepsStaleArchive() throws Exception {
+        OpenH264Loader.PlatformSpec spec = spec();
+        Files.write(tempDir.resolve("openh264.dll.bz2"), ARCHIVE_BYTES);
+        // 目标库路径被目录占住：原子改名必然失败，模拟磁盘/权限错误
+        Files.createDirectory(tempDir.resolve("openh264.dll"));
+
+        OpenH264Loader.InstallResult result = OpenH264Loader.install(tempDir, spec, LIB_BYTES);
+
+        Assertions.assertEquals(OpenH264Loader.InstallStatus.IO_ERROR, result.status());
+        Assertions.assertTrue(Files.exists(tempDir.resolve("openh264.dll.bz2")), "写入失败不得销毁原有可用归档");
+    }
+
+    @Test
     void testInstallArchiveRemovesStaleInvalidLibrary() throws Exception {
         OpenH264Loader.PlatformSpec spec = spec();
         Files.write(tempDir.resolve("openh264.dll"), new byte[] {1, 2, 3});

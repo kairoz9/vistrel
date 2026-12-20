@@ -23,10 +23,10 @@ class HttpRouteTableTest {
         HttpRoute exact = HttpRoute.get("/api/ping", NOOP);
         HttpRouteTable table = new HttpRouteTable(List.of(fallback, prefix, exact));
 
-        Assertions.assertSame(exact, table.match("/api/ping"), "精确路由必须优先于前缀");
-        Assertions.assertSame(prefix, table.match("/api/other"), "前缀路由命中时不得落入兜底");
-        Assertions.assertSame(fallback, table.match("/"), "未命中时必须返回兜底路由");
-        Assertions.assertSame(fallback, table.match("/assets/app.js"), "任意静态路径必须命中兜底路由");
+        Assertions.assertSame(exact, table.match("GET", "/api/ping"), "精确路由必须优先于前缀");
+        Assertions.assertSame(prefix, table.match("GET", "/api/other"), "前缀路由命中时不得落入兜底");
+        Assertions.assertSame(fallback, table.match("GET", "/"), "未命中时必须返回兜底路由");
+        Assertions.assertSame(fallback, table.match("GET", "/assets/app.js"), "任意静态路径必须命中兜底路由");
     }
 
     @Test
@@ -49,8 +49,8 @@ class HttpRouteTableTest {
     @Test
     void testMatchWithoutFallbackReturnsNull() {
         HttpRouteTable table = new HttpRouteTable(List.of(HttpRoute.get("/api/ping", NOOP)));
-        Assertions.assertNotNull(table.match("/api/ping"));
-        Assertions.assertNull(table.match("/missing"), "无兜底且未命中时必须返回 null");
+        Assertions.assertNotNull(table.match("GET", "/api/ping"));
+        Assertions.assertNull(table.match("GET", "/missing"), "无兜底且未命中时必须返回 null");
     }
 
     @Test

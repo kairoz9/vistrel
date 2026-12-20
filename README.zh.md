@@ -88,7 +88,7 @@ OpenH264 软件编码在每条 Minecraft 版本线和无论什么显卡上都可
 | `port`            | `30808`   | HTTP / 信令监听端口（1024–65535）；媒体面 UDP 复用同号               |
 | `password`        | `auto`    | auto 为每次启动换新密码；字面值（6–64 位）固定不变；空值禁用密码认证 |
 | `vramDirect`      | `true`    | 显存直通开关，关闭则固定走内存回读                                   |
-| `softwareEncoder` | `true`    | 软件编码开关，关闭后不下载、不加载 OpenH264                          |
+| `softwareEncoder` | `true`    | 软件编码开关，关闭后不加载 OpenH264                                  |
 | `audioBitrate`    | `128`     | 音频码率 (kbps)，允许范围 32–510                                     |
 
 原生库默认从 jar 内解压到加载器配置目录下的 `vistrel/natives/<平台>/`（默认 `config/`）；如需改用自定义库，可加 JVM 参数 `-Dvistrel.nativeLib=<库文件路径>`。
@@ -168,7 +168,7 @@ web/          浏览器前端 (Vite + ESLint)
 
 本项目采用 [MIT License](LICENSE) 开源。
 
-第三方组件：OpenH264 编解码库（Cisco 官方预编译产物）不随 jar 分发，游戏实例首次使用软编时运行期从 Cisco 官方源下载，经 SHA-256 白名单校验后加载（详见 [Binary License](https://www.openh264.org/BINARY_LICENSE.txt)）。
+第三方组件：OpenH264 编解码库（Cisco 官方预编译产物）不随 jar 分发（详见 [Binary License](https://www.openh264.org/BINARY_LICENSE.txt)）。
 
 > NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
 >

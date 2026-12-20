@@ -418,7 +418,7 @@ export class UIManager {
         els.uploadLabel?.classList.toggle("is-disabled", !enabled);
     }
 
-    /** 用户选定文件后上传：成功刷新状态，失败就地保留原因 */
+    /** 选定文件后上传：成功刷新状态，失败就地保留原因 */
     async handleOpenH264File(file) {
         if (!file) return;
         const token = this.currentAuthToken();

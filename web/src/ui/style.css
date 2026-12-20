@@ -973,10 +973,6 @@ video {
     border-top: 1px solid var(--line);
 }
 
-.settings-block[hidden] {
-    display: none;
-}
-
 .setting-label-row {
     display: flex;
     align-items: center;

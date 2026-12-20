@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import kairo.vistrel.Constants;
@@ -312,14 +313,34 @@ final class SignalingChannelHandler extends io.netty.handler.codec.ByteToMessage
     }
 
     /**
-     * 执行命中的功能路由：处理器异常与空响应统一收口为 500，响应写出保持服务端统一格式
+     * 执行命中的功能路由：处理器异常与空响应统一收口为 500，响应写出保持服务端统一格式。
+     *
+     * <p>异步处理器的 future 在自有执行器线程完成，写回一律调度回本连接事件循环：
+     * 慢操作不占用事件循环，响应写出仍与信令帧串行。
      */
     private void handleRoute(ChannelHandlerContext ctx, HttpRoute route, HttpRequest request) {
-        HttpResponse response;
+        CompletionStage<HttpResponse> stage;
         try {
-            response = route.handle(request);
+            stage = route.handle(request);
         } catch (Throwable t) {
             Constants.LOG.error("HTTP 路由处理异常: {}", request.path(), t);
+            HttpResponseWriter.sendError(ctx, HttpError.INTERNAL_ERROR);
+            return;
+        }
+        stage.whenComplete((response, error) -> {
+            if (ctx.executor().inEventLoop()) {
+                finishRoute(ctx, request, response, error);
+            } else {
+                ctx
+                    .executor()
+                    .execute(() -> finishRoute(ctx, request, response, error));
+            }
+        });
+    }
+
+    private void finishRoute(ChannelHandlerContext ctx, HttpRequest request, HttpResponse response, Throwable error) {
+        if (error != null) {
+            Constants.LOG.error("HTTP 路由处理异常: {}", request.path(), error);
             HttpResponseWriter.sendError(ctx, HttpError.INTERNAL_ERROR);
             return;
         }

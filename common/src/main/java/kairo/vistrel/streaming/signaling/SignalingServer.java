@@ -94,7 +94,7 @@ public final class SignalingServer {
     private final List<SignalingSessionListener> sessionListeners;
     // 认证节流器
     private final AuthThrottle throttle = new AuthThrottle();
-    // 会话访问令牌：HTTP POST/PUT 等受保护接口只认这里签发的令牌，不重复校验密码
+    // 会话访问令牌：受保护的 HTTP 接口只认这里签发的令牌，不重复校验密码
     private final AccessTokens accessTokens;
     private final AtomicInteger connectionCount = new AtomicInteger();
     private EventLoopGroup bossGroup;
@@ -231,7 +231,8 @@ public final class SignalingServer {
     }
 
     /**
-     * 停止接客：关监听端口与当前连接，引擎与 Netty 线程组保持存活供 {@link #stop()} 收尾；幂等
+     * 停止接客：关监听端口与当前连接并清空会话访问令牌，引擎与 Netty 线程组保持存活供
+     * {@link #stop()} 收尾；幂等
      */
     public synchronized void stopAccepting() {
         textInputOpen = false;
@@ -279,7 +280,8 @@ public final class SignalingServer {
 
     /**
      * 设置访问密码；null 或空串表示禁用密码认证，任何连接免密直连。
-     * 改密即吊销既有会话访问令牌，旧连接须重新认证才能调用受保护接口
+     * 改密即吊销既有会话访问令牌：令牌只在 WS 认证成功时一次性下发，旧连接必须重新连接并认证
+     * 才能再次获得，不能在同一连接上补发
      *
      * @param newPassword 新访问口令（先 trim 后生效）
      */

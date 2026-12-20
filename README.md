@@ -108,7 +108,7 @@ empty to disable authentication entirely — only advisable on a trusted network
 | `port`            | `30808`   | HTTP / signaling port (1024–65535). The media plane reuses the same UDP port.                                                        |
 | `password`        | `auto`    | `auto` regenerates per start; a literal (6–64 chars) stays fixed; empty disables authentication.                                     |
 | `vramDirect`      | `true`    | VRAM Direct toggle. Disable to force RAM Readback.                                                                                   |
-| `softwareEncoder` | `true`    | Software encoder toggle. Disable to skip downloading and loading OpenH264.                                                           |
+| `softwareEncoder` | `true`    | Software encoder toggle. Disable to skip loading OpenH264.                                                                            |
 | `audioBitrate`    | `128`     | Audio bitrate in kbps (32–510).                                                                                                      |
 
 The native library is extracted from the jar into the loader's config directory
@@ -221,9 +221,11 @@ web/          Browser front end (Vite + ESLint)
 [MIT](LICENSE).
 
 **Third-party components:** the OpenH264 codec (Cisco's official prebuilt binary)
-is not distributed with the jar. On first use of software encoding, the game
-instance downloads it at runtime from Cisco's official source, verifies it against
-a SHA-256 allowlist, and only then loads it — see the
+is not distributed with the jar, and the mod never downloads it at runtime. When
+software encoding is needed, download it from Cisco's official source and import it
+in the web UI (Settings → Encoder backend: Software, Codec: H.264 or Auto resolving to
+H.264 → OpenH264 encoding library under Codec), then restart the game (or
+`/vistrel stop` and `/vistrel start`) — see the
 [Binary License](https://www.openh264.org/BINARY_LICENSE.txt).
 
 > NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR

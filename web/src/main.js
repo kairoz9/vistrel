@@ -16,8 +16,8 @@ window.addEventListener("DOMContentLoaded", () => {
     let recordingController = null;
     let inputController = null;
 
-    // 协商被永久拒绝时，仅本次重试临时使用自动编码偏好
-    let fallbackToAutoPreferences = false;
+    // 协商被永久拒绝后是否已改用自动偏好重试：置位期间建连临时使用自动偏好，不改设置面板
+    let preferenceRecoveryAttempted = false;
 
     // 建立浏览器侧串流会话：构造只接环境与输入，输出全部走订阅。
     // 串流偏好束每次建连现读：设置面板的变更在下次连接生效
@@ -26,7 +26,7 @@ window.addEventListener("DOMContentLoaded", () => {
         audioElement: ui.audio,
         getPreferences: () => {
             const preferences = ui.streamPreferences;
-            return fallbackToAutoPreferences ? { ...preferences, encoder: "auto", codec: "auto" } : preferences;
+            return preferenceRecoveryAttempted ? { ...preferences, encoder: "auto", codec: "auto" } : preferences;
         },
         getViewport: () => ui.videoViewport(),
     });
@@ -34,15 +34,12 @@ window.addEventListener("DOMContentLoaded", () => {
     ui.bindAuthTokenProvider(() => session.getAuthToken());
 
     // 自定义编码偏好在当前环境不可行时：临时改用自动偏好并重试一次
-    let preferenceRecoveryAttempted = false;
     const resetPreferenceRecovery = () => {
         preferenceRecoveryAttempted = false;
-        fallbackToAutoPreferences = false;
     };
     const handlePreferenceRejected = (message) => {
         if (!preferenceRecoveryAttempted && ui.hasCustomEncodingPreferences()) {
             preferenceRecoveryAttempted = true;
-            fallbackToAutoPreferences = true;
             ui.showToast(`所选编码配置当前不可用，已临时改用自动配置重试：${message}`);
             session.start(currentPassword);
             return;

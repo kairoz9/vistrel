@@ -5,6 +5,11 @@ import com.google.gson.JsonObject;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
@@ -12,7 +17,7 @@ import kairo.vistrel.streaming.natives.OpenH264Loader;
 import kairo.vistrel.streaming.signaling.AccessTokens;
 
 /**
- * OpenH264 软件编码库的管理 HTTP 端点：状态查询与用户导入安装
+ * OpenH264 软件编码库的管理 HTTP 端点：状态查询与文件导入安装
  *
  * <p>
  * 与 WS 认证共用一套鉴权：两个端点都要求 {@code Authorization: Bearer <token>}，
@@ -40,8 +45,18 @@ public final class OpenH264HttpEndpoint {
 
     private static final Gson GSON = new Gson();
     private static final String BEARER_PREFIX = "Bearer ";
+    /**
+     * 库操作的串行执行器：哈希与落盘是阻塞 I/O，绝不占用信令事件循环；
+     * 单线程让状态查询与安装互不交错，守护线程不阻止 JVM 退出
+     */
+    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "vistrel-openh264-http");
+        thread.setDaemon(true);
+        return thread;
+    });
     private final AccessTokens tokens;
     private final Library library;
+    private final Executor executor;
 
     /**
      * 以系统 OpenH264 安装器构造端点
@@ -59,12 +74,17 @@ public final class OpenH264HttpEndpoint {
             public OpenH264Loader.InstallResult install(byte[] data) {
                 return OpenH264Loader.install(data);
             }
-        });
+        }, WORKER);
     }
 
     OpenH264HttpEndpoint(AccessTokens tokens, Library library) {
+        this(tokens, library, Runnable::run);
+    }
+
+    OpenH264HttpEndpoint(AccessTokens tokens, Library library, Executor executor) {
         this.tokens = Objects.requireNonNull(tokens, "tokens");
         this.library = Objects.requireNonNull(library, "library");
+        this.executor = Objects.requireNonNull(executor, "executor");
     }
 
     /**
@@ -74,16 +94,19 @@ public final class OpenH264HttpEndpoint {
      */
     public List<HttpRoute> routes() {
         return List.of(
-                HttpRoute.get(STATUS_PATH, this::handleStatus),
-                HttpRoute.post(INSTALL_PATH, this::handleInstall)
+                HttpRoute.getAsync(STATUS_PATH, this::handleStatus),
+                HttpRoute.postAsync(INSTALL_PATH, this::handleInstall)
         );
     }
 
-    private HttpResponse handleStatus(HttpRequest request) {
+    private CompletionStage<HttpResponse> handleStatus(HttpRequest request) {
         if (!authorized(request)) {
-            return unauthorized();
+            return completed(unauthorized());
         }
-        OpenH264Loader.Status status = library.status();
+        return CompletableFuture.supplyAsync(() -> statusResponse(library.status()), executor);
+    }
+
+    private static HttpResponse statusResponse(OpenH264Loader.Status status) {
         JsonObject body = new JsonObject();
         body.addProperty("ok", true);
         body.addProperty("installed", status.installed());
@@ -96,15 +119,18 @@ public final class OpenH264HttpEndpoint {
         return json(200, "OK", body);
     }
 
-    private HttpResponse handleInstall(HttpRequest request) {
+    private CompletionStage<HttpResponse> handleInstall(HttpRequest request) {
         if (!authorized(request)) {
-            return unauthorized();
+            return completed(unauthorized());
         }
         byte[] data = request.body();
         if (data.length == 0) {
-            return error(400, "Bad Request", "empty_body", "请求体为空");
+            return completed(error(400, "Bad Request", "empty_body", "请求体为空"));
         }
-        OpenH264Loader.InstallResult result = library.install(data);
+        return CompletableFuture.supplyAsync(() -> installResponse(library.install(data)), executor);
+    }
+
+    private HttpResponse installResponse(OpenH264Loader.InstallResult result) {
         return switch (result.status()) {
             case INSTALLED -> {
                 JsonObject body = new JsonObject();
@@ -117,6 +143,10 @@ public final class OpenH264HttpEndpoint {
             case UNSUPPORTED_PLATFORM -> error(422, "Unprocessable Entity", "unsupported_platform", result.message());
             case IO_ERROR -> error(500, "Internal Server Error", "io_error", result.message());
         };
+    }
+
+    private static CompletionStage<HttpResponse> completed(HttpResponse response) {
+        return CompletableFuture.completedFuture(response);
     }
 
     private boolean authorized(HttpRequest request) {

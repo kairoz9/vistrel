@@ -186,9 +186,9 @@ export function parseCodecToken(codec) {
 }
 
 /**
- * 自动 codec 解析：按服务端优先级 AV1 → H.265 → H.264 取首个后端支持且浏览器可解码者
+ * 自动 codec 解析：按服务端优先级 AV1 → H.265 → H.264 取首个可用者
  *
- * 与服务端 resolve_codec 的 auto 语义一致：H.264 恒可行并作兜底，
+ * 与服务端 resolve_codec 的 auto 语义一致：H.264 恒可行并作兜底，不要求出现在后端清单中；
  * 其他 codec 必须同时出现在后端能力清单与浏览器解码集合内。
  *
  * @param {string[]|null|undefined} supportedCodecs 编码后端支持的 codec 清单

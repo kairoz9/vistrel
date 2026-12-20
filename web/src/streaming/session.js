@@ -356,7 +356,7 @@ export class StreamingSession {
                     this.emit(SESSION_EVENTS.REJECTED, { message });
                     return;
                 }
-                // 拒绝原因必须上屏，否则用户只看到断线而不知原因
+                // 拒绝原因必须上屏，否则远程玩家只看到断线而不知原因
                 this.emit(SESSION_EVENTS.ERROR, message);
                 // 可恢复：转 DISCONNECTED，关闭信令连接走 onclose 的 3 秒重连闭环
                 this.setStatus(ConnectStatus.DISCONNECTED);
