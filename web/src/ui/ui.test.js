@@ -13,6 +13,29 @@ describe("编码偏好选择", () => {
         ui.encoderPref = "software";
         expect(ui.hasCustomEncodingPreferences()).toBe(true);
     });
+
+    /** 能力清单裁剪（后端被移除或协商被拒后的临时自动重试）只影响显示，不碰持久化偏好 */
+    it("不在清单内的已存偏好只回退显示自动，不被改写", () => {
+        const ui = Object.create(UIManager.prototype);
+        ui.encoderOptions = [{ kind: "nvenc", codecs: ["H264"] }];
+        ui.encoderPref = "software";
+        ui.codecPref = "h265";
+        ui.encoderSelect = document.createElement("select");
+        ui.codecSelect = document.createElement("select");
+
+        ui.renderEncoderOptions();
+        ui.renderCodecOptions();
+
+        expect(ui.encoderPref).toBe("software");
+        expect(ui.codecPref).toBe("h265");
+        expect(ui.encoderSelect.value).toBe("auto");
+        expect(ui.codecSelect.value).toBe("auto");
+
+        // 后端重新出现后，原偏好立即恢复为选中值
+        ui.encoderOptions = [{ kind: "software", codecs: ["H264"] }];
+        ui.renderEncoderOptions();
+        expect(ui.encoderSelect.value).toBe("software");
+    });
 });
 
 describe("downloadFile", () => {

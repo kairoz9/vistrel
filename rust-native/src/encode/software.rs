@@ -44,16 +44,27 @@ pub fn is_enabled() -> bool {
     SOFTWARE_ENABLED.load(Ordering::SeqCst)
 }
 
+/// 库路径是否已注入（`init_library` 成功过）
+pub fn is_library_available() -> bool {
+    OPENH264_LIB_PATH.get().is_some()
+}
+
 /// 注入库路径；重复注入幂等。`.bz2` 先解压并白名单校验，失败删除产物且不注入。
-pub fn init_library(path: &str) {
+///
+/// 返回本次调用后库路径是否可用：安装成功（含此前已注入）为 `true`，失败或空路径为 `false`。
+pub fn init_library(path: &str) -> bool {
     if path.is_empty() {
-        return;
+        return false;
     }
     match install(path) {
         Ok(final_path) => {
             let _ = OPENH264_LIB_PATH.set(final_path);
+            true
         }
-        Err(e) => log::error!("openh264 库安装失败，软件编码不可用: {e}"),
+        Err(e) => {
+            log::error!("openh264 库安装失败，软件编码不可用: {e}");
+            false
+        }
     }
 }
 

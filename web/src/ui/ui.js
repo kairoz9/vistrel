@@ -533,7 +533,10 @@ export class UIManager {
     }
 
     /**
-     * 协商回执的能力清单 → 选择器可选值，随后启用；陈旧偏好不在清单内时重置为自动
+     * 协商回执的能力清单 → 选择器可选值，随后启用
+     *
+     * <p>已存偏好不在清单内时只在界面上回退显示「自动」，不改写偏好本身：偏好是用户的
+     * 持久化选择，一次能力裁剪（或协商被拒后的临时自动重试）不应把它抹掉。
      *
      * @param {Array<{kind: string, codecs: string[]}>} backends answer 携带的能力清单
      */
@@ -555,14 +558,8 @@ export class UIManager {
         for (const backend of this.encoderOptions ?? []) {
             options.push({ value: backend.kind, label: backendLabel(backend.kind) });
         }
-        // 陈旧偏好只在拿到真实清单后校验：回执未到时保持持久化值不动
-        if (
-            this.encoderOptions &&
-            this.encoderPref !== "auto" &&
-            !this.encoderOptions.some((b) => b.kind === this.encoderPref)
-        ) {
-            this.encoderPref = "auto";
-        }
+        // 陈旧偏好只在拿到真实清单后校验：回执未到时保持持久化值不动；
+        // 不在清单内只回退显示值（fillSelect 落回自动），不写回 encoderPref
         this.fillSelect(this.encoderSelect, options, this.encoderPref, !this.encoderOptions);
     }
 
@@ -580,9 +577,7 @@ export class UIManager {
             seen.add(token);
             options.push({ value: token, label: codecLabel(token) });
         }
-        if (this.encoderOptions && this.codecPref !== "auto" && !seen.has(this.codecPref)) {
-            this.codecPref = "auto";
-        }
+        // 同 renderEncoderOptions：不可用只影响显示，不改写持久化偏好
         this.fillSelect(this.codecSelect, options, this.codecPref, !this.encoderOptions);
     }
 

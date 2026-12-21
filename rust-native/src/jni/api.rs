@@ -34,16 +34,20 @@ const _: jni::NativeMethod = native_method! {
     java_type = "kairo.vistrel.streaming.natives.NativeBridge",
     export = "Java_kairo_vistrel_streaming_natives_NativeBridge_startEngine",
     error_policy = LogErrorAndDefault,
-    static fn start_engine(openh264_lib: JString, udp_bind: JString, software_enabled: jboolean) -> void,
+    static fn start_engine(openh264_lib: JString, udp_bind: JString, software_enabled: jboolean) -> jboolean,
 };
 
+/// 启动媒体引擎
+///
+/// 返回本次启动 OpenH264 库是否可用（配置启用且路径注入成功）：Java 侧据此刷新
+/// 「已加载」状态，避免在库实际不可用时仍报告就绪并收起导入入口。
 fn start_engine<'caller>(
     env: &mut Env<'caller>,
     class: JClass<'caller>,
     openh264_lib: JString<'caller>,
     udp_bind: JString<'caller>,
     software_enabled: jboolean,
-) -> jni::errors::Result<()> {
+) -> jni::errors::Result<jboolean> {
     let state = get_global();
     if state.is_running.load(Ordering::SeqCst) {
         // 引擎仍存活说明 Java 侧拆除未先行落地：拒绝重复启动并让 Java 走失败清理。
@@ -53,7 +57,7 @@ fn start_engine<'caller>(
             jni::jni_str!("java/lang/IllegalArgumentException"),
             jni::jni_str!("startEngine: 引擎未拆除，拒绝重复启动"),
         )?;
-        return Ok(());
+        return Ok(false);
     }
 
     // 缺失即失败：`bindAddress:port` 必须由 Java 提供。回退通配临时端口会让媒体面在
@@ -68,7 +72,7 @@ fn start_engine<'caller>(
             jni::jni_str!("java/lang/IllegalArgumentException"),
             jni::jni_str!("startEngine 缺少 UDP 绑定地址：Java 侧需传入 bindAddress:port"),
         )?;
-        return Ok(());
+        return Ok(false);
     };
 
     // 输入环随会话生灭（会话器官，非全局状态）：旧会话的环连同残留事件一起
@@ -93,7 +97,7 @@ fn start_engine<'caller>(
     if software_enabled && openh264_path.is_empty() {
         log::warn!("startEngine 未携带 openh264 库路径，软件编码不可用");
     }
-    encode::software::init_library(&openh264_path);
+    let openh264_ready = encode::software::init_library(&openh264_path);
 
     callback::init(env, &class);
 
@@ -119,7 +123,8 @@ fn start_engine<'caller>(
 
     state.streaming_engine.store(Some(Arc::clone(&engine)));
 
-    Ok(())
+    // 配置禁用时即使路径注入成功也不报告就绪：loaded 的语义是「本次启动可用的软编库」
+    Ok(software_enabled && openh264_ready)
 }
 
 const _: jni::NativeMethod = native_method! {

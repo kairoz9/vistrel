@@ -63,11 +63,43 @@ pub struct EncodePreferences {
 }
 
 /// 控制面失败到失败信封的映射：编码器不可用与显存直通故障是永久拒绝，其余按瞬时处理
-fn reply_from_control(status: ControlStatus) -> Reply {
+fn reply_from_control(status: ControlStatus, preferred: Option<EncodeBackendKind>) -> Reply {
     match status {
-        ControlStatus::EncoderUnavailable => Reply::fatal("本机无可用硬件编码器"),
+        ControlStatus::EncoderUnavailable => Reply::fatal(encoder_unavailable_reason(preferred)),
         ControlStatus::VramFault => Reply::fatal("显存直通故障"),
         other => Reply::retry(format!("编码器未能在会话建立前就绪: {other:?}")),
+    }
+}
+
+/// 编码器不可用的具体原因
+///
+/// 同一个码位覆盖多种成因：调用方的恢复策略相同，但给远程玩家的文案必须区分，
+/// 否则缺库会被误报成显卡不可用。
+fn encoder_unavailable_reason(preferred: Option<EncodeBackendKind>) -> String {
+    encoder_unavailable_reason_with(
+        preferred,
+        crate::encode::software::is_enabled(),
+        crate::encode::software::is_library_available(),
+    )
+}
+
+fn encoder_unavailable_reason_with(
+    preferred: Option<EncodeBackendKind>,
+    software_enabled: bool,
+    software_ready: bool,
+) -> String {
+    match preferred {
+        Some(EncodeBackendKind::Software) if software_ready => {
+            "软件编码器创建失败（OpenH264 库已加载）".to_string()
+        }
+        Some(EncodeBackendKind::Software) => {
+            "软件编码不可用：OpenH264 库未安装或加载失败".to_string()
+        }
+        Some(kind) => format!("指定的编码后端 {kind:?} 不可用"),
+        None if software_enabled && !software_ready => {
+            "本机无可用硬件编码器，软件编码也不可用（OpenH264 库未安装）".to_string()
+        }
+        None => "本机无可用硬件编码器".to_string(),
     }
 }
 
@@ -242,7 +274,7 @@ impl StreamingEngine {
             .video
             .prepare_encoder(request, codec, preferred)
             .await
-            .map_err(reply_from_control)?;
+            .map_err(|status| reply_from_control(status, preferred))?;
         if let Some(kind) = preferred
             && backend != kind
         {
@@ -989,6 +1021,41 @@ mod tests {
         assert_eq!(
             prepare_count, 1,
             "每次会话建立必须恰好派发一条 PrepareEncoder"
+        );
+    }
+
+    /// 编码器不可用的文案必须区分「无硬编」与「软编库缺失」
+    #[test]
+    fn test_encoder_unavailable_reason_distinguishes_missing_openh264() {
+        let auto_missing = encoder_unavailable_reason_with(None, true, false);
+        assert!(
+            auto_missing.contains("OpenH264"),
+            "软编启用但缺库时必须点名 OpenH264: {auto_missing}"
+        );
+        assert_eq!(
+            encoder_unavailable_reason_with(None, false, false),
+            "本机无可用硬件编码器",
+            "软编禁用时不得声称软件编码也不可用"
+        );
+
+        let explicit_missing =
+            encoder_unavailable_reason_with(Some(EncodeBackendKind::Software), true, false);
+        assert!(explicit_missing.contains("OpenH264"));
+        assert!(
+            !explicit_missing.contains("硬件"),
+            "指定软编时不应把责任推给硬件: {explicit_missing}"
+        );
+        let explicit_loaded =
+            encoder_unavailable_reason_with(Some(EncodeBackendKind::Software), true, true);
+        assert!(
+            explicit_loaded.contains("创建失败"),
+            "库已加载时失败另有含义: {explicit_loaded}"
+        );
+
+        let hardware = encoder_unavailable_reason_with(Some(EncodeBackendKind::Nvenc), true, false);
+        assert!(
+            hardware.contains("Nvenc"),
+            "指定硬件后端失败应点名该后端: {hardware}"
         );
     }
 }

@@ -159,8 +159,14 @@ public class NativeBridge {
      *                               缺失或空白抛 {@link IllegalArgumentException}
      * @param softwareEncoderEnabled 配置项 {@code softwareEncoder}：false 时能力清单与协商候选
      *                               不包含软件编码后端
+     * @return 本次启动 OpenH264 库是否可用（配置启用且路径注入成功）；调用方据此刷新
+     *         {@link OpenH264Loader} 的加载状态
      */
-    public static native void startEngine(String openh264LibPath, String udpBindAddress, boolean softwareEncoderEnabled);
+    public static native boolean startEngine(
+            String openh264LibPath,
+            String udpBindAddress,
+            boolean softwareEncoderEnabled
+    );
 
     /**
      * 平滑停止 Rust Native 引擎

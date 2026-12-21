@@ -129,7 +129,8 @@ public final class OpenH264Loader {
     ) {}
 
     /**
-     * 本次引擎启动时是否成功注入库路径；{@link #ensureLibrary()} 每次启动都会刷新
+     * 本次引擎启动时是否成功注入库路径：{@link #ensureLibrary()} 复位，
+     * {@link #confirmLoaded(boolean)} 按 Native 启动回执刷新
      */
     private static volatile boolean loadedAtStart = false;
 
@@ -139,29 +140,36 @@ public final class OpenH264Loader {
     /**
      * 引擎启动前定位 OpenH264 库；不发起任何网络请求
      *
+     * <p>
+     * 只复位加载状态并解析路径，不置位：真正是否加载成功由 Rust 侧解压/二次校验决定，
+     * 必须等 {@link #confirmLoaded(boolean)} 收到启动回执。
+     *
      * @return 可传给 Rust {@code startEngine} 的路径（解压后库文件或官方归档）；禁用或未安装时返回空串，
      *         由 Rust 侧按软编不可用降级，硬件编码路径不受影响
      */
     public static String ensureLibrary() {
+        loadedAtStart = false;
         PlatformSpec spec = currentSpec();
         if (spec == null) {
-            loadedAtStart = false;
             Constants.LOG.warn("当前平台不受支持，软件编码不可用");
             return "";
         }
         if (!VistrelConfig.current().softwareEncoder()) {
-            loadedAtStart = false;
             Constants.LOG.info("softwareEncoder=false，跳过 OpenH264 加载，软件编码禁用");
             return "";
         }
         Path cacheDir = cacheDir();
         String path = resolveLibraryPath(cacheDir, spec);
-        if (path == null) {
-            loadedAtStart = false;
-            return "";
-        }
-        loadedAtStart = true;
-        return path;
+        return path != null ? path : "";
+    }
+
+    /**
+     * 引擎启动回执：Rust 已确认库路径是否注入成功，刷新本次启动的加载状态
+     *
+     * @param loaded {@code startEngine} 的返回值；启动抛异常时不应调用，状态保持未加载
+     */
+    public static void confirmLoaded(boolean loaded) {
+        loadedAtStart = loaded;
     }
 
     /**

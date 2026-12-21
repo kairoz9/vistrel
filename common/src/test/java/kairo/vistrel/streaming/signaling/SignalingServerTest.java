@@ -616,6 +616,24 @@ class SignalingServerTest {
         resp.release();
     }
 
+    /**
+     * 头部已到但正文长期不来：必须按等待上限主动断开，不能一直占住连接槽
+     */
+    @Test
+    void testHttpBodyWaitTimesOutAndClosesConnection() {
+        SignalingServer server = newRouteServer(List.of());
+        EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
+        ch.writeInbound(Unpooled.wrappedBuffer(("POST /api/probe HTTP/1.1\r\nHost: embedded\r\nContent-Length: 10\r\n"
+                + "\r\nabc")
+            .getBytes(StandardCharsets.ISO_8859_1)
+        ));
+        Assertions.assertTrue(ch.isActive(), "正文未到齐时连接保持等待");
+        ch.advanceTimeBy(15, TimeUnit.SECONDS);
+        ch.runScheduledPendingTasks();
+        Assertions.assertFalse(ch.isActive(), "等待正文超过上限必须断开");
+        ch.finishAndReleaseAll();
+    }
+
     @Test
     void testWebSocketFragmentationAndDefensiveJson() throws Exception {
         RecordingDelegate rec = new RecordingDelegate();

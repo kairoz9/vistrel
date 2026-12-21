@@ -207,27 +207,34 @@ export class StreamingSession {
         this.currentPassword = password;
         this.clearReconnectTimer();
 
-        closeQuietly(this.ws);
+        // 先摘旧引用再关闭：旧连接的 onclose 迟到时必须因归属不符被忽略
+        const previousWs = this.ws;
         this.ws = null;
+        closeQuietly(previousWs);
         this.cleanupPeer();
 
         this.setStatus(ConnectStatus.CONNECTING);
 
         const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
-        this.ws = new WebSocket(`${wsProtocol}//${location.host}/ws`);
+        const ws = new WebSocket(`${wsProtocol}//${location.host}/ws`);
+        this.ws = ws;
 
-        // WS 就绪后才构造 PC 并生成 Offer：所有发送点天然晚于连接建立，无跨事件竞态
-        this.ws.onopen = () => {
+        // 事件归属守卫：每次 start 都换新 socket，旧 socket 迟到的 onopen/onmessage/onclose
+        // 不得触碰新会话（否则会拆掉新连接、清掉新令牌并重新排入 3 秒重连）
+        ws.onopen = () => {
+            if (this.ws !== ws) return;
             // 此刻尚未认证（认证随 offer 完成），settings 会被服务端忽略——
             // bpp 与视口由 offer 原样携带，连接建立即生效，无需单独同步
             this.createPeerConnection();
         };
 
-        this.ws.onmessage = async (event) => {
+        ws.onmessage = async (event) => {
+            if (this.ws !== ws) return;
             await this.handleSignalingMessage(event.data);
         };
 
-        this.ws.onclose = (event) => {
+        ws.onclose = (event) => {
+            if (this.ws !== ws) return;
             this.authToken = null;
             if (this.isKicked || this.isAuthFailed || this.isFatal) return;
             this.setStatus(ConnectStatus.CLOSED);
@@ -245,7 +252,8 @@ export class StreamingSession {
             }, 3000);
         };
 
-        this.ws.onerror = (err) => {
+        ws.onerror = (err) => {
+            if (this.ws !== ws) return;
             console.error("Vistrel: WebSocket Error:", err);
         };
     }
@@ -336,8 +344,9 @@ export class StreamingSession {
                 this.authToken = null;
                 this.clearReconnectTimer();
                 this.cleanupPeer();
-                closeQuietly(this.ws);
+                const ws = this.ws;
                 this.ws = null;
+                closeQuietly(ws);
                 this.setAuth({ ok: false, message: msg.message || "密码错误，请重新输入" });
             } else if (msg.type === WS_IN.ERROR) {
                 const message = msg.message || "unknown";
@@ -350,8 +359,9 @@ export class StreamingSession {
                     this.clearReconnectTimer();
                     this.setStatus(ConnectStatus.REJECTED);
                     this.cleanupPeer();
-                    closeQuietly(this.ws);
+                    const ws = this.ws;
                     this.ws = null;
+                    closeQuietly(ws);
                     this.emit(SESSION_EVENTS.ERROR, message);
                     this.emit(SESSION_EVENTS.REJECTED, { message });
                     return;
@@ -403,16 +413,17 @@ export class StreamingSession {
         if (sharedCertificate) {
             config.certificates = [sharedCertificate];
         }
-        this.pc = new RTCPeerConnection(config);
+        const pc = new RTCPeerConnection(config);
+        this.pc = pc;
 
         // codec 偏好随 offer 具名字段上行；SDP 载荷序只承载浏览器解码可行性（默认全量提供）
-        this.pc.addTransceiver("video", { direction: "recvonly" });
+        pc.addTransceiver("video", { direction: "recvonly" });
 
-        this.pc.addTransceiver("audio", { direction: "recvonly" });
+        pc.addTransceiver("audio", { direction: "recvonly" });
 
-        this.pc.onconnectionstatechange = () => {
-            if (this.isKicked || this.isAuthFailed || !this.pc) return;
-            const state = this.pc.connectionState;
+        pc.onconnectionstatechange = () => {
+            if (this.pc !== pc || this.isKicked || this.isAuthFailed) return;
+            const state = pc.connectionState;
             console.log("Vistrel: PeerConnection state:", state);
             if (state === "connected") {
                 this.setStatus(ConnectStatus.CONNECTED);
@@ -429,7 +440,7 @@ export class StreamingSession {
         };
 
         // 数据通道: 键盘鼠标输入
-        this.dataChannel = this.pc.createDataChannel("input", {
+        this.dataChannel = pc.createDataChannel("input", {
             ordered: false,
             maxRetransmits: 0,
         });
@@ -437,7 +448,8 @@ export class StreamingSession {
         this.dataChannel.onopen = () => console.log("Vistrel: Input DataChannel open");
 
         // 媒体轨道接收：分离音视频渲染管道
-        this.pc.ontrack = (event) => {
+        pc.ontrack = (event) => {
+            if (this.pc !== pc) return;
             console.log("Vistrel: Received remote track:", event.track.kind, event.track);
             if (event.track.kind === "video") {
                 this.videoTrack = event.track;
@@ -470,7 +482,8 @@ export class StreamingSession {
             }
         };
 
-        this.pc.onicecandidate = (event) => {
+        pc.onicecandidate = (event) => {
+            if (this.pc !== pc) return;
             if (event.candidate && this.ws && this.ws.readyState === WebSocket.OPEN) {
                 this.ws.send(
                     JSON.stringify({
@@ -481,12 +494,13 @@ export class StreamingSession {
             }
         };
 
-        this.pc
-            .createOffer()
+        pc.createOffer()
             .then((offer) => {
-                return this.pc.setLocalDescription(offer);
+                if (this.pc !== pc) return null;
+                return pc.setLocalDescription(offer);
             })
             .then(() => {
+                if (this.pc !== pc) return;
                 this.trySendOffer();
                 this.startStatsPolling();
             })

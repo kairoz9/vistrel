@@ -99,11 +99,13 @@ public final class NativeSessionServer implements SessionServer {
             NativeBridge.setLocalIceCandidateSink(signalingServer::sendToActiveClient);
             // 软编库只读本地已安装文件（经网页设置导入），不发起网络下载
             // 媒体面与信令共用监听地址与端口号：固定端口，防火墙一条 TCP+UDP 规则就能放行
-            NativeBridge.startEngine(
+            boolean openh264Loaded = NativeBridge.startEngine(
                     OpenH264Loader.ensureLibrary(),
                     mediaBindAddress(address, port),
                     VistrelConfig.current().softwareEncoder()
             );
+            // 以 Native 回执为准：解压/二次校验失败时状态接口必须如实报告未加载
+            OpenH264Loader.confirmLoaded(openh264Loaded);
             signalingServer.start(address, port, currentPassword);
             running = true;
         } catch (Throwable t) {

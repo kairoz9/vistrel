@@ -5,6 +5,7 @@ import { ConnectStatus, StreamingSession } from "./session.js";
 
 class FakeWebSocket {
     static OPEN = 1;
+    static CLOSED = 3;
     static instances = [];
 
     constructor(url) {
@@ -21,6 +22,9 @@ class FakeWebSocket {
 
     close() {
         this.closeCalls++;
+        this.readyState = FakeWebSocket.CLOSED;
+        // 真实浏览器关闭事件作为后续任务异步送达：迟到事件必须被会话的归属守卫忽略
+        setTimeout(() => this.onclose?.({ code: 1000 }), 0);
     }
 }
 
@@ -382,6 +386,39 @@ describe("信令下行分流", () => {
         expect(ws.closeCalls).toBe(1);
         expect(FakeWebSocket.instances).toHaveLength(2);
         expect(session.isFatal).toBe(false);
+    });
+
+    it("自动重试建新连接后，旧连接迟到的 onclose 不拆新会话也不重启重连循环", async () => {
+        const { session } = makeSession();
+        const statuses = [];
+        session.on("status", (status) => statuses.push(status));
+        session.on("rejected", () => session.start("pw"));
+        session.start("");
+        const oldWs = session.ws;
+        oldWs.readyState = FakeWebSocket.OPEN;
+        await session.handleSignalingMessage(JSON.stringify({ type: "auth_ok", token: "tok-old" }));
+        await session.handleSignalingMessage(
+            JSON.stringify({
+                type: "error",
+                message: "指定的编码后端不在本机能力清单内",
+                retryable: false,
+            }),
+        );
+        const newWs = session.ws;
+        expect(FakeWebSocket.instances).toHaveLength(2);
+        expect(newWs).not.toBe(oldWs);
+        await session.handleSignalingMessage(JSON.stringify({ type: "auth_ok", token: "tok-new" }));
+
+        // 旧连接关闭事件在重试连接建立后送达（含 FakeWebSocket.close 的微任务投递）
+        oldWs.onclose({ code: 1006 });
+        await flushMicrotasks();
+        await vi.advanceTimersByTimeAsync(10_000);
+
+        expect(FakeWebSocket.instances).toHaveLength(2);
+        expect(session.ws).toBe(newWs);
+        expect(session.getAuthToken()).toBe("tok-new");
+        expect(newWs.closeCalls).toBe(0);
+        expect(statuses.at(-1)).toBe(ConnectStatus.CONNECTING);
     });
 
     it("控制通道动作转 action 事件", async () => {
