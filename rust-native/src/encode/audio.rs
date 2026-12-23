@@ -1,7 +1,7 @@
 //! OpenAL 48kHz 立体声 PCM 到 Opus 编码引擎
 //!
 //! 负责接收游戏侧音频采集投递的 48kHz Stereo 16-bit PCM (960 采样/通道，20ms)，
-//! 采用 Opus Application::Audio 模式进行全频带高保真编码，并输出压缩后的音频 RTP Payload 数据。
+//! 采用 Opus Application::LowDelay 模式进行全频带编码，并输出压缩后的音频 RTP Payload 数据。
 
 use opus::{Application, Bitrate, Channels, Encoder, Error as OpusError};
 

@@ -162,31 +162,6 @@ impl VideoEncoder {
         kind: EncodeBackendKind,
         stage: Option<Arc<StageCell>>,
     ) -> Result<(Self, Vec<HostBlock>), String> {
-        Self::build(profile, codec, kind, stage)
-    }
-
-    /// 测试用：绕过探测与全局后端发布，直接用给定后端装配门面
-    #[cfg(test)]
-    pub(crate) fn from_backend(
-        profile: StreamingProfile,
-        codec: VideoCodec,
-        backend: Box<dyn VideoEncodeBackend>,
-    ) -> Self {
-        Self {
-            backend,
-            frame_counter: 0,
-            force_keyframe: true,
-            profile,
-            codec,
-        }
-    }
-
-    fn build(
-        profile: StreamingProfile,
-        codec: VideoCodec,
-        kind: EncodeBackendKind,
-        stage: Option<Arc<StageCell>>,
-    ) -> Result<(Self, Vec<HostBlock>), String> {
         // 硬件后端在自己的设备/上下文上分配帧块并随构造一并交回（失败即整体构造失败）；
         // 软编吃堆块，走的是同一个池——帧只有一条路，按内存域区分而已
         let (backend, blocks): (Box<dyn VideoEncodeBackend>, Vec<HostBlock>) = match kind {
@@ -217,6 +192,22 @@ impl VideoEncoder {
             },
             blocks,
         ))
+    }
+
+    /// 测试用：绕过探测与全局后端发布，直接用给定后端装配门面
+    #[cfg(test)]
+    pub(crate) fn from_backend(
+        profile: StreamingProfile,
+        codec: VideoCodec,
+        backend: Box<dyn VideoEncodeBackend>,
+    ) -> Self {
+        Self {
+            backend,
+            frame_counter: 0,
+            force_keyframe: true,
+            profile,
+            codec,
+        }
     }
 
     /// 编码输出 NALU 数据流与真实关键帧标记
