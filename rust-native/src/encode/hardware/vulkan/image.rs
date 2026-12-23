@@ -420,19 +420,13 @@ impl Nv12Image {
         uv: vk::Image,
     ) {
         let extent = self.coded_extent;
-        let plane_layers = |aspect: vk::ImageAspectFlags| vk::ImageSubresourceLayers {
-            aspect_mask: aspect,
-            mip_level: 0,
-            base_array_layer: 0,
-            layer_count: 1,
-        };
-        let color_layers = plane_layers(vk::ImageAspectFlags::COLOR);
+        let color_layers = subresource_layers(vk::ImageAspectFlags::COLOR);
 
         // 平面 0（Y）全分辨率，平面 1（UV）半分辨率——多平面图的 extent 按各自平面的
         // texel 计，不是按整图计
         let y_copy = vk::ImageCopy::default()
             .src_subresource(color_layers)
-            .dst_subresource(plane_layers(vk::ImageAspectFlags::PLANE_0))
+            .dst_subresource(subresource_layers(vk::ImageAspectFlags::PLANE_0))
             .extent(vk::Extent3D {
                 width: extent.width,
                 height: extent.height,
@@ -440,7 +434,7 @@ impl Nv12Image {
             });
         let uv_copy = vk::ImageCopy::default()
             .src_subresource(color_layers)
-            .dst_subresource(plane_layers(vk::ImageAspectFlags::PLANE_1))
+            .dst_subresource(subresource_layers(vk::ImageAspectFlags::PLANE_1))
             .extent(vk::Extent3D {
                 width: extent.width / 2,
                 height: extent.height / 2,
@@ -693,6 +687,16 @@ impl DpbImages {
 
 // 不需要自定义 Drop：图像与显存由 `OwnedImage` 归还，它在析构前会 `device_wait_idle`。
 
+/// 单层、单 mip 的图像子资源视图：整帧路径只搬一个数组层
+fn subresource_layers(aspect: vk::ImageAspectFlags) -> vk::ImageSubresourceLayers {
+    vk::ImageSubresourceLayers {
+        aspect_mask: aspect,
+        mip_level: 0,
+        base_array_layer: 0,
+        layer_count: 1,
+    }
+}
+
 /// NV12 整帧字节数（编码尺寸）
 fn frame_bytes(extent: vk::Extent2D) -> usize {
     nv12_len(extent.width as usize, extent.height as usize)
@@ -708,16 +712,10 @@ fn frame_bytes(extent: vk::Extent2D) -> usize {
 /// 缓冲区布局与 NV12 的内存布局一致：Y 平面整块（`w*h`）后接交错 UV（`w*h/2`）。
 fn plane_copy_regions(extent: vk::Extent2D) -> [vk::BufferImageCopy; 2] {
     let y_bytes = u64::from(extent.width) * u64::from(extent.height);
-    let layers = |aspect: vk::ImageAspectFlags| vk::ImageSubresourceLayers {
-        aspect_mask: aspect,
-        mip_level: 0,
-        base_array_layer: 0,
-        layer_count: 1,
-    };
     [
         vk::BufferImageCopy::default()
             .buffer_offset(0)
-            .image_subresource(layers(vk::ImageAspectFlags::PLANE_0))
+            .image_subresource(subresource_layers(vk::ImageAspectFlags::PLANE_0))
             .image_extent(vk::Extent3D {
                 width: extent.width,
                 height: extent.height,
@@ -726,7 +724,7 @@ fn plane_copy_regions(extent: vk::Extent2D) -> [vk::BufferImageCopy; 2] {
         vk::BufferImageCopy::default()
             // 平面 1 的元素大小是 2 字节（R8G8），偏移必须按它对齐；`w*h` 对偶数宽高恒成立
             .buffer_offset(y_bytes)
-            .image_subresource(layers(vk::ImageAspectFlags::PLANE_1))
+            .image_subresource(subresource_layers(vk::ImageAspectFlags::PLANE_1))
             .image_extent(vk::Extent3D {
                 width: extent.width / 2,
                 height: extent.height / 2,

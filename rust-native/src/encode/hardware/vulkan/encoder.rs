@@ -75,21 +75,6 @@ pub(in crate::encode::hardware::vulkan) fn intra_refresh_info<'a>(
 /// 调用方按 IDR 与否决定是否携带参考槽；本实现每帧至多 1 个参考槽 + 1 个 setup 槽，
 /// 栈上定长两格即够，由各 codec 直接把刚构造好的槽位传进来——不必再从 encode_info 的
 /// pNext 链回走一遍
-/// begin 作用域要声明的槽位
-///
-/// ash 的 `Extends` 只接受连续切片，「数组 + 有效长度」这个表示无法消灭；关进 `slots()`
-/// 之后，调用点不必再各自写一遍 `&scope.0[..scope.1]`。
-pub(in crate::encode::hardware::vulkan) struct Scope<'a> {
-    storage: [vk::VideoReferenceSlotInfoKHR<'a>; 2],
-    len: usize,
-}
-
-impl<'a> Scope<'a> {
-    fn slots(&self) -> &[vk::VideoReferenceSlotInfoKHR<'a>] {
-        &self.storage[..self.len]
-    }
-}
-
 pub(in crate::encode::hardware::vulkan) fn begin_scope<'a>(
     reference: Option<&vk::VideoReferenceSlotInfoKHR<'a>>,
     setup_slot: &vk::VideoReferenceSlotInfoKHR<'a>,
@@ -105,6 +90,21 @@ pub(in crate::encode::hardware::vulkan) fn begin_scope<'a>(
     storage[len] = setup;
     len += 1;
     Scope { storage, len }
+}
+
+/// begin 作用域要声明的槽位
+///
+/// ash 的 `Extends` 只接受连续切片，「数组 + 有效长度」这个表示无法消灭；关进 `slots()`
+/// 之后，调用点不必再各自写一遍 `&scope.0[..scope.1]`。
+pub(in crate::encode::hardware::vulkan) struct Scope<'a> {
+    storage: [vk::VideoReferenceSlotInfoKHR<'a>; 2],
+    len: usize,
+}
+
+impl<'a> Scope<'a> {
+    fn slots(&self) -> &[vk::VideoReferenceSlotInfoKHR<'a>] {
+        &self.storage[..self.len]
+    }
 }
 
 /// 本帧待录制的输入图上传
