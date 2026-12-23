@@ -129,10 +129,10 @@ impl VideoWriter {
         self.admit(pending).await
     }
 
-    /// 丢帧后的统一恢复：重关关键帧门控并（节流地）请求一次 IDR
+    /// 丢帧后的统一恢复：重关关键帧门控并节流地请求一次 IDR
     ///
-    /// 已编码帧被丢即参考链断开，后续 P 帧仍会引用它：既要重新等 IDR，也要主动
-    /// 让编码器产出一个。节流版避免写卡住时逐帧轰炸编码器。
+    /// 已编码帧被丢即参考链断开：既要重新等 IDR，也要主动让编码器产出一个；
+    /// 节流避免写卡住时逐帧轰炸。
     fn recover_after_loss(&self) {
         self.waiting_for_keyframe.store(true, Ordering::Release);
         self.throttle.request_throttled();
