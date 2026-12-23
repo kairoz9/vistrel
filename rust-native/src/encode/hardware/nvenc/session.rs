@@ -428,9 +428,9 @@ impl NvencSession {
 
     /// 登记式输入的单帧编码：映射 → 提交 → 锁定 → 拷出 → 解映射
     ///
-    /// 映射失败只归还码流句柄（没有留下映射）；成功后整段在途由 [`InflightEncode`]
-    /// 扛着，码流句柄按值进出。`spec` 的 pitch 由调用方按输入形态给定（CUDA 数组为 0，
-    /// 主机帧为宽度），像素格式一律以驱动回填为准。
+    /// 映射失败只归还码流句柄；成功后整段在途由 [`InflightEncode`] 扛着。
+    /// `spec` 的 pitch 由调用方按输入形态给定（CUDA 数组为 0，主机帧为宽度），
+    /// 像素格式以驱动回填为准。
     fn encode_mapped(
         &mut self,
         registered: RegisteredResource,
