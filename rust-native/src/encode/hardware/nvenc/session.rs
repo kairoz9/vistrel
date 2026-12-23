@@ -426,10 +426,12 @@ impl NvencSession {
         }
     }
 
-    /// 显存槽位路径：每帧映射外部资源、编码后解映射
+    /// 登记式输入的单帧编码：映射 → 提交 → 锁定 → 拷出 → 解映射
     ///
-    /// 主机帧走 [`Self::encode_host`]——同为登记式输入，但每帧映射时保留行距
-    pub(super) fn encode_from_resource(
+    /// 映射失败只归还码流句柄（没有留下映射）；成功后整段在途由 [`InflightEncode`]
+    /// 扛着，码流句柄按值进出。`spec` 的 pitch 由调用方按输入形态给定（CUDA 数组为 0，
+    /// 主机帧为宽度），像素格式一律以驱动回填为准。
+    fn encode_mapped(
         &mut self,
         registered: RegisteredResource,
         spec: InputSpec,
@@ -464,9 +466,7 @@ impl NvencSession {
             }
         }
         let mapped_ptr = map_params.mappedResource;
-        // CUDA 数组输入不吃行距；映射返回的像素格式以驱动为准
         let spec = InputSpec {
-            pitch: 0,
             buffer_format: map_params.mappedBufferFmt,
             ..spec
         };
@@ -490,6 +490,22 @@ impl NvencSession {
         result
     }
 
+    /// 显存槽位路径：每帧映射外部资源、编码后解映射
+    ///
+    /// 主机帧走 [`Self::encode_host`]——同为登记式输入，但每帧映射时保留行距
+    pub(super) fn encode_from_resource(
+        &mut self,
+        registered: RegisteredResource,
+        spec: InputSpec,
+        force_idr: bool,
+        frame_idx: u64,
+        stage: &StageCell,
+    ) -> Result<(Vec<u8>, bool), String> {
+        // CUDA 数组输入不吃行距
+        let spec = InputSpec { pitch: 0, ..spec };
+        self.encode_mapped(registered, spec, force_idr, frame_idx, stage)
+    }
+
     /// 主机帧（NV12）编码：几何与格式由档位决定
     ///
     /// 池块已按 `CUDADEVICEPTR` 登记（UVA 主机别名，零拷贝）：每帧映射 → 编码 →
@@ -509,51 +525,7 @@ impl NvencSession {
             pitch: self.profile.width(),
             buffer_format: NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12,
         };
-
-        // 先取函数指针与码流句柄：查询失败不取句柄，映射失败只归还句柄，
-        // 不会留下未解映射的资源
-        let map = nvfn!(self.driver, nvEncMapInputResource);
-        let handle = self.take_bitstream()?;
-        // SAFETY: 该结构为 bindgen 生成的 C POD，成员均为整型/指针或 0 值合法的枚举
-        // （BUFFER_FORMAT 的 UNDEFINED），全零位模式合法；version 随后回填
-        let mut map_params: NV_ENC_MAP_INPUT_RESOURCE = unsafe { std::mem::zeroed() };
-        map_params.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
-        map_params.registeredResource = registered.as_raw();
-        #[cfg(test)]
-        {
-            self.benchmark_stages = BackendStageTimings::default();
-        }
-        stage.set(EncodeStage::MapInput);
-        unsafe {
-            // SAFETY: registered 由调用方持有且尚未注销
-            let res = map(self.encoder.as_raw(), &mut map_params);
-            if res != NVENCSTATUS::NV_ENC_SUCCESS || map_params.mappedResource.is_null() {
-                self.recycle_bitstream(handle);
-                return Err(format!("nvEncMapInputResource failed: {res:?}"));
-            }
-        }
-        let mapped_ptr = map_params.mappedResource;
-        let mapped_fmt = map_params.mappedBufferFmt;
-        let spec = InputSpec {
-            buffer_format: mapped_fmt,
-            ..spec
-        };
-        let mut pic_params = build_pic_params(mapped_ptr, spec, force_idr, frame_idx);
-        let encode_started = std::time::Instant::now();
-        let result = encode_and_lock(
-            &self.encoder,
-            self.driver,
-            handle,
-            &mut pic_params,
-            Some(mapped_ptr),
-            stage,
-            #[cfg(test)]
-            &mut self.benchmark_stages,
-        );
-        self.recycle_bitstream(handle);
-        probe_slow_encode(encode_started);
-
-        result
+        self.encode_mapped(registered, spec, force_idr, frame_idx, stage)
     }
 
     /// 块对应的登记句柄；未登记过的块直接 fail-closed：说明调用方递进来的是

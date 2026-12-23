@@ -277,7 +277,7 @@ pub(super) fn build_encoder_config(
         ));
     }
 
-    // 3. 查询预设配置并定制超低延迟 CBR 参数
+    // 2. 查询预设配置并定制超低延迟 CBR 参数
     //
     // `NV_ENC_CONFIG.frameFieldMode` 的 C 枚举从 1 开始编号、**没有 0 值**，直接
     // `zeroed::<NV_ENC_PRESET_CONFIG>()` 会构造出非法判别值（debug 下 panic，
@@ -394,7 +394,7 @@ pub(super) fn build_encoder_config(
         bitrate,
     );
 
-    // 4. 初始化编码器
+    // 3. 初始化编码器
     let (dar_w, dar_h) = calculate_dar(profile.width() as u32, profile.height() as u32);
     // SAFETY: 该结构为 bindgen 生成的 C POD，成员均为整型/指针/GUID 或 0 值合法的
     // 枚举（tuningInfo 的 UNDEFINED），全零位模式合法；NVENC 约定零初始化后回填
