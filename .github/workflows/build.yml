@@ -66,6 +66,11 @@ jobs:
             -- -D clippy::all
         working-directory: rust-native
 
+      - name: Test
+        # 需 GPU 的用例均带 #[ignore]；无 Vulkan/CUDA 的用例自行跳过
+        run: cargo test --all-targets --target x86_64-unknown-linux-gnu
+        working-directory: rust-native
+
       - name: Build Linux dynamic library
         run: cargo build --release --target x86_64-unknown-linux-gnu
         working-directory: rust-native
@@ -104,6 +109,11 @@ jobs:
         run: |
           cargo clippy --all-targets --target x86_64-pc-windows-msvc \
             -- -D clippy::all
+        working-directory: rust-native
+
+      - name: Test
+        # 只跑 lib 单测：需 GPU 的用例均带 #[ignore]，无 CUDA 的用例自行跳过
+        run: cargo test --lib --target x86_64-pc-windows-msvc
         working-directory: rust-native
 
       - name: Build Windows dynamic library
