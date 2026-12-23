@@ -5,7 +5,6 @@ import {
     describeOpenH264Status,
     fetchOpenH264Status,
     installOpenH264,
-    shouldShowOpenH264Actions,
 } from "./openh264.js";
 
 function jsonResponse(status, body) {
@@ -17,7 +16,7 @@ function jsonResponse(status, body) {
 }
 
 describe("describeOpenH264Status", () => {
-    it("已加载就绪且启用时给出可用提示", () => {
+    it("已加载就绪且启用时给出可用提示并收起操作", () => {
         const result = describeOpenH264Status({
             platform: "linux",
             installed: true,
@@ -26,11 +25,12 @@ describe("describeOpenH264Status", () => {
         });
         expect(result.statusText).toBe("已就绪");
         expect(result.hint).toContain("可用");
-        expect(result.ready).toBe(true);
         expect(result.tone).toBe("ok");
+        expect(result.supported).toBe(true);
+        expect(result.showActions).toBe(false);
     });
 
-    it("已安装未加载时提示重启生效", () => {
+    it("已安装未加载时提示重启生效并收起操作", () => {
         const result = describeOpenH264Status({
             platform: "windows",
             installed: true,
@@ -39,11 +39,11 @@ describe("describeOpenH264Status", () => {
         });
         expect(result.statusText).toBe("已安装，重启后生效");
         expect(result.hint).toContain("重启");
-        expect(result.ready).toBe(false);
         expect(result.tone).toBe("warn");
+        expect(result.showActions).toBe(false);
     });
 
-    it("未安装时状态为未安装且不附带提示", () => {
+    it("未安装时状态为未安装、不附带提示并展示操作", () => {
         const result = describeOpenH264Status({
             platform: "linux",
             installed: false,
@@ -51,11 +51,12 @@ describe("describeOpenH264Status", () => {
         });
         expect(result.statusText).toBe("未安装");
         expect(result.hint).toBe("");
-        expect(result.ready).toBe(false);
         expect(result.tone).toBe("muted");
+        expect(result.supported).toBe(true);
+        expect(result.showActions).toBe(true);
     });
 
-    it("不支持平台给出明确结论", () => {
+    it("不支持平台给出明确结论且不展示操作", () => {
         const result = describeOpenH264Status({
             platform: "unsupported",
             installed: false,
@@ -64,53 +65,12 @@ describe("describeOpenH264Status", () => {
         });
         expect(result.statusText).toBe("当前平台不支持");
         expect(result.hint).toContain("Windows x64");
-        expect(result.ready).toBe(false);
-    });
-});
-
-describe("shouldShowOpenH264Actions", () => {
-    it("支持平台未安装时展示下载与导入", () => {
-        expect(
-            shouldShowOpenH264Actions({
-                platform: "linux",
-                installed: false,
-                loaded: false,
-                enabled: true,
-            }),
-        ).toBe(true);
+        expect(result.supported).toBe(false);
+        expect(result.showActions).toBe(false);
     });
 
-    it("已加载就绪后收起下载与导入", () => {
-        expect(
-            shouldShowOpenH264Actions({
-                platform: "windows",
-                installed: true,
-                loaded: true,
-                enabled: true,
-            }),
-        ).toBe(false);
-    });
-
-    it("已安装待重启时也收起下载与导入", () => {
-        expect(
-            shouldShowOpenH264Actions({
-                platform: "windows",
-                installed: true,
-                loaded: false,
-                enabled: true,
-            }),
-        ).toBe(false);
-    });
-
-    it("不支持平台不展示入口", () => {
-        expect(
-            shouldShowOpenH264Actions({
-                platform: "macos",
-                installed: false,
-                loaded: false,
-                enabled: true,
-            }),
-        ).toBe(false);
+    it("缺失状态按不支持处理", () => {
+        expect(describeOpenH264Status(null).supported).toBe(false);
     });
 });
 

@@ -221,12 +221,9 @@ web/          Browser front end (Vite + ESLint)
 [MIT](LICENSE).
 
 **Third-party components:** the OpenH264 codec (Cisco's official prebuilt binary)
-is not distributed with the jar, and the mod never downloads it at runtime. When
-software encoding is needed, download it from Cisco's official source and import it
-in the web UI (Settings → Encoder backend: Software, Codec: H.264 or Auto resolving to
-H.264 → OpenH264 encoding library under Codec), then restart the game (or
-`/vistrel stop` and `/vistrel start`) — see the
-[Binary License](https://www.openh264.org/BINARY_LICENSE.txt).
+is not distributed with the jar and is never downloaded at runtime; when software
+encoding is needed, import it from Cisco's official source in the web UI settings —
+see the [Binary License](https://www.openh264.org/BINARY_LICENSE.txt).
 
 > NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR
 > MICROSOFT.

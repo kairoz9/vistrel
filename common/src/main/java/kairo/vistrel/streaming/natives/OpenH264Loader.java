@@ -44,12 +44,19 @@ public final class OpenH264Loader {
     /**
      * 单个平台的 OpenH264 官方文件规格
      *
+     * @param platform      平台名（{@code windows} / {@code linux}），与网页端词汇一致
      * @param archiveName   官方归档远程文件名
      * @param archiveSha256 归档 SHA-256（小写十六进制）
      * @param libName       解压后库文件名
      * @param libSha256     解压后库 SHA-256（与 openh264-sys2 白名单同值）
      */
-    public record PlatformSpec(String archiveName, String archiveSha256, String libName, String libSha256) {
+    public record PlatformSpec(
+            String platform,
+            String archiveName,
+            String archiveSha256,
+            String libName,
+            String libSha256
+    ) {
         /**
          * 官方归档下载地址
          *
@@ -61,12 +68,14 @@ public final class OpenH264Loader {
     }
 
     static final PlatformSpec WINDOWS = new PlatformSpec(
+            "windows",
             "openh264-2.6.0-win64.dll.bz2",
             "dab5f2a872777f9a58b69bfa9fbcf20d9f82f2d6ec91383fd70bff49bd34ac9f",
             "openh264.dll",
             "2076cb5675ec6c1a4c70e7a2a322552f547b6eeed649d6dfcd9e02a543b24691"
     );
     static final PlatformSpec LINUX = new PlatformSpec(
+            "linux",
             "libopenh264-2.6.0-linux64.8.so.bz2",
             "27ab53323c110b76214c1c72222f459d17febbcd1e252136cadc292b0308d75b",
             "libopenh264.so",
@@ -322,13 +331,7 @@ public final class OpenH264Loader {
     }
 
     private static String platformName(PlatformSpec spec) {
-        if (spec == WINDOWS) {
-            return "windows";
-        }
-        if (spec == LINUX) {
-            return "linux";
-        }
-        return "unsupported";
+        return spec.platform();
     }
 
     private static String sha256Hex(byte[] data) {

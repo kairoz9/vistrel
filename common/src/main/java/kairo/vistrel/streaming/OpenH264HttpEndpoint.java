@@ -123,11 +123,13 @@ public final class OpenH264HttpEndpoint {
         if (!authorized(request)) {
             return completed(unauthorized());
         }
-        byte[] data = request.body();
-        if (data.length == 0) {
-            return completed(error(400, "Bad Request", "empty_body", "请求体为空"));
-        }
-        return CompletableFuture.supplyAsync(() -> installResponse(library.install(data)), executor);
+        // 作用域内借用请求体：哈希与落盘是阻塞 I/O，整体挪到 worker 执行器
+        return CompletableFuture.supplyAsync(() -> request.withBody(data -> {
+            if (data.length == 0) {
+                return error(400, "Bad Request", "empty_body", "请求体为空");
+            }
+            return installResponse(library.install(data));
+        }), executor);
     }
 
     private HttpResponse installResponse(OpenH264Loader.InstallResult result) {

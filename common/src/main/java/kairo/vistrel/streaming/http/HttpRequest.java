@@ -3,6 +3,7 @@ package kairo.vistrel.streaming.http;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Function;
 
 /**
  * HTTP 路由请求视图：方法、路径、请求头、请求体与活跃会话身份
@@ -34,6 +35,20 @@ public record HttpRequest(String method, String path, Map<String, String> header
     @Override
     public byte[] body() {
         return body.clone();
+    }
+
+    /**
+     * 在作用域内借用请求体读取操作：数组不逃逸出回调，省去一次整块复制。
+     *
+     * <p>回调只应同步读取；不得保留数组引用，也不得修改其内容。
+     *
+     * @param action 接收请求体的操作
+     * @param <T>    操作返回值类型
+     * @return 操作返回值
+     * @throws NullPointerException action 为 {@code null} 时抛出
+     */
+    public <T> T withBody(Function<byte[], T> action) {
+        return Objects.requireNonNull(action, "action").apply(body);
     }
 
     /**

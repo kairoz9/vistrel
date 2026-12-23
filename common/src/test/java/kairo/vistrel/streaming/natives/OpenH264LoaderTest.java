@@ -21,6 +21,7 @@ class OpenH264LoaderTest {
 
     private static OpenH264Loader.PlatformSpec spec() {
         return new OpenH264Loader.PlatformSpec(
+                "windows",
                 "openh264-test.dll.bz2",
                 sha(ARCHIVE_BYTES),
                 "openh264.dll",
@@ -159,6 +160,7 @@ class OpenH264LoaderTest {
         OpenH264Loader.Status missing = OpenH264Loader.status(tempDir, spec, true, false);
         Assertions.assertFalse(missing.installed());
         Assertions.assertFalse(missing.loaded());
+        Assertions.assertEquals("windows", missing.platform(), "平台名来自 spec 本身，而不是常量身份");
         Assertions.assertEquals(spec.archiveName(), missing.archiveName());
         Assertions.assertEquals(spec.archiveUrl(), missing.downloadUrl());
 

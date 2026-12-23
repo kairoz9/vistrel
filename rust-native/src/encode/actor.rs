@@ -579,8 +579,7 @@ impl EncoderActor {
 
     /// 重建编码器，销毁旧编码器的一切：CUcontext、已导入的显存槽位、当前 GOP
     ///
-    /// `profile` 已由调用方按 level 上限派生；目标即软编时 codec 钳 H264。
-    /// 建不起来就整体失败，Actor 留在无编码器态。
+    /// `profile` 已由调用方按 level 上限派生；建不起来就整体失败，Actor 留在无编码器态。
     fn rebuild_encoder(
         &mut self,
         profile: StreamingProfile,
@@ -593,11 +592,6 @@ impl EncoderActor {
         }
         // 旧实例即将销毁：先摘除绑定，旧句柄的导入/推送/注销从此刻起全部失效
         self.invalidate_binding();
-
-        let mut codec = codec;
-        if target == EncodeBackendKind::Software {
-            codec = VideoCodec::H264;
-        }
 
         // 必须先释放旧编码器
         self.encoder = None;

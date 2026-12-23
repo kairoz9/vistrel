@@ -11,52 +11,50 @@ export const OPENH264_INSTALL_PATH = "/api/openh264/install";
 const SUPPORTED_PLATFORMS = new Set(["windows", "linux"]);
 
 /**
- * 下载与导入入口是否展示：仅在平台受支持且尚未安装或就绪时展示
+ * 把状态查询结果映射为设置面板的状态徽标文案、提示、色调与操作可见性
+ *
+ * 平台判定只在这里发生：`supported` 供调用方决定是否把软编后端并入选择器，
+ * `showActions` 表示下载与导入入口是否展示（支持平台且尚未安装或就绪）。
  *
  * @param {object} status GET /api/openh264/status 的响应体
- * @returns {boolean} 已安装（含已加载就绪）或不支持平台时返回 false
- */
-export function shouldShowOpenH264Actions(status) {
-    if (!status || !SUPPORTED_PLATFORMS.has(status.platform)) return false;
-    return !status.installed && !status.loaded;
-}
-
-/**
- * 把状态查询结果映射为设置面板的状态徽标文案、提示与色调
- *
- * @param {object} status GET /api/openh264/status 的响应体
- * @returns {{statusText: string, hint: string, ready: boolean, tone: string}} ready 表示本次已加载就绪（下载与导入入口应收起）
+ * @returns {{statusText: string, hint: string, tone: string, supported: boolean, showActions: boolean}}
  */
 export function describeOpenH264Status(status) {
-    if (!status || !SUPPORTED_PLATFORMS.has(status.platform)) {
+    const supported = !!status && SUPPORTED_PLATFORMS.has(status.platform);
+    if (!supported) {
         return {
             statusText: "当前平台不支持",
             hint: "软件编码仅支持 Windows x64 与 Linux x86_64。",
-            ready: false,
             tone: "muted",
+            supported: false,
+            showActions: false,
         };
     }
+    const showActions = !status.installed && !status.loaded;
     if (status.loaded) {
         return {
             statusText: "已就绪",
             hint: "软件编码可用。",
-            ready: true,
             tone: "ok",
+            supported: true,
+            showActions: false,
         };
     }
     if (status.installed) {
         return {
             statusText: "已安装，重启后生效",
             hint: "重启 Minecraft，或执行 /vistrel stop 后再 /vistrel start。",
-            ready: false,
             tone: "warn",
+            supported: true,
+            showActions: false,
         };
     }
     return {
         statusText: "未安装",
         hint: "",
-        ready: false,
         tone: "muted",
+        supported: true,
+        showActions,
     };
 }
 

@@ -339,7 +339,7 @@ describe("信令下行分流", () => {
         );
         expect(errors).toEqual(["指定的 codec 不可行"]);
         expect(statuses).toEqual([ConnectStatus.CONNECTING, ConnectStatus.REJECTED]);
-        expect(ws.closeCalls).toBe(1);
+        expect(ws.closeCalls).toBe(0);
         expect(session.isFatal).toBe(true);
         // 通道随后关闭也不进入重连
         ws.onclose({ code: 1006 });
@@ -359,7 +359,8 @@ describe("信令下行分流", () => {
             seen.push({
                 message,
                 isFatal: session.isFatal,
-                wsCleared: session.ws === null,
+                wsKept: session.ws !== null,
+                token: session.getAuthToken(),
                 status: session.status,
             });
             // 与 main.js 的自动恢复一致：在事件回调内直接用新偏好发起连接
@@ -368,6 +369,7 @@ describe("信令下行分流", () => {
         session.start("");
         const ws = session.ws;
         ws.readyState = FakeWebSocket.OPEN;
+        await session.handleSignalingMessage(JSON.stringify({ type: "auth_ok", token: "tok-1" }));
         await session.handleSignalingMessage(
             JSON.stringify({
                 type: "error",
@@ -379,13 +381,40 @@ describe("信令下行分流", () => {
             {
                 message: "指定的编码后端不在本机能力清单内",
                 isFatal: true,
-                wsCleared: true,
+                wsKept: true,
+                token: "tok-1",
                 status: ConnectStatus.REJECTED,
             },
         ]);
+        // 认证通道只在订阅方显式重连时才被替换
         expect(ws.closeCalls).toBe(1);
         expect(FakeWebSocket.instances).toHaveLength(2);
         expect(session.isFatal).toBe(false);
+    });
+
+    it("不可重试 error 后没有新连接：WS 与令牌保留用于管理请求，且不排重连", async () => {
+        vi.useFakeTimers();
+        try {
+            const { session } = makeSession();
+            session.start("");
+            const ws = session.ws;
+            ws.readyState = FakeWebSocket.OPEN;
+            await session.handleSignalingMessage(JSON.stringify({ type: "auth_ok", token: "tok-keep" }));
+            await session.handleSignalingMessage(
+                JSON.stringify({ type: "error", message: "无可用编码器", retryable: false }),
+            );
+
+            expect(session.ws).toBe(ws);
+            expect(session.getAuthToken()).toBe("tok-keep");
+            expect(ws.closeCalls).toBe(0);
+            expect(session.reconnectTimer).toBeNull();
+
+            await vi.advanceTimersByTimeAsync(10_000);
+            expect(FakeWebSocket.instances).toHaveLength(1);
+            expect(session.ws).toBe(ws);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it("自动重试建新连接后，旧连接迟到的 onclose 不拆新会话也不重启重连循环", async () => {

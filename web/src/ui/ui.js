@@ -1,10 +1,5 @@
 import { BPP_TIERS, FIT_MODES, parseCodecToken, resolveAutoCodec } from "../streaming/protocol.js";
-import {
-    describeOpenH264Status,
-    fetchOpenH264Status,
-    installOpenH264,
-    shouldShowOpenH264Actions,
-} from "../streaming/openh264.js";
+import { describeOpenH264Status, fetchOpenH264Status, installOpenH264 } from "../streaming/openh264.js";
 import { MetricRow, StatusDot, Modal, DiscreteSlider, Button } from "./components.js";
 import { DraggablePanel } from "./draggable-panel.js";
 import { copyTextWithFallback, downloadBlob, openExternalUrl } from "../utils.js";
@@ -267,12 +262,12 @@ export class UIManager {
             this.encoderPref = this.encoderSelect.value;
             this.renderCodecOptions();
             this.saveProfilePreference();
-            this.updateOpenH264Visibility();
+            this.refreshOpenH264Panel();
         });
         this.codecSelect.addEventListener("change", () => {
             this.codecPref = this.codecSelect.value;
             this.saveProfilePreference();
-            this.updateOpenH264Visibility();
+            this.refreshOpenH264Panel();
         });
 
         this.restoreProfilePreference();
@@ -295,6 +290,8 @@ export class UIManager {
             hint: root.querySelector("#openh264Hint"),
         };
         this.openH264TokenProvider = null;
+        /** 最近一次成功的状态响应；选择器变化时据此重渲染，不重复请求 */
+        this.openH264Status = null;
         if (this.openH264.fileInput) {
             this.openH264.fileInput.addEventListener("change", () => {
                 const file = this.openH264.fileInput.files?.[0];
@@ -304,13 +301,24 @@ export class UIManager {
         this.updateOpenH264Visibility();
     }
 
-    /** 当前偏好下实际生效的 codec：手动选择直取；自动按选中后端能力与浏览器解码能力推导 */
+    /**
+     * 编码后端归一化：能力清单已知时，不在清单内的偏好按自动处理。
+     * 清单未到（首次连接）时保留持久化值，协商被拒后由上层自动重试兜底；持久化值本身不被改写
+     */
+    effectiveEncoder() {
+        if (this.encoderPref === "auto" || !this.encoderOptions) return this.encoderPref;
+        return this.encoderOptions.some((b) => b.kind === this.encoderPref) ? this.encoderPref : "auto";
+    }
+
+    /**
+     * 当前偏好下的有效 codec：手动值须被选中后端支持，否则按自动解析。
+     * 与 effectiveEncoder 同语义：清单未知时保留持久化值
+     */
     effectiveCodec() {
-        if (this.codecPref !== "auto") return this.codecPref;
-        const backend =
-            this.encoderPref === "auto"
-                ? this.encoderOptions?.[0]
-                : this.encoderOptions?.find((b) => b.kind === this.encoderPref);
+        if (!this.encoderOptions) return this.codecPref;
+        const backend = this.encoderOptions.find((b) => b.kind === this.effectiveEncoder()) ?? this.encoderOptions[0];
+        const supported = new Set((backend?.codecs ?? []).map(parseCodecToken));
+        if (this.codecPref !== "auto" && supported.has(this.codecPref)) return this.codecPref;
         return resolveAutoCodec(backend?.codecs, this.browserDecodableCodecs());
     }
 
@@ -320,13 +328,20 @@ export class UIManager {
         return !!softwareOffered && this.encoderPref === "software" && this.effectiveCodec() === "h264";
     }
 
-    /** 仅当面板条件成立时展示安装区块；展示时按需刷新状态 */
+    /** 仅切换安装区块的显隐；状态取用与渲染由 {@link #refreshOpenH264Panel} 负责 */
     updateOpenH264Visibility() {
         const els = this.openH264;
         if (!els?.block) return;
-        const visible = this.isOpenH264PanelVisible();
-        els.block.hidden = !visible;
-        if (visible && this.modals.settings.visible) {
+        els.block.hidden = !this.isOpenH264PanelVisible();
+    }
+
+    /** 选择器变化后：可见时用缓存状态重渲染，从未取过状态才发请求 */
+    refreshOpenH264Panel() {
+        this.updateOpenH264Visibility();
+        if (!this.modals.settings.visible || !this.isOpenH264PanelVisible()) return;
+        if (this.openH264Status) {
+            this.renderOpenH264(this.openH264Status);
+        } else {
             this.refreshOpenH264();
         }
     }
@@ -369,43 +384,58 @@ export class UIManager {
         if (!visible) els.downloadLink.hidden = true;
     }
 
-    /** 设置面板打开时刷新安装状态；认证未完成或请求失败均就地提示，不抛异常 */
+    /** 查询并渲染安装状态；令牌缺失时只提示，不发请求 */
     async refreshOpenH264() {
         const els = this.openH264;
-        if (!els?.status || !this.isOpenH264PanelVisible()) return;
+        if (!els?.status) return;
         this.setOpenH264Status("检测中…", "pending");
         this.setOpenH264Hint("");
         this.setOpenH264ActionsVisible(false);
         this.setOpenH264InputEnabled(false);
         const token = this.currentAuthToken();
         if (!token) {
+            this.openH264Status = null;
             this.setOpenH264Status("未认证", "muted");
             this.setOpenH264Hint("连接并完成认证后，可在此安装软件编码库。");
+            this.updateOpenH264Visibility();
             return;
         }
         const result = await fetchOpenH264Status(token);
         if (!result.ok) {
+            this.openH264Status = null;
             const unauthorized = result.code === "unauthorized";
             this.setOpenH264Status(unauthorized ? "未认证" : "状态未知", unauthorized ? "warn" : "error");
             this.setOpenH264Hint(result.message);
+            this.updateOpenH264Visibility();
             return;
         }
+        this.openH264Status = result;
+        this.ensureSoftwareBackend(result);
+        this.updateOpenH264Visibility();
         this.renderOpenH264(result);
+    }
+
+    /** 服务端启用软编且平台受支持时，把 software 条目并入能力清单；Answer 到达后由真实清单覆盖 */
+    ensureSoftwareBackend(status) {
+        if (!describeOpenH264Status(status).supported || !status.enabled) return;
+        if (this.encoderOptions?.some((b) => b.kind === "software")) return;
+        this.encoderOptions = [...(this.encoderOptions ?? []), { kind: "software", codecs: ["H264"], gpu: "" }];
+        this.renderEncoderOptions();
+        this.renderCodecOptions();
     }
 
     /** 渲染服务端返回的安装状态与平台对应的官方下载入口 */
     renderOpenH264(data) {
         const els = this.openH264;
         const summary = describeOpenH264Status(data);
-        const showActions = shouldShowOpenH264Actions(data);
         this.setOpenH264Status(summary.statusText, summary.tone);
         this.setOpenH264Hint(summary.hint);
-        this.setOpenH264ActionsVisible(showActions);
-        if (showActions && data.downloadUrl) {
+        this.setOpenH264ActionsVisible(summary.showActions);
+        if (summary.showActions && data.downloadUrl) {
             els.downloadLink.href = data.downloadUrl;
             els.downloadLink.hidden = false;
         }
-        this.setOpenH264InputEnabled(showActions && !!this.currentAuthToken());
+        this.setOpenH264InputEnabled(summary.showActions && !!this.currentAuthToken());
     }
 
     setOpenH264InputEnabled(enabled) {
@@ -527,8 +557,8 @@ export class UIManager {
     get streamPreferences() {
         return {
             bpp: this.curBpp,
-            encoder: this.encoderPref,
-            codec: this.codecPref,
+            encoder: this.effectiveEncoder(),
+            codec: this.effectiveCodec(),
         };
     }
 
@@ -549,7 +579,7 @@ export class UIManager {
         this.encoderOptions = options;
         this.renderEncoderOptions();
         this.renderCodecOptions();
-        this.updateOpenH264Visibility();
+        this.refreshOpenH264Panel();
     }
 
     /** 编码后端选项表：自动 + 回执清单；回执未到前只有自动且禁用 */
@@ -820,7 +850,8 @@ export class UIManager {
 
     showSettingsModal() {
         this.modals.settings.show();
-        this.updateOpenH264Visibility();
+        // 打开时即查询状态：它决定软编条目是否可选，也驱动安装区块的显隐
+        this.refreshOpenH264();
     }
 
     showAboutModal() {

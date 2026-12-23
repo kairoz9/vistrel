@@ -36,6 +36,40 @@ describe("编码偏好选择", () => {
         ui.renderEncoderOptions();
         expect(ui.encoderSelect.value).toBe("software");
     });
+
+    it("清单未知时保留持久化偏好，清单已知后才归一化", () => {
+        const ui = Object.create(UIManager.prototype);
+        ui.encoderOptions = null;
+        ui.encoderPref = "software";
+        ui.codecPref = "av1";
+        expect(ui.effectiveEncoder()).toBe("software");
+        expect(ui.effectiveCodec()).toBe("av1");
+
+        ui.encoderOptions = [{ kind: "nvenc", codecs: ["H264"] }];
+        expect(ui.effectiveEncoder()).toBe("auto");
+        expect(ui.effectiveCodec()).toBe("h264");
+        // 归一化只影响有效值，持久化偏好原样保留
+        expect(ui.encoderPref).toBe("software");
+        expect(ui.codecPref).toBe("av1");
+    });
+
+    it("后端支持的手动 codec 不被归一化覆盖", () => {
+        const ui = Object.create(UIManager.prototype);
+        ui.encoderOptions = [{ kind: "nvenc", codecs: ["H264", "H265"] }];
+        ui.encoderPref = "nvenc";
+        ui.codecPref = "h265";
+        expect(ui.effectiveEncoder()).toBe("nvenc");
+        expect(ui.effectiveCodec()).toBe("h265");
+    });
+
+    it("串流偏好束使用归一化后的编码偏好", () => {
+        const ui = Object.create(UIManager.prototype);
+        ui.encoderOptions = [{ kind: "nvenc", codecs: ["H264"] }];
+        ui.encoderPref = "software";
+        ui.codecPref = "av1";
+        Object.defineProperty(ui, "curBpp", { value: 0.2 });
+        expect(ui.streamPreferences).toEqual({ bpp: 0.2, encoder: "auto", codec: "h264" });
+    });
 });
 
 describe("downloadFile", () => {

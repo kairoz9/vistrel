@@ -352,16 +352,12 @@ export class StreamingSession {
                 const message = msg.message || "unknown";
                 console.error("Vistrel: Signaling error from server:", message);
                 if (msg.retryable === false) {
-                    // 永久拒绝：先完成会话状态收口再发事件，订阅方可在回调中直接用新偏好重连，
-                    // 不会被这里后续的状态写入覆盖
+                    // 永久拒绝：保留已认证的 WS 与令牌，设置面板仍可通过 HTTP 管理接口
+                    // 安装软编库；只收口媒体会话与重连，等用户显式重试。
                     this.isFatal = true;
-                    this.authToken = null;
                     this.clearReconnectTimer();
                     this.setStatus(ConnectStatus.REJECTED);
                     this.cleanupPeer();
-                    const ws = this.ws;
-                    this.ws = null;
-                    closeQuietly(ws);
                     this.emit(SESSION_EVENTS.ERROR, message);
                     this.emit(SESSION_EVENTS.REJECTED, { message });
                     return;

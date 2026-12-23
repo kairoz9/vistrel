@@ -168,7 +168,7 @@ web/          浏览器前端 (Vite + ESLint)
 
 本项目采用 [MIT License](LICENSE) 开源。
 
-第三方组件：OpenH264 编解码库（Cisco 官方预编译产物）不随 jar 分发（详见 [Binary License](https://www.openh264.org/BINARY_LICENSE.txt)）。
+第三方组件：OpenH264 编解码库（Cisco 官方预编译产物）不随 jar 分发，模组也不会在运行期下载它；需要软件编码时，请在网页设置中从 Cisco 官方源导入——详见 [Binary License](https://www.openh264.org/BINARY_LICENSE.txt)。
 
 > NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
 >

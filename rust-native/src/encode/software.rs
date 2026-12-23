@@ -142,8 +142,12 @@ fn install(source: &Path) -> Result<PathBuf, String> {
     let mut decoder = bzip2::read::BzDecoder::new(archive);
     let mut out = std::fs::File::create(&final_path)
         .map_err(|e| format!("创建库文件失败 ({final_path:?}): {e}"))?;
-    std::io::copy(&mut decoder, &mut out)
-        .map_err(|e| format!("解压失败 ({source:?} → {final_path:?}): {e}"))?;
+    let copied = std::io::copy(&mut decoder, &mut out);
+    drop(out);
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&final_path);
+        return Err(format!("解压失败 ({source:?} → {final_path:?}): {e}"));
+    }
     if let Err(e) = OpenH264API::from_blob_path(&final_path) {
         let _ = std::fs::remove_file(&final_path);
         return Err(format!("白名单校验失败 ({final_path:?}): {e:?}"));
@@ -849,6 +853,28 @@ mod tests {
             vec![library, archive],
             "解压后的库文件必须排在归档之前"
         );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 归档损坏时解压失败：不得在目录里留下半成品库文件
+    #[test]
+    fn test_install_corrupt_archive_leaves_no_partial_library() {
+        let dir =
+            std::env::temp_dir().join(format!("vistrel-softlib-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("libopenh264.so.bz2");
+        std::fs::write(&archive, b"not a bzip2 stream").unwrap();
+
+        let err = install(&archive).unwrap_err();
+
+        assert!(err.contains("解压失败"), "错误信息应说明解压失败: {err}");
+        assert!(
+            !dir.join("libopenh264.so").exists(),
+            "解压失败不得留下半成品库文件"
+        );
+        assert!(archive.exists(), "失败时保留原始归档，便于用户重新导入");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
