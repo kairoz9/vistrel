@@ -1008,6 +1008,24 @@ mod tests {
         (actor, pool)
     }
 
+    /// 软编在位的测试 Actor：外部库就绪后按 `profile` 建软编并装好堆块。
+    /// 返回 (Actor, 发件箱, 帧池)
+    fn software_actor(
+        profile: StreamingProfile,
+    ) -> (EncoderActor, Arc<FrameOutbox>, Arc<FramePool>) {
+        crate::encode::software::init_api_for_tests();
+        let bell = Arc::new(Notify::new());
+        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
+        let output = test_outbox();
+        let (mut actor, pool) = test_actor(inbox, Arc::clone(&output));
+        actor.profile = profile;
+        if let Ok((encoder, blocks)) = VideoEncoder::new_software(profile, VideoCodec::H264) {
+            pool.attach(blocks);
+            actor.encoder = Some(encoder);
+        }
+        (actor, output, pool)
+    }
+
     /// 控制命令的单一出口必须在 ACK 之前把后端交回的块装进池；换代时旧域块整体下水
     ///
     /// 硬编由注入的假后端模拟（硬件身份 + 假设备块），不触碰真实驱动；
@@ -1276,19 +1294,8 @@ mod tests {
     /// 堆块路径必须真的产出码流
     #[test]
     fn test_soft_path_encodes_heap_frame() {
-        crate::encode::software::init_api_for_tests();
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let output = test_outbox();
-        let (mut state, pool) = test_actor(inbox, Arc::clone(&output));
-
-        let (w, h) = (1280usize, 720usize);
-        let profile = StreamingProfile::new(w, h, 60, 4_000_000);
-        state.profile = profile;
-        if let Ok((encoder, blocks)) = VideoEncoder::new_software(profile, VideoCodec::H264) {
-            pool.attach(blocks);
-            state.encoder = Some(encoder);
-        }
+        let profile = StreamingProfile::new(1280, 720, 60, 4_000_000);
+        let (mut state, output, pool) = software_actor(profile);
 
         let mut payload = host_payload(&pool, vec![128u8; host_bytes(&state.profile)]);
         state.encode_frame(&mut payload, 0);
@@ -1307,18 +1314,8 @@ mod tests {
     /// 关键帧请求走控制面：命令置位挂起标志，下一帧以 IDR 编码，消费即清空
     #[test]
     fn test_request_keyframe_command_forces_next_idr() {
-        crate::encode::software::init_api_for_tests();
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let output = test_outbox();
-        let (mut state, pool) = test_actor(inbox, Arc::clone(&output));
-
         let profile = StreamingProfile::new(1280, 720, 60, 4_000_000);
-        state.profile = profile;
-        if let Ok((encoder, blocks)) = VideoEncoder::new_software(profile, VideoCodec::H264) {
-            pool.attach(blocks);
-            state.encoder = Some(encoder);
-        }
+        let (mut state, output, pool) = software_actor(profile);
 
         let keyframe_of = |out: &Arc<FrameOutbox>| {
             out.take()
@@ -1349,18 +1346,8 @@ mod tests {
     /// 发件箱未消费时丢弃输入而不是覆盖已编码帧：覆盖会切断参考链。
     #[test]
     fn test_encode_frame_drops_input_when_outbox_is_full() {
-        crate::encode::software::init_api_for_tests();
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let output = test_outbox();
-        let (mut state, pool) = test_actor(inbox, Arc::clone(&output));
-
         let profile = StreamingProfile::new(1280, 720, 60, 4_000_000);
-        state.profile = profile;
-        if let Ok((encoder, blocks)) = VideoEncoder::new_software(profile, VideoCodec::H264) {
-            pool.attach(blocks);
-            state.encoder = Some(encoder);
-        }
+        let (mut state, output, pool) = software_actor(profile);
 
         // 首帧编码后故意不取走：发件箱保持非空
         let mut first = host_payload(&pool, vec![0u8; host_bytes(&profile)]);
@@ -1389,18 +1376,8 @@ mod tests {
     /// 主机帧字节数与编码器几何不符时必须丢帧：错行距的像素交给编码器换的是一屏花屏
     #[test]
     fn test_soft_path_drops_mismatched_host_frame() {
-        crate::encode::software::init_api_for_tests();
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let output = test_outbox();
-        let (mut state, pool) = test_actor(inbox, Arc::clone(&output));
-
         let profile = StreamingProfile::new(1280, 720, 60, 4_000_000);
-        state.profile = profile;
-        if let Ok((encoder, blocks)) = VideoEncoder::new_software(profile, VideoCodec::H264) {
-            pool.attach(blocks);
-            state.encoder = Some(encoder);
-        }
+        let (mut state, output, pool) = software_actor(profile);
 
         // 按旧几何的一半长度送帧（典型现场：换分辨率后采集侧还按旧尺寸回读）
         let mut payload = host_payload(&pool, vec![128u8; host_bytes(&profile) / 2]);
@@ -1414,18 +1391,8 @@ mod tests {
     /// 分辨率变化时重建软编器：尺寸不匹配的旧编码器继续用会编出错帧
     #[test]
     fn test_soft_encoder_rebuilt_on_dimension_change() {
-        crate::encode::software::init_api_for_tests();
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let output = test_outbox();
-        let (mut state, pool) = test_actor(inbox, Arc::clone(&output));
-
         let p1_profile = StreamingProfile::new(1280, 720, 60, 4_000_000);
-        state.profile = p1_profile;
-        if let Ok((encoder, blocks)) = VideoEncoder::new_software(p1_profile, VideoCodec::H264) {
-            pool.attach(blocks);
-            state.encoder = Some(encoder);
-        }
+        let (mut state, output, pool) = software_actor(p1_profile);
 
         let mut p1 = host_payload(&pool, vec![0u8; host_bytes(&p1_profile)]);
         state.encode_frame(&mut p1, 0);
