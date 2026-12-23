@@ -82,7 +82,7 @@ impl RateControl {
         self.recompute(true);
     }
 
-    /// 探测起始速率，供拦截器链装配点一次性读取（档位的 50%，受 [floor, tier] 保护）
+    /// 测试用：探测起始速率的参考值（档位的 50%，受 [floor, tier] 保护）
     #[cfg(test)]
     pub(crate) fn initial(&self) -> u32 {
         initial_bps(self.max(), self.min())
