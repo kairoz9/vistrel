@@ -98,7 +98,7 @@ pub fn vui() -> StdVideoH265SequenceParameterSetVui {
 /// H.265 `general_level_idc` ↔ `StdVideoH265LevelIdc` 枚举对照表
 ///
 /// 单一事实源：两个方向都由它派生；左为语法值（level × 30），右为 std 枚举。
-const LEVELS: [(u32, u32); 13] = [
+pub(super) const LEVELS: [(u32, u32); 13] = [
     (30, 0),   // 1.0
     (60, 1),   // 2.0
     (63, 2),   // 2.1

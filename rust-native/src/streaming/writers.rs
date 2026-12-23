@@ -420,11 +420,13 @@ mod tests {
         );
     }
 
-    /// 写失败时门控保持关闭：下一次 P 帧入口就自愈请求，不等下一个 IDR
+    /// 写失败时门控保持关闭：下一次 P 帧入口就自愈请求，不等下一个 IDR；
+    /// 请求经节流器，一个窗口只投递一次
     #[tokio::test]
     async fn test_write_failure_keeps_gate_shut() {
+        use crate::encode::control::ControlCommand;
         // 不挂测试接收端：轨道未绑定 PeerConnection，每次写都会 Err
-        let (writer, _cmd_rx) = make_video_writer(None);
+        let (writer, mut cmd_rx) = make_video_writer(None);
 
         post(&writer, video_frame(1, true));
         assert!(writer.drain_pending().await);
@@ -436,11 +438,16 @@ mod tests {
             1
         );
         assert_eq!(writer.outbox.outcomes().count(FrameOutcome::Admitted), 0);
+        assert!(
+            matches!(cmd_rx.try_recv(), Ok(ControlCommand::RequestKeyframe)),
+            "写失败后必须重新请求 IDR"
+        );
 
         // IDR 没写出去：门控仍是关的，P 帧被跳过并就地再要一次
         post(&writer, video_frame(2, false));
         assert!(writer.drain_pending().await);
         assert_eq!(writer.outbox.outcomes().count(FrameOutcome::GateSkipped), 1);
+        assert!(cmd_rx.try_recv().is_err(), "节流窗内的第二次请求不得再投递");
     }
 
     #[tokio::test]

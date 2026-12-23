@@ -95,6 +95,17 @@ fn test_profile_tier_level_converts_codec_level_to_enum() {
     );
 }
 
+/// 对照表双向一致：每个表项都能原样往返
+///
+/// 两个方向共用一张表后，编译器不再强制两侧对称；这条用例把对称性钉回来。
+#[test]
+fn test_level_table_round_trips() {
+    for (syntax, std) in LEVELS {
+        assert_eq!(level_to_vk(syntax), Ok(std), "语法值 {syntax} 正向映射失败");
+        assert_eq!(level_from_vk(std), Some(syntax), "枚举 {std} 逆向映射失败");
+    }
+}
+
 /// 变换层级给满 32 → 4 的四层；层级 0 会让 NVIDIA H.265 只编码顶部少量 CTB
 #[test]
 fn test_sps_transform_hierarchy_is_full_depth() {

@@ -24,7 +24,7 @@ pub(super) const MAX_NUM_REF_FRAMES: u8 = 1;
 /// H.264 语法 `level_idc` ↔ `StdVideoH264LevelIdc` 枚举对照表
 ///
 /// 单一事实源：两个方向都由它派生。
-const LEVELS: [(u32, u32); 19] = [
+pub(super) const LEVELS: [(u32, u32); 19] = [
     (10, 0),
     (11, 1),
     (12, 2),
