@@ -57,7 +57,7 @@ pub(crate) struct VideoWriter {
 }
 
 impl VideoWriter {
-    /// 七个入参都是会话装配时一次性注入的部件，拆成中间结构只会多一层转手
+    /// 入参都是会话装配时一次性注入的部件，拆成中间结构只会多一层转手
     pub(crate) fn new(
         track: Arc<TrackLocalStaticSample>,
         payload_type: u8,
@@ -111,8 +111,7 @@ impl VideoWriter {
             self.outbox
                 .outcomes()
                 .record_with(FrameOutcome::WriteStalled, "排队超期，已丢帧");
-            self.waiting_for_keyframe.store(true, Ordering::Release);
-            self.throttle.request_throttled();
+            self.recover_after_loss();
             return true;
         }
         // 门控未开：不要 P 帧，就地再要一次 IDR（走节流版：写卡住时逐帧无条件请求，
@@ -128,6 +127,15 @@ impl VideoWriter {
             return true;
         }
         self.admit(pending).await
+    }
+
+    /// 丢帧后的统一恢复：重关关键帧门控并（节流地）请求一次 IDR
+    ///
+    /// 已编码帧被丢即参考链断开，后续 P 帧仍会引用它：既要重新等 IDR，也要主动
+    /// 让编码器产出一个。节流版避免写卡住时逐帧轰炸编码器。
+    fn recover_after_loss(&self) {
+        self.waiting_for_keyframe.store(true, Ordering::Release);
+        self.throttle.request_throttled();
     }
 
     /// 单帧上链：以「诞生时刻 + 过期门槛 + 写上限」为死线，排队与写共用一次计时
@@ -159,16 +167,14 @@ impl VideoWriter {
                         self.outbox
                             .outcomes()
                             .record_with(FrameOutcome::TrackWriteFailed, "写轨道失败");
-                        self.waiting_for_keyframe.store(true, Ordering::Release);
-                        self.throttle.request_throttled();
+                        self.recover_after_loss();
                     }
                     Err(_) => {
                         self.outbox.outcomes().record_with(
                             FrameOutcome::WriteStalled,
                             format!("{}ms 内未写完，已丢帧", WRITE_TIMEOUT.as_millis()),
                         );
-                        self.waiting_for_keyframe.store(true, Ordering::Release);
-                        self.throttle.request_throttled();
+                        self.recover_after_loss();
                     }
                 };
                 true
@@ -189,14 +195,7 @@ impl VideoWriter {
             return WriteResult::Sent;
         }
 
-        let sample = Sample {
-            data: packet.nalu,
-            duration,
-            timestamp: Instant::now(),
-            packet_timestamp: 0,
-            prev_dropped_packets: 0,
-            prev_padding_packets: 0,
-        };
+        let sample = track_sample(packet.nalu, duration);
 
         match self
             .track
@@ -214,6 +213,18 @@ impl VideoWriter {
 enum WriteResult {
     Sent,
     Failed,
+}
+
+/// 写轨道的样本：时间戳取当下，未使用的 RTP 统计字段一律置零
+fn track_sample(data: bytes::Bytes, duration: Duration) -> Sample {
+    Sample {
+        data,
+        duration,
+        timestamp: Instant::now(),
+        packet_timestamp: 0,
+        prev_dropped_packets: 0,
+        prev_padding_packets: 0,
+    }
 }
 
 /// 一次会话的音频写者：队列接收端、取消令牌与轨道在构造期一次配齐
@@ -275,14 +286,7 @@ impl AudioWriter {
         if self.state.load(Ordering::Acquire) != RTCPeerConnectionState::Connected as u8 {
             return;
         }
-        let sample = Sample {
-            data: packet.data,
-            duration: packet.duration,
-            timestamp: Instant::now(),
-            packet_timestamp: 0,
-            prev_dropped_packets: 0,
-            prev_padding_packets: 0,
-        };
+        let sample = track_sample(packet.data, packet.duration);
         let _ = self
             .track
             .sample_writer(AUDIO_TRACK_SSRC, self.payload_type)
@@ -295,48 +299,8 @@ impl AudioWriter {
 mod tests {
     use super::*;
     use crate::encode::frame::{FrameOutcomes, Mailbox};
-    use crate::streaming::transport::{VIDEO_CLOCK_RATE, h264_sdp_fmtp};
+    use crate::streaming::test_support::mock_video_track;
     use bytes::Bytes;
-    use rtc::peer_connection::configuration::media_engine::MIME_TYPE_H264;
-    use rtc::rtp_transceiver::rtp_sender::{
-        RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
-        RtpCodecKind,
-    };
-    use webrtc::media_stream::MediaStreamTrack;
-
-    /// 测试轨道：声明 H264 编码但不挂 PeerConnection，真实写入必 Err（覆盖失败分支）
-    fn test_track() -> Arc<TrackLocalStaticSample> {
-        let video_codec = RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: MIME_TYPE_H264.to_owned(),
-                clock_rate: VIDEO_CLOCK_RATE,
-                channels: 0,
-                sdp_fmtp_line: h264_sdp_fmtp(1920, 1080, 60, 20_000),
-                rtcp_feedback: vec![],
-            },
-            payload_type: 102,
-        };
-        Arc::new(
-            TrackLocalStaticSample::new(
-                Instant::now(),
-                MediaStreamTrack::new(
-                    "mock-stream".to_string(),
-                    "mock-video".to_string(),
-                    "video".to_string(),
-                    RtpCodecKind::Video,
-                    vec![RTCRtpEncodingParameters {
-                        rtp_coding_parameters: RTCRtpCodingParameters {
-                            ssrc: Some(VIDEO_TRACK_SSRC),
-                            ..Default::default()
-                        },
-                        codec: video_codec.rtp_codec,
-                        ..Default::default()
-                    }],
-                ),
-            )
-            .unwrap(),
-        )
-    }
 
     /// 视频写者最小装配：独立账本的发件箱 + 新生节流窗口；测试模块就在本文件里，直接触碰私有字段
     fn make_video_writer(
@@ -347,7 +311,7 @@ mod tests {
     ) {
         let (tx, cmd_rx) = tokio::sync::mpsc::channel(16);
         let mut writer = VideoWriter::new(
-            test_track(),
+            mock_video_track(),
             102,
             Arc::new(AtomicU8::new(RTCPeerConnectionState::Connected as u8)),
             KeyframeThrottle::new(crate::encode::control::ControlSender::new(

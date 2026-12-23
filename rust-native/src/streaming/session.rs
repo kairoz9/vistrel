@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use rtc::peer_connection::configuration::RTCConfigurationBuilder;
 use rtc::peer_connection::configuration::media_engine::{
-    MIME_TYPE_AV1, MIME_TYPE_H264, MIME_TYPE_HEVC, MediaEngine,
+    MIME_TYPE_AV1, MIME_TYPE_H264, MIME_TYPE_HEVC, MIME_TYPE_OPUS, MediaEngine,
 };
 use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtc::peer_connection::sdp::RTCSessionDescription;
@@ -127,14 +127,8 @@ impl Drop for StreamingSession {
     }
 }
 
-/// 会话装配产物：媒体引擎 + 视频/音频编码参数 + 各自生效的 payload type
-type MediaEngineBundle = (
-    MediaEngine,
-    RTCRtpCodecParameters,
-    u8,
-    RTCRtpCodecParameters,
-    u8,
-);
+/// 会话装配产物：媒体引擎 + 视频/音频编码参数（payload type 就在各自参数里）
+type MediaEngineBundle = (MediaEngine, RTCRtpCodecParameters, RTCRtpCodecParameters);
 
 impl StreamingSession {
     /// 建立 WebRTC 传输并初始化完整会话
@@ -162,14 +156,13 @@ impl StreamingSession {
         let udp_bind: &str = &engine.udp_bind;
 
         // 1. 装配 MediaEngine 与音视频编解码规格（档位按值流入，会话不留副本）
-        let (media_engine, video_codec, primary_pt, audio_codec, primary_audio_pt) =
-            Self::build_media_engine(
-                codec,
-                crate::encode::MAX_WIDTH,
-                crate::encode::MAX_HEIGHT,
-                crate::encode::sdp_ceiling_fps(),
-                crate::encode::stream_max_bitrate_kbps(codec),
-            )?;
+        let (media_engine, video_codec, audio_codec) = Self::build_media_engine(
+            codec,
+            crate::encode::MAX_WIDTH,
+            crate::encode::MAX_HEIGHT,
+            crate::encode::sdp_ceiling_fps(),
+            crate::encode::stream_max_bitrate_kbps(codec),
+        )?;
 
         // 2. 创建本地发送视频轨与音频轨 (TrackLocalStaticSample)
         let video_track = Self::create_video_track(&video_codec)?;
@@ -188,8 +181,8 @@ impl StreamingSession {
                 video_track.clone(),
                 audio_track.clone(),
                 codec,
-                primary_pt,
-                primary_audio_pt,
+                video_codec.payload_type,
+                audio_codec.payload_type,
             )
             .await
         }
@@ -323,8 +316,7 @@ impl StreamingSession {
         // 注册 Opus 音频规格 (48kHz, 立体声双通道, 带内前向纠错)
         let audio_codec = RTCRtpCodecParameters {
             rtp_codec: RTCRtpCodec {
-                mime_type: rtc::peer_connection::configuration::media_engine::MIME_TYPE_OPUS
-                    .to_owned(),
+                mime_type: MIME_TYPE_OPUS.to_owned(),
                 clock_rate: crate::encode::AUDIO_SAMPLE_RATE,
                 channels: crate::encode::AUDIO_CHANNELS as u16,
                 sdp_fmtp_line: transport::OPUS_SDP_FMTP.to_owned(),
@@ -351,61 +343,57 @@ impl StreamingSession {
             None,
         )?;
 
-        Ok((
-            media_engine,
-            video_codec,
-            primary_pt,
-            audio_codec,
-            transport::OPUS_PAYLOAD_TYPE,
-        ))
+        Ok((media_engine, video_codec, audio_codec))
     }
 
     /// 创建本地发送音频轨，绑定固定 SSRC 与 Opus 编码参数
     fn create_audio_track(
         audio_codec: &RTCRtpCodecParameters,
     ) -> Result<Arc<TrackLocalStaticSample>, Box<dyn std::error::Error + Send + Sync>> {
-        let track = Arc::new(TrackLocalStaticSample::new(
-            Instant::now(),
-            MediaStreamTrack::new(
-                "vistrel-audio-stream".to_string(),
-                "vistrel-audio".to_string(),
-                "audio".to_string(),
-                RtpCodecKind::Audio,
-                vec![RTCRtpEncodingParameters {
-                    rtp_coding_parameters: RTCRtpCodingParameters {
-                        ssrc: Some(transport::AUDIO_TRACK_SSRC),
-                        ..Default::default()
-                    },
-                    codec: audio_codec.rtp_codec.clone(),
-                    ..Default::default()
-                }],
-            ),
-        )?);
-        Ok(track)
+        Self::create_track(
+            "vistrel-audio",
+            RtpCodecKind::Audio,
+            transport::AUDIO_TRACK_SSRC,
+            audio_codec,
+        )
     }
 
     /// 创建本地发送视频轨，绑定全局固定 SSRC 与编码参数
     fn create_video_track(
         video_codec: &RTCRtpCodecParameters,
     ) -> Result<Arc<TrackLocalStaticSample>, Box<dyn std::error::Error + Send + Sync>> {
-        let track = Arc::new(TrackLocalStaticSample::new(
+        Self::create_track(
+            "vistrel-video",
+            RtpCodecKind::Video,
+            transport::VIDEO_TRACK_SSRC,
+            video_codec,
+        )
+    }
+
+    /// 创建本地发送轨道：`base` 派生流/轨标识，kind 既是轨道类型也是标签，编码参数来自协商规格
+    fn create_track(
+        base: &str,
+        kind: RtpCodecKind,
+        ssrc: u32,
+        codec: &RTCRtpCodecParameters,
+    ) -> Result<Arc<TrackLocalStaticSample>, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Arc::new(TrackLocalStaticSample::new(
             Instant::now(),
             MediaStreamTrack::new(
-                "vistrel-video-stream".to_string(),
-                "vistrel-video".to_string(),
-                "video".to_string(),
-                RtpCodecKind::Video,
+                format!("{base}-stream"),
+                base.to_string(),
+                kind.to_string(),
+                kind,
                 vec![RTCRtpEncodingParameters {
                     rtp_coding_parameters: RTCRtpCodingParameters {
-                        ssrc: Some(transport::VIDEO_TRACK_SSRC),
+                        ssrc: Some(ssrc),
                         ..Default::default()
                     },
-                    codec: video_codec.rtp_codec.clone(),
+                    codec: codec.rtp_codec.clone(),
                     ..Default::default()
                 }],
             ),
-        )?);
-        Ok(track)
+        )?))
     }
 
     /// 装配底层 PeerConnection、超时策略及 GCC + TWCC 拦截器链
@@ -471,11 +459,12 @@ impl StreamingSession {
         };
 
         let audio_payload_type = if let Ok(params) = audio_sender.get_parameters().await
-            && let Some(param) = params.rtp_parameters.codecs.iter().find(|c| {
-                c.rtp_codec.mime_type.eq_ignore_ascii_case(
-                    rtc::peer_connection::configuration::media_engine::MIME_TYPE_OPUS,
-                )
-            }) {
+            && let Some(param) = params
+                .rtp_parameters
+                .codecs
+                .iter()
+                .find(|c| c.rtp_codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_OPUS))
+        {
             param.payload_type
         } else {
             audio_pt
@@ -602,36 +591,7 @@ impl StreamingSession {
     /// 控制面由用例在 ask 时自备（活/死皆可）
     #[cfg(test)]
     async fn new_mock() -> (Arc<Self>, Arc<VideoWriter>) {
-        let video_codec = RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: MIME_TYPE_H264.to_owned(),
-                clock_rate: VIDEO_CLOCK_RATE,
-                channels: 0,
-                sdp_fmtp_line: transport::h264_sdp_fmtp(1920, 1080, 60, 20_000),
-                rtcp_feedback: vec![],
-            },
-            payload_type: 102,
-        };
-        let track = Arc::new(
-            TrackLocalStaticSample::new(
-                Instant::now(),
-                MediaStreamTrack::new(
-                    "mock-stream".to_string(),
-                    "mock-video".to_string(),
-                    "video".to_string(),
-                    RtpCodecKind::Video,
-                    vec![RTCRtpEncodingParameters {
-                        rtp_coding_parameters: RTCRtpCodingParameters {
-                            ssrc: Some(transport::VIDEO_TRACK_SSRC),
-                            ..Default::default()
-                        },
-                        codec: video_codec.rtp_codec,
-                        ..Default::default()
-                    }],
-                ),
-            )
-            .unwrap(),
-        );
+        let track = crate::streaming::test_support::mock_video_track();
         struct DummyHandler;
         #[async_trait]
         impl PeerConnectionEventHandler for DummyHandler {}
@@ -686,6 +646,7 @@ mod tests {
     use super::*;
     use crate::encode::VideoCodec;
     use crate::encode::control::ControlSender;
+    use crate::streaming::test_support::make_test_offer;
     use std::sync::atomic::AtomicBool;
 
     /// 死控制面：Actor 侧无接收者，ask 走 Err(ActorDead) 兜底
@@ -715,29 +676,9 @@ mod tests {
         ))
     }
 
-    /// 最小合法视频 offer：只含 SDP 协商所需字段
-    fn test_offer() -> RTCSessionDescription {
-        let sdp = "v=0\r\n\
-o=- 1495799811084970 1 IN IP4 127.0.0.1\r\n\
-s=-\r\n\
-t=0 0\r\n\
-a=group:BUNDLE 0\r\n\
-m=video 9 UDP/TLS/RTP/SAVPF 102\r\n\
-c=IN IP4 0.0.0.0\r\n\
-a=rtcp:9 IN IP4 0.0.0.0\r\n\
-a=ice-ufrag:testufrag\r\n\
-a=ice-pwd:testpassword01234567890123\r\n\
-a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n\
-a=setup:actpass\r\n\
-a=mid:0\r\n\
-a=sendrecv\r\n\
-a=rtpmap:102 H264/90000\r\n";
-        rtc::peer_connection::sdp::RTCSessionDescription::offer(sdp.to_string()).unwrap()
-    }
-
     #[tokio::test]
     async fn test_streaming_session_establish_and_close() {
-        let offer = test_offer();
+        let offer = make_test_offer();
         let initial_profile = StreamingProfile::new(1920, 1080, 60, 12_400_000);
 
         let engine = test_engine();
@@ -844,7 +785,7 @@ a=rtpmap:102 H264/90000\r\n";
         let initial_profile = StreamingProfile::new(1920, 1080, 60, 12_400_000);
         let (session, _answer) = StreamingSession::establish(
             &engine,
-            test_offer(),
+            make_test_offer(),
             initial_profile,
             VideoCodec::H264,
             handler,
@@ -890,22 +831,7 @@ a=rtpmap:102 H264/90000\r\n";
 
     #[tokio::test]
     async fn test_establish_session_drop_breaks_reference_cycle() {
-        let sdp = "v=0\r\n\
-o=- 0 0 IN IP4 127.0.0.1\r\n\
-s=-\r\n\
-t=0 0\r\n\
-a=group:BUNDLE 0\r\n\
-m=video 9 UDP/TLS/RTP/SAVPF 102\r\n\
-c=IN IP4 0.0.0.0\r\n\
-a=rtcp:9 IN IP4 0.0.0.0\r\n\
-a=ice-ufrag:testufrag\r\n\
-a=ice-pwd:testpassword01234567890123\r\n\
-a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n\
-a=setup:actpass\r\n\
-a=mid:0\r\n\
-a=sendrecv\r\n\
-a=rtpmap:102 H264/90000\r\n";
-        let offer = RTCSessionDescription::offer(sdp.to_string()).unwrap();
+        let offer = make_test_offer();
         let profile = StreamingProfile::new(1920, 1080, 60, 12_400_000);
         let engine = test_engine();
         let handler = Arc::new(SessionHandler::new(Arc::new(|_| {})));
