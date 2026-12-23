@@ -492,7 +492,9 @@ impl NvencSession {
 
     /// 显存槽位路径：每帧映射外部资源、编码后解映射
     ///
-    /// 主机帧走 [`Self::encode_host`]——同为登记式输入，但每帧映射时保留行距
+    /// 主机帧走 [`Self::encode_host`]——同为登记式输入，但每帧映射时保留行距。
+    /// `spec.pitch` 在此被忽略：CUDA 数组输入不接受行距，`pic_params` 的
+    /// `inputPitch` 必须为 0。
     pub(super) fn encode_from_resource(
         &mut self,
         registered: RegisteredResource,
