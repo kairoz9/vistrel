@@ -213,13 +213,7 @@ fn negotiate_offer<'caller>(
             backend_token.as_deref(),
         ))
         .encode();
-    match env.new_string(resp_str) {
-        Ok(output) => Ok(output),
-        Err(_) => {
-            log::error!("negotiateOffer 创建 Java 字符串失败");
-            Ok(JString::default())
-        }
-    }
+    env.new_string(resp_str)
 }
 
 /// negotiateOffer 线上请求的处理函数：存活守卫、offer 反序列化、几何与编码偏好
@@ -358,10 +352,7 @@ fn apply_profile<'caller>(
         .runtime
         .block_on(handle_apply_profile(engine, width, height, fps, bpp))
         .encode();
-    match env.new_string(resp_str) {
-        Ok(s) => Ok(s),
-        Err(_) => Ok(JString::default()),
-    }
+    env.new_string(resp_str)
 }
 
 /// applyProfile 线上请求的处理函数：几何透传与应答整形都在这里，
@@ -514,10 +505,7 @@ fn query_encoder_caps<'caller>(
     // 纯读内存，不碰设备。data 是本机全部可用后端及其 codec 与显卡名，由 Java 侧解析缓存
     // ——诊断界面按会话后端查表，显存直通门控按有无硬编判定，都从这一份快照派生。
     let json = Reply::ok(encode::encoder_caps()).encode();
-    match env.new_string(json) {
-        Ok(s) => Ok(s),
-        Err(_) => Ok(JString::default()),
-    }
+    env.new_string(json)
 }
 
 const _: jni::NativeMethod = native_method! {
@@ -533,10 +521,12 @@ fn import_vram_slots<'caller>(
     flat: JPrimitiveArray<'caller, jlong>,
 ) -> jni::errors::Result<JString<'caller>> {
     let json = import_vram_slots_reply(env, flat).encode();
-    match env.new_string(json) {
-        Ok(s) => Ok(s),
-        Err(_) => Ok(JString::default()),
-    }
+    env.new_string(json)
+}
+
+/// 只携带结果码的 data 信封：槽位协议的成功/失败都以整数字段回传
+fn code_reply(status: ControlStatus) -> Reply {
+    Reply::ok(serde_json::json!({ "code": status.code() }))
 }
 
 /// 槽位整批导入：Actor 完成驱动导入后，由 Native 分配并回送绑定句柄。
@@ -546,28 +536,28 @@ fn import_vram_slots_reply<'caller>(
 ) -> Reply {
     // 0. 硬编能力预检：读启动期建立的快照，本机无硬编时直接拒绝
     if encode::hardware_backends().is_none() {
-        return Reply::ok(serde_json::json!({ "code": ControlStatus::EncoderUnavailable as i32 }));
+        return code_reply(ControlStatus::EncoderUnavailable);
     }
 
     // 整批处理：Java 决定槽位数量，Native 只按协议切分收到的数组
     let Ok(len) = flat.len(env) else {
         log::error!("显存槽位批量注册失败: 无法读取数组长度");
-        return Reply::ok(serde_json::json!({ "code": ControlStatus::VramFault as i32 }));
+        return code_reply(ControlStatus::VramFault);
     };
     if len == 0 || !len.is_multiple_of(FLAT_STRIDE) {
         log::error!("显存槽位批量注册失败: 数组长度 {len} 不是 {FLAT_STRIDE} 的正整数倍");
-        return Reply::ok(serde_json::json!({ "code": ControlStatus::VramFault as i32 }));
+        return code_reply(ControlStatus::VramFault);
     }
 
     let mut buf = vec![0i64; len];
     if flat.get_region(env, 0, &mut buf).is_err() {
         log::error!("显存槽位批量注册失败: 读取数组元素失败");
-        return Reply::ok(serde_json::json!({ "code": ControlStatus::VramFault as i32 }));
+        return code_reply(ControlStatus::VramFault);
     }
 
     let Some(slots) = VramSlotDescriptor::parse_batch(&buf) else {
         log::error!("显存槽位批量注册失败: 描述符解析失败");
-        return Reply::ok(serde_json::json!({ "code": ControlStatus::VramFault as i32 }));
+        return code_reply(ControlStatus::VramFault);
     };
     if let Some(bad) = slots
         .iter()
@@ -575,22 +565,22 @@ fn import_vram_slots_reply<'caller>(
     {
         log::error!("显存槽位批量注册失败: 槽位索引 {} 越界", bad.slot_idx);
         // 未进入导入：描述符在此析构并关闭原始句柄
-        return Reply::ok(serde_json::json!({ "code": ControlStatus::VramFault as i32 }));
+        return code_reply(ControlStatus::VramFault);
     }
 
     // 派发控制命令给 Actor；绑定句柄由 Native 在导入成功时分配并回送
     let engine = get_global().streaming_engine.load();
     let Some(engine) = engine.as_ref() else {
-        return Reply::ok(serde_json::json!({ "code": ControlStatus::ActorDead as i32 }));
+        return code_reply(ControlStatus::ActorDead);
     };
     let pipeline = engine.video();
     let owner = std::thread::current().id();
     match pipeline.import_vram_slots(owner, slots) {
         Ok(handle) => Reply::ok(serde_json::json!({
-            "code": ControlStatus::Ok as i32,
+            "code": ControlStatus::Ok.code(),
             "handle": handle,
         })),
-        Err(status) => Reply::ok(serde_json::json!({ "code": status as i32 })),
+        Err(status) => code_reply(status),
     }
 }
 
@@ -658,10 +648,7 @@ fn clear_vram_slots<'caller>(
 ) -> jni::errors::Result<JString<'caller>> {
     let code = clear_vram_slots_code(handle);
     let json = Reply::ok(serde_json::json!(code)).encode();
-    match env.new_string(json) {
-        Ok(s) => Ok(s),
-        Err(_) => Ok(JString::default()),
-    }
+    env.new_string(json)
 }
 
 /// 槽位注销的领域结局：返回 `ControlStatus` 判别值，由外层统一装进 data。
@@ -710,10 +697,7 @@ fn stall_diagnostics<'caller>(
         .and_then(|engine| engine.video().stall_stage(handle as u64))
         .map(EncodeStage::describe)
         .unwrap_or_else(|| "引擎未运行".to_string());
-    match env.new_string(label) {
-        Ok(s) => Ok(s),
-        Err(_) => Ok(JString::default()),
-    }
+    env.new_string(label)
 }
 
 const _: jni::NativeMethod = native_method! {
