@@ -134,10 +134,7 @@ fn start_engine<'caller>(
             .collect::<Vec<_>>(),
     )
     .unwrap_or_else(|_| "[]".to_string());
-    match env.new_string(receipt) {
-        Ok(s) => Ok(s),
-        Err(_) => Ok(JString::default()),
-    }
+    env.new_string(receipt)
 }
 
 const _: jni::NativeMethod = native_method! {
