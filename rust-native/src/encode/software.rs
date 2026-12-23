@@ -132,8 +132,7 @@ fn candidate_sources(dir: &Path, lib_name: &str) -> Vec<PathBuf> {
 fn install(source: &Path) -> Result<PathBuf, String> {
     if source.extension().and_then(|e| e.to_str()) != Some("bz2") {
         // 直接给定的库文件与解压产物用同一把白名单尺子：不通过即视为不可用
-        OpenH264API::from_blob_path(source)
-            .map_err(|e| format!("白名单校验失败 ({source:?}): {e:?}"))?;
+        validate_library(source)?;
         return Ok(source.to_path_buf());
     }
     let final_path = source.with_extension("");
@@ -143,17 +142,24 @@ fn install(source: &Path) -> Result<PathBuf, String> {
     let mut out = std::fs::File::create(&final_path)
         .map_err(|e| format!("创建库文件失败 ({final_path:?}): {e}"))?;
     let copied = std::io::copy(&mut decoder, &mut out);
+    // 校验会加载产物：必须先关闭写句柄（Windows 下打开中的文件不可加载）
     drop(out);
-    if let Err(e) = copied {
+    let installed = copied
+        .map_err(|e| format!("解压失败 ({source:?} → {final_path:?}): {e}"))
+        .and_then(|_| validate_library(&final_path));
+    if let Err(e) = installed {
         let _ = std::fs::remove_file(&final_path);
-        return Err(format!("解压失败 ({source:?} → {final_path:?}): {e}"));
-    }
-    if let Err(e) = OpenH264API::from_blob_path(&final_path) {
-        let _ = std::fs::remove_file(&final_path);
-        return Err(format!("白名单校验失败 ({final_path:?}): {e:?}"));
+        return Err(e);
     }
     let _ = std::fs::remove_file(source);
     Ok(final_path)
+}
+
+/// 白名单校验：SHA-256 固定哈希不匹配即视为不可用
+fn validate_library(path: &Path) -> Result<(), String> {
+    OpenH264API::from_blob_path(path)
+        .map(|_| ())
+        .map_err(|e| format!("白名单校验失败 ({path:?}): {e:?}"))
 }
 
 /// 每次构造现场 dlopen 并做 SHA-256 白名单校验；不缓存句柄，避免跨编码器共享

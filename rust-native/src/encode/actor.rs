@@ -502,7 +502,7 @@ impl EncoderActor {
             if code == ControlStatus::Ok {
                 return Ok(self.finish_prepare());
             }
-            // 软编是最后一个候选，它也会失败只可能是 OpenH264 库缺失
+            // 软编在启用时恒为最后一个候选，它失败只可能是 OpenH264 库缺失
             last_error = code;
         }
         log::error!("协商落账失败：候选后端全部创建失败（{last_error:?}）");
