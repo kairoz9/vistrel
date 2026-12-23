@@ -95,7 +95,26 @@ pub fn vui() -> StdVideoH265SequenceParameterSetVui {
     }
 }
 
-/// 码流 `general_level_idc`（level × 30）→ `StdVideoH265LevelIdc` 枚举
+/// H.265 `general_level_idc` ↔ `StdVideoH265LevelIdc` 枚举对照表
+///
+/// 单一事实源：两个方向都由它派生；左为语法值（level × 30），右为 std 枚举。
+pub(super) const LEVELS: [(u32, u32); 13] = [
+    (30, 0),   // 1.0
+    (60, 1),   // 2.0
+    (63, 2),   // 2.1
+    (90, 3),   // 3.0
+    (93, 4),   // 3.1
+    (120, 5),  // 4.0
+    (123, 6),  // 4.1
+    (150, 7),  // 5.0
+    (153, 8),  // 5.1
+    (156, 9),  // 5.2
+    (180, 10), // 6.0
+    (183, 11), // 6.1
+    (186, 12), // 6.2
+];
+
+/// H.265 码流 `general_level_idc`（level × 30）→ `StdVideoH265LevelIdc` 枚举
 ///
 /// std 字段是枚举（0 = 1.0 … 12 = 6.2），不是语法元素；直接填 123 这类值会被驱动
 /// 当成越界枚举序列化。未知值必须报错——调用方还要拿它和驱动上限比较。
@@ -103,46 +122,25 @@ pub fn vui() -> StdVideoH265SequenceParameterSetVui {
 pub(in crate::encode::hardware::vulkan) fn level_to_vk(
     general_level_idc: u32,
 ) -> Result<u32, String> {
-    match general_level_idc {
-        30 => Ok(0),   // 1.0
-        60 => Ok(1),   // 2.0
-        63 => Ok(2),   // 2.1
-        90 => Ok(3),   // 3.0
-        93 => Ok(4),   // 3.1
-        120 => Ok(5),  // 4.0
-        123 => Ok(6),  // 4.1
-        150 => Ok(7),  // 5.0
-        153 => Ok(8),  // 5.1
-        156 => Ok(9),  // 5.2
-        180 => Ok(10), // 6.0
-        183 => Ok(11), // 6.1
-        186 => Ok(12), // 6.2
-        _ => Err(format!(
-            "H.265 general_level_idc {general_level_idc} 没有对应的 StdVideoH265LevelIdc 枚举"
-        )),
-    }
+    LEVELS
+        .iter()
+        .find(|(syntax, _)| *syntax == general_level_idc)
+        .map(|(_, std)| *std)
+        .ok_or_else(|| {
+            format!(
+                "H.265 general_level_idc {general_level_idc} 没有对应的 StdVideoH265LevelIdc 枚举"
+            )
+        })
 }
 
 /// `StdVideoH265LevelIdc` 枚举 → 码流 `general_level_idc`（与 [`level_to_vk`] 互逆）
 ///
 /// 未知枚举返回 `None`。
-pub(in crate::encode::hardware::vulkan) fn level_from_vk(vk: u32) -> Option<u32> {
-    match vk {
-        0 => Some(30),
-        1 => Some(60),
-        2 => Some(63),
-        3 => Some(90),
-        4 => Some(93),
-        5 => Some(120),
-        6 => Some(123),
-        7 => Some(150),
-        8 => Some(153),
-        9 => Some(156),
-        10 => Some(180),
-        11 => Some(183),
-        12 => Some(186),
-        _ => None,
-    }
+pub(in crate::encode::hardware::vulkan) fn level_from_vk(std: u32) -> Option<u32> {
+    LEVELS
+        .iter()
+        .find(|(_, vk)| *vk == std)
+        .map(|(syntax, _)| *syntax)
 }
 
 /// profile / tier / level

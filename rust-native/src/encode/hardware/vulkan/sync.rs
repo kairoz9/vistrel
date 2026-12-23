@@ -157,18 +157,23 @@ pub(super) fn image_barrier_all_layers(
     barrier
 }
 
-/// 整张图、单 mip、指定层数的 `COLOR` 子资源范围
-///
-/// 视图创建与屏障都要它；写成函数而不是在各处抄字面量，改一处就够。
-/// 单层图传 1，数组图（DPB）传槽位数 —— 视图必须覆盖全部层。
-pub(super) fn color_range_layers(layers: u32) -> vk::ImageSubresourceRange {
+/// 整图、单 mip 的子资源范围：`aspect` 指定平面，`layers` 为覆盖的数组层数
+pub(super) fn image_range(aspect: vk::ImageAspectFlags, layers: u32) -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange {
-        aspect_mask: vk::ImageAspectFlags::COLOR,
+        aspect_mask: aspect,
         base_mip_level: 0,
         level_count: 1,
         base_array_layer: 0,
         layer_count: layers,
     }
+}
+
+/// 整张图、单 mip、`COLOR` aspect 的子资源范围
+///
+/// 视图创建与屏障都要它；写成函数而不是在各处抄字面量，改一处就够。
+/// 单层图传 1，数组图（DPB）传槽位数 —— 视图必须覆盖全部层。
+pub(super) fn color_range_layers(layers: u32) -> vk::ImageSubresourceRange {
+    image_range(vk::ImageAspectFlags::COLOR, layers)
 }
 
 /// 单个平面的布局转换屏障
@@ -193,13 +198,7 @@ pub(super) fn plane_barrier(
         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .image(image)
-        .subresource_range(vk::ImageSubresourceRange {
-            aspect_mask: aspect,
-            base_mip_level: 0,
-            level_count: 1,
-            base_array_layer: 0,
-            layer_count: 1,
-        })
+        .subresource_range(image_range(aspect, 1))
 }
 
 /// 把一组图像屏障录进命令缓冲（Synchronization2）

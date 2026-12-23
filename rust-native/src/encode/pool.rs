@@ -294,6 +294,11 @@ impl FrameBuf {
         self.block.as_ref().expect("帧缓冲已归还")
     }
 
+    fn block_mut(&mut self) -> &mut HostBlock {
+        // 与 `block` 同一不变量：只在本结构析构时取出
+        self.block.as_mut().expect("帧缓冲已归还")
+    }
+
     /// 就地补齐到编码尺寸：右侧复制行尾采样、底部复制最后一行
     ///
     /// 编码尺寸只有编码线程知道；校验先于补齐——免补的帧也可能是旧几何的错帧
@@ -326,7 +331,7 @@ impl FrameBuf {
             return Ok(());
         }
         let total = nv12_len(coded_w, coded_h);
-        let buf = self.block.as_mut().expect("帧缓冲已归还").as_mut_slice();
+        let buf = self.block_mut().as_mut_slice();
         if total > buf.len() {
             return Err(format!(
                 "主机帧容量不足: 需要 {total} 字节, 容量 {}",
@@ -376,7 +381,7 @@ impl FrameBuf {
         src: &[u8],
         display: Option<(usize, usize)>,
     ) -> Result<(), String> {
-        let block = self.block.as_mut().expect("帧缓冲已归还");
+        let block = self.block_mut();
         let capacity = block.capacity();
         if src.len() > capacity {
             return Err(format!(

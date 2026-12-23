@@ -465,7 +465,16 @@ pub(crate) mod test_support {
     use crate::encode::control::{ControlCommand, ControlSender, ControlStatus};
     use crate::encode::encoder::EncodeBackendKind;
     use crate::encode::frame::FrameInbox;
+    use crate::streaming::transport::{VIDEO_CLOCK_RATE, VIDEO_TRACK_SSRC, h264_sdp_fmtp};
+    use rtc::peer_connection::configuration::media_engine::MIME_TYPE_H264;
+    use rtc::rtp_transceiver::rtp_sender::{
+        RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
+        RtpCodecKind,
+    };
+    use std::time::Instant;
     use tokio::sync::Notify;
+    use webrtc::media_stream::MediaStreamTrack;
+    use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 
     /// 假 Actor 转发出来的命令摘要：只保留断言要看的几个事实，避免用字符串当命令名
     #[derive(Debug, Clone, Copy)]
@@ -576,6 +585,40 @@ a=mid:0\r\n\
 a=sendrecv\r\n\
 a=rtpmap:102 H264/90000\r\n";
         RTCSessionDescription::offer(sdp.to_string()).unwrap()
+    }
+
+    /// 未绑定 PeerConnection 的 H.264 视频轨：真实写入必 Err（覆盖写失败分支）
+    pub(crate) fn mock_video_track() -> Arc<TrackLocalStaticSample> {
+        let video_codec = RTCRtpCodecParameters {
+            rtp_codec: RTCRtpCodec {
+                mime_type: MIME_TYPE_H264.to_owned(),
+                clock_rate: VIDEO_CLOCK_RATE,
+                channels: 0,
+                sdp_fmtp_line: h264_sdp_fmtp(1920, 1080, 60, 20_000),
+                rtcp_feedback: vec![],
+            },
+            payload_type: 102,
+        };
+        Arc::new(
+            TrackLocalStaticSample::new(
+                Instant::now(),
+                MediaStreamTrack::new(
+                    "mock-stream".to_string(),
+                    "mock-video".to_string(),
+                    "video".to_string(),
+                    RtpCodecKind::Video,
+                    vec![RTCRtpEncodingParameters {
+                        rtp_coding_parameters: RTCRtpCodingParameters {
+                            ssrc: Some(VIDEO_TRACK_SSRC),
+                            ..Default::default()
+                        },
+                        codec: video_codec.rtp_codec,
+                        ..Default::default()
+                    }],
+                ),
+            )
+            .expect("测试轨道必须能建起来"),
+        )
     }
 }
 

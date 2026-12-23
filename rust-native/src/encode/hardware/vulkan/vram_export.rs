@@ -41,6 +41,10 @@ const SEM_HANDLE_TYPE: vk::ExternalSemaphoreHandleTypeFlags =
 const SEM_HANDLE_TYPE: vk::ExternalSemaphoreHandleTypeFlags =
     vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_WIN32;
 
+/// 故障注入：下一次 `build_slot` 在 image/memory 登记之后失败（仅测试）
+#[cfg(test)]
+static FAIL_AFTER_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// 导出槽位的生产者替身
 ///
 /// 持有独立的 instance（随 [`VideoDevice`] 存活）与全部导出资源。析构不影响编码器
@@ -94,6 +98,9 @@ impl VramSlotProducer {
     }
 
     /// 建第 `idx` 个槽位：导出型图 + 专用可导显存 + 导出型时间线信号量
+    ///
+    /// 句柄一建成就写进字段：本槽后续任一步失败时，已建资源随 [`Drop`](Self::drop)
+    /// 统一回收，不会留下未登记的半成品。
     fn build_slot(&mut self, idx: usize) -> Result<(), String> {
         let (width, height) = (self.width, self.height);
         let device = self.device.device();
@@ -122,6 +129,7 @@ impl VramSlotProducer {
         // SAFETY: image_info 及其 pNext 在调用期间存活
         let image = unsafe { device.create_image(&image_info, None) }
             .map_err(|e| format!("槽位 {idx} 导出图像创建失败: {e:?}"))?;
+        self.images[idx] = Some(image);
 
         // SAFETY: image 为上一行刚创建成功的本设备图像句柄，尚未销毁
         let requirements = unsafe { device.get_image_memory_requirements(image) };
@@ -147,9 +155,16 @@ impl VramSlotProducer {
         // SAFETY: alloc_info 及其 pNext 在调用期间存活
         let memory = unsafe { device.allocate_memory(&alloc_info, None) }
             .map_err(|e| format!("槽位 {idx} 导出显存分配失败: {e:?}"))?;
+        self.memories[idx] = Some(memory);
         // SAFETY: image 与 memory 均刚创建成功；专用分配 offset 固定为 0
         unsafe { device.bind_image_memory(image, memory, 0) }
             .map_err(|e| format!("槽位 {idx} 导出显存绑定失败: {e:?}"))?;
+
+        // 故障注入点：image 与 memory 已登记，信号量尚未创建
+        #[cfg(test)]
+        if FAIL_AFTER_MEMORY.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return Err("测试注入：绑定后失败".to_string());
+        }
 
         let mut type_info = vk::SemaphoreTypeCreateInfo::default()
             .semaphore_type(vk::SemaphoreType::TIMELINE)
@@ -162,9 +177,6 @@ impl VramSlotProducer {
         // SAFETY: sem_info 及其 pNext 在调用期间存活
         let semaphore = unsafe { device.create_semaphore(&sem_info, None) }
             .map_err(|e| format!("槽位 {idx} 导出信号量创建失败: {e:?}"))?;
-
-        self.images[idx] = Some(image);
-        self.memories[idx] = Some(memory);
         self.semaphores[idx] = Some(semaphore);
         self.slot_sizes[idx] = requirements.size;
         Ok(())
@@ -428,5 +440,25 @@ impl Drop for VramSlotProducer {
                 device.free_memory(memory, None);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// 建造中途失败不得留下半成品：已登记的 image/memory 由 Drop 各回收一次
+    ///
+    /// 注入点在绑定成功之后、信号量创建之前。回收若重复或漏掉，随后新建生产者会
+    /// 因驱动错误（或 validation 报错）失败；设备保持可用即证明清理路径正确。
+    #[test]
+    #[ignore = "requires GPU"]
+    fn test_build_slot_failure_reclaims_partial_resources() {
+        FAIL_AFTER_MEMORY.store(true, Ordering::Relaxed);
+        let failed = VramSlotProducer::open(64, 64);
+        FAIL_AFTER_MEMORY.store(false, Ordering::Relaxed);
+        assert!(failed.is_err(), "注入的失败必须上抛");
+        VramSlotProducer::open(64, 64).expect("失败清理后设备必须仍可用");
     }
 }

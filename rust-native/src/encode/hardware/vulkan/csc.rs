@@ -266,7 +266,7 @@ impl ColorConverter {
         );
         let set_layout = res.set_layout.expect("描述符布局刚创建");
 
-        // 6. 管线布局：一个推送式描述符布局 + 8 字节推送常量
+        // 4. 管线布局：一个推送式描述符布局 + 16 字节推送常量（目标/源宽高各 4 个 u32）
         let push_range = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .offset(0)
@@ -285,7 +285,7 @@ impl ColorConverter {
         );
         let pipeline_layout = res.pipeline_layout.expect("管线布局刚创建");
 
-        // 7. 着色器模块。`read_spv` 接管三件事：长度必须是 4 的倍数、校验魔数、按 u32 组装。
+        // 5. 着色器模块。`read_spv` 接管三件事：长度必须是 4 的倍数、校验魔数、按 u32 组装。
         //    第三件是必须的 —— `include_bytes!` 给的对齐只有 1，把 `&[u8]` 直接当 `&[u32]`
         //    用是 UB。它顺带处理了大端文件，并且返回的 `Vec<u32>` 天然对齐。
         //    这里只额外保留「至少放得下 5 个 word 的头」：比它短的文件连魔数都读不全，
@@ -347,9 +347,9 @@ impl ColorConverter {
             );
         }
 
-        // 8. 不建描述符池：描述符每帧随命令缓冲推送，没有需要持久化的集
+        // 6. 不建描述符池：描述符每帧随命令缓冲推送，没有需要持久化的集
 
-        // 9. 命令池挂在计算队列族上
+        // 7. 命令池挂在计算队列族上
         let cmd_pool_info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
             .queue_family_index(device.compute_queue_family());
@@ -368,7 +368,7 @@ impl ColorConverter {
                 .map_err(|e| format!("CSC 命令缓冲分配失败: {e:?}"))?[0],
         );
 
-        // 10. 跨队列完成信号量：不建栅栏（理由见模块文档「跨队列」说明——
+        // 8. 跨队列完成信号量：不建栅栏（理由见模块文档「跨队列」说明——
         // 完成与否由编码侧对信号量的等待传递过来）
         // SAFETY: 默认 SemaphoreCreateInfo，初始为未触发状态
         res.semaphore = Some(
@@ -681,12 +681,7 @@ impl ColorConverter {
         source: vk::Extent2D,
         wait: Option<(vk::Semaphore, u64)>,
     ) -> Result<vk::ImageLayout, String> {
-        if self.pending {
-            return Err(
-                "上一次 CSC 提交尚未确认完成：请先等待包含其信号量的那次提交，再调用 finish"
-                    .to_string(),
-            );
-        }
+        self.ensure_idle()?;
         // 外部槽位的视图每帧可能不同，而推送发生在录制期——不需要缓存或改写，
         // 直接用当前帧的视图推一次。
 

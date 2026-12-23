@@ -102,7 +102,7 @@ pub(in crate::encode::hardware::vulkan) fn probe(
         caps = caps.push(&mut intra_caps);
     }
 
-    // SAFETY: 同 probe_h264
+    // SAFETY: 同 `h264::caps::probe`：结构体均在栈上且 pNext 链指向它们，调用期间全部存活
     unsafe { video.get_physical_device_video_capabilities(pd, &video_profile, &mut caps) }
         .map_err(|e| format!("{e:?}"))?;
     let mut out = CodecCaps::default();

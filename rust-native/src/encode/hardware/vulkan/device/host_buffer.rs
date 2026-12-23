@@ -122,25 +122,20 @@ impl HostBuffer {
                 .device()
                 .map_memory(memory, 0, size, vk::MemoryMapFlags::empty())
         };
-        let ptr = match ptr {
-            Ok(ptr) => match NonNull::new(ptr as *mut u8) {
-                Some(ptr) => ptr,
-                None => {
-                    // SAFETY: buffer 与 memory 均已创建且尚未销毁，此处各归还一次
-                    unsafe {
-                        device.device().destroy_buffer(buffer, None);
-                        device.device().free_memory(memory, None);
-                    }
-                    return Err(format!("{what}映射返回空指针"));
-                }
-            },
+        let mapped = ptr
+            .map_err(|e| format!("{what}映射失败: {e:?}"))
+            .and_then(|ptr| {
+                NonNull::new(ptr as *mut u8).ok_or_else(|| format!("{what}映射返回空指针"))
+            });
+        let ptr = match mapped {
+            Ok(ptr) => ptr,
             Err(e) => {
                 // SAFETY: buffer 与 memory 均已创建且尚未销毁，此处各归还一次
                 unsafe {
                     device.device().destroy_buffer(buffer, None);
                     device.device().free_memory(memory, None);
                 }
-                return Err(format!("{what}映射失败: {e:?}"));
+                return Err(e);
             }
         };
 
@@ -225,18 +220,23 @@ impl HostBuffer {
         Ok(())
     }
 
+    /// 映射区间 `[0, len)` 的只读视图：越界即拒绝
+    ///
+    /// 调用方保证这 `len` 字节此刻没有并发写者（GPU 侧提交已完成）。
+    fn mapped(&self, len: usize) -> Result<&[u8], String> {
+        if len as u64 > self.size {
+            return Err(format!("读取长度 {len} 超出缓冲大小 {}", self.size));
+        }
+        // SAFETY: ptr 覆盖 [0, size)，len 已按 size 校验；无并发写者由调用方保证
+        Ok(unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), len) })
+    }
+
     /// 读出前 `len` 字节
     ///
     /// 由 GPU 写入的内容必须等提交完成后才读：本后端的编码路径在等过栅栏之后才调用它。
     pub fn read(&self, len: usize) -> Result<Vec<u8>, String> {
-        if len as u64 > self.size {
-            return Err(format!("读取长度 {len} 超出缓冲大小 {}", self.size));
-        }
-        // SAFETY: ptr 覆盖 [0, size)，len 已按 size 校验；调用方保证这 len 字节
-        // 此刻没有并发写者（GPU 侧提交已完成）
-        let src = unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), len) };
         // `to_vec` 直接分配 + 拷贝，不像 `vec![0; len]` 那样先清零再整体覆盖一遍
-        Ok(src.to_vec())
+        Ok(self.mapped(len)?.to_vec())
     }
 
     /// 读出前 `len` 字节，并在前面拼一段前缀——单次分配
@@ -244,11 +244,7 @@ impl HostBuffer {
     /// 给 IDR 帧用：参数集（SPS/PPS 等）拼在码流最前面，避免「read 一份 + 再拼一份」
     /// 两次分配与拷贝。前置条件同 [`HostBuffer::read`]。
     pub fn read_with_prefix(&self, prefix: &[u8], len: usize) -> Result<Vec<u8>, String> {
-        if len as u64 > self.size {
-            return Err(format!("读取长度 {len} 超出缓冲大小 {}", self.size));
-        }
-        // SAFETY: 同 `read`，ptr 覆盖 [0, size)、len 已校验、无并发写者
-        let src = unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), len) };
+        let src = self.mapped(len)?;
         let mut out = Vec::with_capacity(prefix.len() + len);
         out.extend_from_slice(prefix);
         out.extend_from_slice(src);

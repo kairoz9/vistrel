@@ -4,8 +4,8 @@ use crate::encode::VideoCodec;
 
 /// 让一个 GOP 内的 `frame_num` 不重复所需的最小位宽（`log2(MaxFrameNum)`）
 pub(in crate::encode::hardware::vulkan) fn frame_num_bits(gop_length: u32) -> u32 {
-    let needed = gop_length.saturating_add(1).max(16);
-    // ceil_log2：needed 不是 2 的幂时也要装得下
+    let needed = gop_length.saturating_add(1);
+    // ceil_log2：needed 不是 2 的幂时也要装得下；下限 4 位即 MaxFrameNum ≥ 16
     let bits = 32 - needed.saturating_sub(1).leading_zeros();
     bits.clamp(4, 12)
 }

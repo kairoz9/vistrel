@@ -134,6 +134,17 @@ fn test_level_to_vk() {
     assert!(level_to_vk(43).is_err(), "不存在的语法值必须拒绝");
 }
 
+/// 对照表双向一致：每个表项都能原样往返
+///
+/// 两个方向共用一张表后，编译器不再强制两侧对称；这条用例把对称性钉回来。
+#[test]
+fn test_level_table_round_trips() {
+    for (syntax, std) in LEVELS {
+        assert_eq!(level_to_vk(syntax), Ok(std), "语法值 {syntax} 正向映射失败");
+        assert_eq!(level_from_vk(std), Some(syntax), "枚举 {std} 逆向映射失败");
+    }
+}
+
 /// VUI：BT.709 + Limited Range——缺了它解码器按 BT.601 猜，整片偏色
 #[test]
 fn test_vui_bt709_limited() {

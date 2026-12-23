@@ -230,6 +230,17 @@ impl VideoPipeline {
         }
     }
 
+    /// 按句柄取当前代绑定：无绑定或句柄不属于当前代时 `None`
+    ///
+    /// 旧代绑定本就由在途帧保活，这里的克隆只延长读到的那一代，不改变换代语义。
+    fn binding_for(&self, handle: u64) -> Option<Arc<VramBinding>> {
+        self.binding
+            .load()
+            .as_ref()
+            .filter(|binding| binding.handle() == handle)
+            .cloned()
+    }
+
     /// 投递一帧显存直通画面：`handle` 来自导入，`slot` 选自 `vram_slot_state` 快照。
     ///
     /// 句柄、线程、槽位任一不符都在入口拒绝；绑定载入后仍可能被 Actor 换代，
@@ -242,13 +253,9 @@ impl VideoPipeline {
         birth_nanos: u64,
         sync_value: u64,
     ) -> ControlStatus {
-        let current = self.binding.load();
-        let Some(binding) = current.as_ref() else {
+        let Some(binding) = self.binding_for(handle) else {
             return ControlStatus::StaleBinding;
         };
-        if binding.handle() != handle {
-            return ControlStatus::StaleBinding;
-        }
         if binding.owner() != std::thread::current().id() {
             log::error!(
                 "显存槽位推送线程不是导入线程: owner={:?}, current={:?}",
@@ -277,21 +284,13 @@ impl VideoPipeline {
 
     /// 当前在途掩码与心跳快照：游戏侧每 tick 调用一次，同时刷新停滞判定基准
     pub(crate) fn vram_slot_state(&self, handle: u64) -> SlotStateSnapshot {
-        let current = self.binding.load();
-        let Some(binding) = current.as_ref() else {
+        let Some(binding) = self.binding_for(handle) else {
             return SlotStateSnapshot {
                 status: ControlStatus::StaleBinding,
                 in_flight: 0,
                 heartbeat: 0,
             };
         };
-        if binding.handle() != handle {
-            return SlotStateSnapshot {
-                status: ControlStatus::StaleBinding,
-                in_flight: 0,
-                heartbeat: 0,
-            };
-        }
         let status = if binding.is_poisoned() {
             ControlStatus::Poisoned
         } else {
@@ -306,11 +305,7 @@ impl VideoPipeline {
 
     /// 句柄有效时返回编码路径当前阶段码（诊断冷路径）
     pub(crate) fn stall_stage(&self, handle: u64) -> Option<u64> {
-        let current = self.binding.load();
-        current
-            .as_ref()
-            .filter(|binding| binding.handle() == handle)
-            .map(|_| self.stage.get())
+        self.binding_for(handle).map(|_| self.stage.get())
     }
 
     /// 关停编码线程：投递 Shutdown 后**有界**等待
@@ -353,14 +348,20 @@ mod tests {
     use crate::encode::pool::{HOST_SLOT_BYTES, HostBlock};
     use tokio::sync::Notify;
 
-    /// 投递只落原始字节与采集几何：编码尺寸不在生产者视野里，补齐在编码线程做
-    #[test]
-    fn test_push_host_frame_carries_display_and_raw_bytes() {
+    /// 测试管线：独立门铃与收件箱，控制面只保留发送端
+    fn test_pipeline() -> (VideoPipeline, Arc<FrameInbox>) {
         let doorbell = Arc::new(Notify::new());
         let inbox = Arc::new(FrameInbox::new(Arc::clone(&doorbell)));
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let pipeline =
             VideoPipeline::assemble(ControlSender::new(tx, doorbell), Arc::clone(&inbox));
+        (pipeline, inbox)
+    }
+
+    /// 投递只落原始字节与采集几何：编码尺寸不在生产者视野里，补齐在编码线程做
+    #[test]
+    fn test_push_host_frame_carries_display_and_raw_bytes() {
+        let (pipeline, inbox) = test_pipeline();
         pipeline
             .pool
             .attach(vec![HostBlock::Heap(vec![0u8; HOST_SLOT_BYTES])]);
@@ -397,11 +398,7 @@ mod tests {
     /// 旧句柄的推送必须被拒绝，且不触碰任何槽位
     #[test]
     fn test_stale_vram_push_is_rejected_without_touching_slots() {
-        let doorbell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&doorbell)));
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let pipeline =
-            VideoPipeline::assemble(ControlSender::new(tx, doorbell), Arc::clone(&inbox));
+        let (pipeline, inbox) = test_pipeline();
 
         let binding = VramBinding::new_for_test(3);
         pipeline.binding_slot().store(Some(Arc::clone(&binding)));
@@ -420,11 +417,7 @@ mod tests {
     /// 换代后旧句柄的快照与诊断必须失效，新句柄立即生效
     #[test]
     fn test_binding_generation_invalidates_old_snapshot_and_stage() {
-        let doorbell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&doorbell)));
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let pipeline =
-            VideoPipeline::assemble(ControlSender::new(tx, doorbell), Arc::clone(&inbox));
+        let (pipeline, _inbox) = test_pipeline();
 
         let old = VramBinding::new_for_test(2);
         pipeline.binding_slot().store(Some(Arc::clone(&old)));
@@ -459,11 +452,7 @@ mod tests {
     /// 当前句柄推送后槽位置位；载荷析构归还
     #[test]
     fn test_vram_push_marks_slot_and_drop_acks() {
-        let doorbell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&doorbell)));
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let pipeline =
-            VideoPipeline::assemble(ControlSender::new(tx, doorbell), Arc::clone(&inbox));
+        let (pipeline, inbox) = test_pipeline();
 
         let binding = VramBinding::new_for_test(3);
         pipeline.binding_slot().store(Some(Arc::clone(&binding)));
@@ -485,11 +474,7 @@ mod tests {
     /// 毒化后绑定拒绝推送，快照回报 Poisoned
     #[test]
     fn test_poisoned_binding_reports_poisoned() {
-        let doorbell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&doorbell)));
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let pipeline =
-            VideoPipeline::assemble(ControlSender::new(tx, doorbell), Arc::clone(&inbox));
+        let (pipeline, inbox) = test_pipeline();
 
         let binding = VramBinding::new_for_test(3);
         pipeline.binding_slot().store(Some(Arc::clone(&binding)));

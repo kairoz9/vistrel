@@ -72,16 +72,11 @@ impl RateLimitLog {
 
     /// 记一次发生；到达放行点则返回自上条日志起的累计次数（含本次）并清零
     pub(crate) fn record(&self) -> Option<u64> {
-        self.record_within(self.window_ms)
-    }
-
-    /// 判窗口的实体；`window_ms` 独立入口只为了让测试用 0 模拟「窗口已过」
-    fn record_within(&self, window_ms: u64) -> Option<u64> {
         let count = self.count.fetch_add(1, Ordering::Relaxed) + 1;
         // 单调毫秒，从 1 起算：0 留给「从未打过」哨兵，避免首窗时间戳与之相撞
         let now = CLOCK_BASE.elapsed().as_millis() as u64 + 1;
         let last = self.last_ms.load(Ordering::Relaxed);
-        if last != 0 && now.saturating_sub(last) < window_ms {
+        if last != 0 && now.saturating_sub(last) < self.window_ms {
             return None;
         }
         // CAS 放行：并发下只放一个赢家，输家的这条并入下一个窗口的计数
@@ -399,8 +394,7 @@ impl FrameInbox {
     /// 换代时的清空同样计入 `Superseded`：它们也是没上链路就被放手的帧，
     /// 少了这笔，账本在重建路径上就合不上
     pub fn clear(&self) {
-        let stale = self.latest.take();
-        if let Some(frame) = stale {
+        if let Some(frame) = self.latest.take() {
             self.latest.outcomes().record(FrameOutcome::Superseded);
             self.queue_discarded(frame.payload);
         }

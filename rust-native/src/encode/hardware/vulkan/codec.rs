@@ -221,9 +221,7 @@ impl CodecSpecific {
             Self::Av1(caps) => caps.coded_picture_alignment,
         }
     }
-}
 
-impl CodecSpecific {
     /// 按 codec 生成静态序列头配置
     pub(in crate::encode::hardware::vulkan) fn sequence_config(
         &self,

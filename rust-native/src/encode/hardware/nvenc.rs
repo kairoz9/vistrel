@@ -352,6 +352,7 @@ impl NvencBackend {
             pitch: 0,
             buffer_format: NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ABGR,
         };
+        // 直接拆字段借用：`session` 与 `stage` 互不相交，走 `session_mut()` 会整借 `self`
         self.session
             .as_mut()
             .ok_or_else(|| "NVENC 会话不可用".to_string())?
@@ -507,7 +508,8 @@ impl VideoEncodeBackend for NvencBackend {
                     .cuda_host()
                     .ok_or_else(|| "NVENC 收到非 CUDA 主机帧".to_string())?;
                 // 池块已按 CUDADEVICEPTR 登记（UVA 主机别名，零拷贝）：每帧映射后由
-                // 引擎经 PCIe 直读帧内容，没有 H2D 拷贝也没有主机同步点
+                // 引擎经 PCIe 直读帧内容，没有 H2D 拷贝也没有主机同步点。
+                // 直接拆字段借用，理由同 `encode_vram_slot`
                 self.session
                     .as_mut()
                     .ok_or_else(|| "NVENC 会话不可用".to_string())?

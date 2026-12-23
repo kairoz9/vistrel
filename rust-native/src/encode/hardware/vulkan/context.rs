@@ -339,13 +339,7 @@ impl VulkanInstance {
                 .enumerate_device_extension_properties(selected.physical_device)
         }
         .map_err(|e| format!("枚举设备扩展失败: {e:?}"))?;
-        let device_extensions = raw_exts
-            .iter()
-            // `extension_name_as_c_str` 是 ash 提供的安全 getter：驱动漏写 NUL 时返回 Err，
-            // 不会像 `CStr::from_ptr` 那样把越界读取变成 UB。名字不可用的扩展直接跳过
-            .filter_map(|e| e.extension_name_as_c_str().ok())
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect();
+        let device_extensions = extension_names(&raw_exts);
 
         Ok(Self {
             inner: Arc::new(InstanceInner {
@@ -552,11 +546,18 @@ fn instance_extension_names(entry: &ash::Entry) -> Result<Vec<String>, String> {
     // SAFETY: 仅枚举 loader 的实例扩展，不创建对象
     let exts = unsafe { entry.enumerate_instance_extension_properties(None) }
         .map_err(|e| format!("枚举实例扩展失败: {e:?}"))?;
-    Ok(exts
-        .iter()
+    Ok(extension_names(&exts))
+}
+
+/// 扩展属性列表 → 名字列表
+///
+/// `extension_name_as_c_str` 是 ash 提供的安全 getter：驱动漏写 NUL 时返回 Err，
+/// 不会像 `CStr::from_ptr` 那样把越界读取变成 UB。名字不可用的扩展直接跳过。
+fn extension_names(exts: &[vk::ExtensionProperties]) -> Vec<String> {
+    exts.iter()
         .filter_map(|e| e.extension_name_as_c_str().ok())
         .map(|s| s.to_string_lossy().into_owned())
-        .collect())
+        .collect()
 }
 
 /// loader 是否提供指定的实例层
