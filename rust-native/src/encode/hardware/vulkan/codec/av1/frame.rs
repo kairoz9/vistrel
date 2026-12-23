@@ -265,21 +265,8 @@ pub fn build<'a>(
         pBufferRemovalTimes: std::ptr::null(),
     };
 
-    // SAFETY: 同 picture info 的 flags，纯位域 POD，全零合法
-    let ref_flags = unsafe { std::mem::zeroed::<StdVideoEncodeAV1ReferenceInfoFlags>() };
-    let ref_info = StdVideoEncodeAV1ReferenceInfo {
-        flags: ref_flags,
-        RefFrameId: frame_idx,
-        frame_type: if is_key {
-            FRAME_TYPE_KEY
-        } else {
-            FRAME_TYPE_INTER
-        },
-        // enable_order_hint = 0：这个字段不参与码流
-        OrderHint: 0,
-        reserved1: [0; 3],
-        pExtensionHeader: std::ptr::null(),
-    };
+    // 与参考槽用的信息同一构造：同一个 std 结构，没有第二套字段来源
+    let ref_info = reference_info(frame_idx, is_key);
 
     Av1FrameStd {
         picture_info,

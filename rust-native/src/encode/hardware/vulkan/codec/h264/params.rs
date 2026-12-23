@@ -21,63 +21,51 @@ pub(super) const H264_CHROMA_420: u32 = 1;
 /// 单参考帧：IPPP，够用且让 DPB 需求最小
 pub(super) const MAX_NUM_REF_FRAMES: u8 = 1;
 
+/// H.264 语法 `level_idc` ↔ `StdVideoH264LevelIdc` 枚举对照表
+///
+/// 单一事实源：两个方向都由它派生。
+const LEVELS: [(u32, u32); 19] = [
+    (10, 0),
+    (11, 1),
+    (12, 2),
+    (13, 3),
+    (20, 4),
+    (21, 5),
+    (22, 6),
+    (30, 7),
+    (31, 8),
+    (32, 9),
+    (40, 10),
+    (41, 11),
+    (42, 12),
+    (50, 13),
+    (51, 14),
+    (52, 15),
+    (60, 16),
+    (61, 17),
+    (62, 18),
+];
+
 /// H.264 码流语法 `level_idc`（10..62）→ `StdVideoH264LevelIdc` 枚举
 ///
 /// 两者数值域不同（语法 4.2 = 42，枚举 4.2 = 12）；直接填语法值会被驱动按越界
 /// 枚举序列化。SDP 的 `profile-level-id` 仍用语法值，转换只发生在 std 边界。
 pub(in crate::encode::hardware::vulkan) fn level_to_vk(raw: u32) -> Result<u32, String> {
-    match raw {
-        10 => Ok(0),
-        11 => Ok(1),
-        12 => Ok(2),
-        13 => Ok(3),
-        20 => Ok(4),
-        21 => Ok(5),
-        22 => Ok(6),
-        30 => Ok(7),
-        31 => Ok(8),
-        32 => Ok(9),
-        40 => Ok(10),
-        41 => Ok(11),
-        42 => Ok(12),
-        50 => Ok(13),
-        51 => Ok(14),
-        52 => Ok(15),
-        60 => Ok(16),
-        61 => Ok(17),
-        62 => Ok(18),
-        _ => Err(format!(
-            "H.264 level_idc 语法值 {raw} 没有对应的 StdVideoH264LevelIdc 枚举"
-        )),
-    }
+    LEVELS
+        .iter()
+        .find(|(syntax, _)| *syntax == raw)
+        .map(|(_, std)| *std)
+        .ok_or_else(|| format!("H.264 level_idc 语法值 {raw} 没有对应的 StdVideoH264LevelIdc 枚举"))
 }
 
 /// `StdVideoH264LevelIdc` 枚举 → 码流语法 `level_idc`（与 [`level_to_vk`] 互逆）
 ///
 /// 未知枚举返回 `None`。
-pub(in crate::encode::hardware::vulkan) fn level_from_vk(vk: u32) -> Option<u32> {
-    match vk {
-        0 => Some(10),
-        1 => Some(11),
-        2 => Some(12),
-        3 => Some(13),
-        4 => Some(20),
-        5 => Some(21),
-        6 => Some(22),
-        7 => Some(30),
-        8 => Some(31),
-        9 => Some(32),
-        10 => Some(40),
-        11 => Some(41),
-        12 => Some(42),
-        13 => Some(50),
-        14 => Some(51),
-        15 => Some(52),
-        16 => Some(60),
-        17 => Some(61),
-        18 => Some(62),
-        _ => None,
-    }
+pub(in crate::encode::hardware::vulkan) fn level_from_vk(std: u32) -> Option<u32> {
+    LEVELS
+        .iter()
+        .find(|(_, vk)| *vk == std)
+        .map(|(syntax, _)| *syntax)
 }
 
 /// 序列参数集的 VUI：只声明色彩空间，不声明时序与 HRD
