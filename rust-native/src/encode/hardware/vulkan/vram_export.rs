@@ -94,6 +94,9 @@ impl VramSlotProducer {
     }
 
     /// 建第 `idx` 个槽位：导出型图 + 专用可导显存 + 导出型时间线信号量
+    ///
+    /// 句柄一建成就写进字段：本槽后续任一步失败时，已建资源随 [`Drop`](Self::drop)
+    /// 统一回收，不会留下未登记的半成品。
     fn build_slot(&mut self, idx: usize) -> Result<(), String> {
         let (width, height) = (self.width, self.height);
         let device = self.device.device();
@@ -122,6 +125,7 @@ impl VramSlotProducer {
         // SAFETY: image_info 及其 pNext 在调用期间存活
         let image = unsafe { device.create_image(&image_info, None) }
             .map_err(|e| format!("槽位 {idx} 导出图像创建失败: {e:?}"))?;
+        self.images[idx] = Some(image);
 
         // SAFETY: image 为上一行刚创建成功的本设备图像句柄，尚未销毁
         let requirements = unsafe { device.get_image_memory_requirements(image) };
@@ -147,6 +151,7 @@ impl VramSlotProducer {
         // SAFETY: alloc_info 及其 pNext 在调用期间存活
         let memory = unsafe { device.allocate_memory(&alloc_info, None) }
             .map_err(|e| format!("槽位 {idx} 导出显存分配失败: {e:?}"))?;
+        self.memories[idx] = Some(memory);
         // SAFETY: image 与 memory 均刚创建成功；专用分配 offset 固定为 0
         unsafe { device.bind_image_memory(image, memory, 0) }
             .map_err(|e| format!("槽位 {idx} 导出显存绑定失败: {e:?}"))?;
@@ -162,9 +167,6 @@ impl VramSlotProducer {
         // SAFETY: sem_info 及其 pNext 在调用期间存活
         let semaphore = unsafe { device.create_semaphore(&sem_info, None) }
             .map_err(|e| format!("槽位 {idx} 导出信号量创建失败: {e:?}"))?;
-
-        self.images[idx] = Some(image);
-        self.memories[idx] = Some(memory);
         self.semaphores[idx] = Some(semaphore);
         self.slot_sizes[idx] = requirements.size;
         Ok(())
