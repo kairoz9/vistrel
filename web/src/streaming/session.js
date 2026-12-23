@@ -34,6 +34,11 @@ export const SESSION_EVENTS = Object.freeze({
     TORN_DOWN: "torn-down",
     /** 服务端下发的信令错误（含编码偏好不可满足的拒绝原因），负载为错误文案 */
     ERROR: "error",
+    /**
+     * 不可重试的协商拒绝：会话已完成收口（isFatal、REJECTED、WS 置空）后发出，
+     * 负载 { message }；订阅方可直接重置偏好并重新发起连接
+     */
+    REJECTED: "rejected",
     /** 当前生效显示几何 {width, height}：Answer 给初值、服务端推送更新，不含编码对齐补齐边 */
     DISPLAY_GEOMETRY: "display_geometry",
 });
@@ -114,6 +119,7 @@ export class StreamingSession {
         this.lastInboundBytesTs = 0;
 
         this.currentPassword = "";
+        this.authToken = null;
         this.isKicked = false;
         this.isAuthFailed = false;
         this.isFatal = false;
@@ -172,6 +178,16 @@ export class StreamingSession {
         this.emit(SESSION_EVENTS.AUTH, result);
     }
 
+    /**
+     * 会话访问令牌：同源 WS 认证成功后的 auth_ok 帧下发，HTTP 受保护接口以 Bearer 携带；
+     * 重连 / 断线 / 认证失败即清空
+     *
+     * @returns {string|null} 当前令牌明文；未认证时为 null
+     */
+    getAuthToken() {
+        return this.authToken;
+    }
+
     getInputDataChannel() {
         return this.dataChannel;
     }
@@ -186,31 +202,40 @@ export class StreamingSession {
         this.isAuthFailed = false;
         this.isFatal = false;
         this.auth = "pending";
+        this.authToken = null;
         this.offerSent = false;
         this.currentPassword = password;
         this.clearReconnectTimer();
 
-        closeQuietly(this.ws);
+        // 先摘旧引用再关闭：旧连接的 onclose 迟到时必须因归属不符被忽略
+        const previousWs = this.ws;
         this.ws = null;
+        closeQuietly(previousWs);
         this.cleanupPeer();
 
         this.setStatus(ConnectStatus.CONNECTING);
 
         const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
-        this.ws = new WebSocket(`${wsProtocol}//${location.host}/ws`);
+        const ws = new WebSocket(`${wsProtocol}//${location.host}/ws`);
+        this.ws = ws;
 
-        // WS 就绪后才构造 PC 并生成 Offer：所有发送点天然晚于连接建立，无跨事件竞态
-        this.ws.onopen = () => {
+        // 事件归属守卫：每次 start 都换新 socket，旧 socket 迟到的 onopen/onmessage/onclose
+        // 不得触碰新会话（否则会拆掉新连接、清掉新令牌并重新排入 3 秒重连）
+        ws.onopen = () => {
+            if (this.ws !== ws) return;
             // 此刻尚未认证（认证随 offer 完成），settings 会被服务端忽略——
             // bpp 与视口由 offer 原样携带，连接建立即生效，无需单独同步
             this.createPeerConnection();
         };
 
-        this.ws.onmessage = async (event) => {
+        ws.onmessage = async (event) => {
+            if (this.ws !== ws) return;
             await this.handleSignalingMessage(event.data);
         };
 
-        this.ws.onclose = (event) => {
+        ws.onclose = (event) => {
+            if (this.ws !== ws) return;
+            this.authToken = null;
             if (this.isKicked || this.isAuthFailed || this.isFatal) return;
             this.setStatus(ConnectStatus.CLOSED);
             this.cleanupPeer();
@@ -227,7 +252,8 @@ export class StreamingSession {
             }, 3000);
         };
 
-        this.ws.onerror = (err) => {
+        ws.onerror = (err) => {
+            if (this.ws !== ws) return;
             console.error("Vistrel: WebSocket Error:", err);
         };
     }
@@ -282,7 +308,11 @@ export class StreamingSession {
     async handleSignalingMessage(rawData) {
         try {
             const msg = JSON.parse(rawData);
-            if (msg.type === WS_IN.ANSWER) {
+            if (msg.type === WS_IN.AUTH_OK) {
+                if (typeof msg.token === "string" && msg.token) {
+                    this.authToken = msg.token;
+                }
+            } else if (msg.type === WS_IN.ANSWER) {
                 const rawSdp = msg.sdp && msg.sdp.sdp ? msg.sdp.sdp : typeof msg.sdp === "string" ? msg.sdp : "";
                 const ackCodec = parseCodecToken(rawSdp);
                 const desc = msg.sdp && msg.sdp.sdp ? msg.sdp : { type: "answer", sdp: msg.sdp || msg };
@@ -311,28 +341,31 @@ export class StreamingSession {
             } else if (msg.type === WS_IN.AUTH_FAILED) {
                 this.isAuthFailed = true;
                 this.currentPassword = "";
+                this.authToken = null;
                 this.clearReconnectTimer();
                 this.cleanupPeer();
-                closeQuietly(this.ws);
+                const ws = this.ws;
                 this.ws = null;
+                closeQuietly(ws);
                 this.setAuth({ ok: false, message: msg.message || "密码错误，请重新输入" });
             } else if (msg.type === WS_IN.ERROR) {
                 const message = msg.message || "unknown";
                 console.error("Vistrel: Signaling error from server:", message);
-                // 拒绝原因（如编码偏好不可满足）必须上屏，否则用户只看到断线而不知原因
-                this.emit(SESSION_EVENTS.ERROR, message);
                 if (msg.retryable === false) {
-                    // 永久拒绝：同一 offer 与偏好重试不会成功，停住重连闭环
+                    // 永久拒绝：保留已认证的 WS 与令牌，设置面板仍可通过 HTTP 管理接口
+                    // 安装软编库；只收口媒体会话与重连，等用户显式重试。
                     this.isFatal = true;
                     this.clearReconnectTimer();
                     this.setStatus(ConnectStatus.REJECTED);
                     this.cleanupPeer();
-                    closeQuietly(this.ws);
-                    this.ws = null;
+                    this.emit(SESSION_EVENTS.ERROR, message);
+                    this.emit(SESSION_EVENTS.REJECTED, { message });
                     return;
                 }
+                // 拒绝原因必须上屏，否则远程玩家只看到断线而不知原因
+                this.emit(SESSION_EVENTS.ERROR, message);
+                // 可恢复：转 DISCONNECTED，关闭信令连接走 onclose 的 3 秒重连闭环
                 this.setStatus(ConnectStatus.DISCONNECTED);
-                // 可恢复：关闭信令连接，走 onclose 的 3 秒重连闭环
                 if (this.ws && this.ws.readyState === WebSocket.OPEN) {
                     this.ws.close();
                 }
@@ -376,16 +409,17 @@ export class StreamingSession {
         if (sharedCertificate) {
             config.certificates = [sharedCertificate];
         }
-        this.pc = new RTCPeerConnection(config);
+        const pc = new RTCPeerConnection(config);
+        this.pc = pc;
 
         // codec 偏好随 offer 具名字段上行；SDP 载荷序只承载浏览器解码可行性（默认全量提供）
-        this.pc.addTransceiver("video", { direction: "recvonly" });
+        pc.addTransceiver("video", { direction: "recvonly" });
 
-        this.pc.addTransceiver("audio", { direction: "recvonly" });
+        pc.addTransceiver("audio", { direction: "recvonly" });
 
-        this.pc.onconnectionstatechange = () => {
-            if (this.isKicked || this.isAuthFailed || !this.pc) return;
-            const state = this.pc.connectionState;
+        pc.onconnectionstatechange = () => {
+            if (this.pc !== pc || this.isKicked || this.isAuthFailed) return;
+            const state = pc.connectionState;
             console.log("Vistrel: PeerConnection state:", state);
             if (state === "connected") {
                 this.setStatus(ConnectStatus.CONNECTED);
@@ -402,7 +436,7 @@ export class StreamingSession {
         };
 
         // 数据通道: 键盘鼠标输入
-        this.dataChannel = this.pc.createDataChannel("input", {
+        this.dataChannel = pc.createDataChannel("input", {
             ordered: false,
             maxRetransmits: 0,
         });
@@ -410,7 +444,8 @@ export class StreamingSession {
         this.dataChannel.onopen = () => console.log("Vistrel: Input DataChannel open");
 
         // 媒体轨道接收：分离音视频渲染管道
-        this.pc.ontrack = (event) => {
+        pc.ontrack = (event) => {
+            if (this.pc !== pc) return;
             console.log("Vistrel: Received remote track:", event.track.kind, event.track);
             if (event.track.kind === "video") {
                 this.videoTrack = event.track;
@@ -443,7 +478,8 @@ export class StreamingSession {
             }
         };
 
-        this.pc.onicecandidate = (event) => {
+        pc.onicecandidate = (event) => {
+            if (this.pc !== pc) return;
             if (event.candidate && this.ws && this.ws.readyState === WebSocket.OPEN) {
                 this.ws.send(
                     JSON.stringify({
@@ -454,12 +490,13 @@ export class StreamingSession {
             }
         };
 
-        this.pc
-            .createOffer()
+        pc.createOffer()
             .then((offer) => {
-                return this.pc.setLocalDescription(offer);
+                if (this.pc !== pc) return null;
+                return pc.setLocalDescription(offer);
             })
             .then(() => {
+                if (this.pc !== pc) return;
                 this.trySendOffer();
                 this.startStatsPolling();
             })

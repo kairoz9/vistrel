@@ -16,7 +16,7 @@ use jni::Env;
 use jni::errors::LogErrorAndDefault;
 use jni::native_method;
 use jni::objects::{JByteBuffer, JClass, JPrimitiveArray, JString};
-use jni::sys::{jfloat, jint, jlong};
+use jni::sys::{jboolean, jfloat, jint, jlong};
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -34,15 +34,22 @@ const _: jni::NativeMethod = native_method! {
     java_type = "kairo.vistrel.streaming.natives.NativeBridge",
     export = "Java_kairo_vistrel_streaming_natives_NativeBridge_startEngine",
     error_policy = LogErrorAndDefault,
-    static fn start_engine(openh264_lib: JString, udp_bind: JString) -> void,
+    static fn start_engine(software_lib_dir: JString, udp_bind: JString, software_enabled: jboolean) -> JString,
 };
 
+/// 启动媒体引擎
+///
+/// 软编外部库由 Native 按 [`encode::software`] 的注册表在 `software_lib_dir` 内自行解析
+/// （库文件优先，其次官方归档），Java 只负责安装与展示。返回本次成功注入的软编 codec
+/// 令牌 JSON 数组（如 `["H264"]`）：配置禁用或目录里没有可用库时为空数组，Java 侧据此
+/// 刷新「已加载」状态，避免在库实际不可用时仍报告就绪并收起导入入口。
 fn start_engine<'caller>(
     env: &mut Env<'caller>,
     class: JClass<'caller>,
-    openh264_lib: JString<'caller>,
+    software_lib_dir: JString<'caller>,
     udp_bind: JString<'caller>,
-) -> jni::errors::Result<()> {
+    software_enabled: jboolean,
+) -> jni::errors::Result<JString<'caller>> {
     let state = get_global();
     if state.is_running.load(Ordering::SeqCst) {
         // 引擎仍存活说明 Java 侧拆除未先行落地：拒绝重复启动并让 Java 走失败清理。
@@ -52,7 +59,7 @@ fn start_engine<'caller>(
             jni::jni_str!("java/lang/IllegalArgumentException"),
             jni::jni_str!("startEngine: 引擎未拆除，拒绝重复启动"),
         )?;
-        return Ok(());
+        return Ok(JString::default());
     }
 
     // 缺失即失败：`bindAddress:port` 必须由 Java 提供。回退通配临时端口会让媒体面在
@@ -67,7 +74,7 @@ fn start_engine<'caller>(
             jni::jni_str!("java/lang/IllegalArgumentException"),
             jni::jni_str!("startEngine 缺少 UDP 绑定地址：Java 侧需传入 bindAddress:port"),
         )?;
-        return Ok(());
+        return Ok(JString::default());
     };
 
     // 输入环随会话生灭（会话器官，非全局状态）：旧会话的环连同残留事件一起
@@ -75,17 +82,25 @@ fn start_engine<'caller>(
 
     state.is_running.store(true, Ordering::SeqCst);
 
-    // 注入软件编码库路径（Java 已从 jar 提取到配置目录）。必须先于 VideoPipeline::spawn：
-    // EncoderActor 启动即构造软件编码。路径缺失只降级软编，硬件路径照常。
-    let openh264_path = if openh264_lib.is_null() {
-        String::new()
-    } else {
-        openh264_lib.try_to_string(env).unwrap_or_default()
-    };
-    if openh264_path.is_empty() {
-        log::warn!("startEngine 未携带 openh264 库路径，软件编码不可用，仅剩硬件编码");
+    // 配置项 softwareEncoder 是启动期快照：决定能力清单与协商候选是否包含软编后端；
+    // 与库是否安装解耦，配置启用但未安装时仍可选软编以便设置面板提供导入入口
+    encode::software::set_enabled(software_enabled);
+    if !software_enabled {
+        log::info!("startEngine: softwareEncoder=false，软件编码后端已禁用");
     }
-    encode::software::init_library(&openh264_path);
+
+    // 初始化软编外部库：必须先于 VideoPipeline::spawn（EncoderActor 启动即构造软件编码）。
+    // 目录由 Java 传入，具体加载哪些库由 Native 注册表决定；单个 codec 缺库只降级它自己，
+    // 硬件路径照常。
+    let software_lib_dir = software_lib_dir.try_to_string(env).unwrap_or_default();
+    let loaded = if software_enabled {
+        encode::software::init_from_dir(std::path::Path::new(&software_lib_dir))
+    } else {
+        Vec::new()
+    };
+    if software_enabled && loaded.is_empty() {
+        log::warn!("startEngine: 软件编码已启用，但 {software_lib_dir:?} 中没有可用的软编库");
+    }
 
     callback::init(env, &class);
 
@@ -111,7 +126,18 @@ fn start_engine<'caller>(
 
     state.streaming_engine.store(Some(Arc::clone(&engine)));
 
-    Ok(())
+    // 启动回执：只报告本次真正可用的软编 codec，Java 侧据此决定是否显示「已就绪」
+    let receipt = serde_json::to_string(
+        &loaded
+            .iter()
+            .map(|codec| codec.as_str())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_else(|_| "[]".to_string());
+    match env.new_string(receipt) {
+        Ok(s) => Ok(s),
+        Err(_) => Ok(JString::default()),
+    }
 }
 
 const _: jni::NativeMethod = native_method! {

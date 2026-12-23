@@ -1,5 +1,6 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use bytes::Bytes;
@@ -24,51 +25,142 @@ use crate::encode::{
     MAX_BPP, StreamingProfile, VideoCodec, calculate_dynamic_bitrate, h264_level_idc,
 };
 
-/// Cisco OpenH264 库的文件系统路径，由 `startEngine` 导出入口在引擎启动前注入。
-/// 游戏侧进程内不变，OnceLock 保留首个注入值；值为解压后的最终库路径。
+/// Cisco OpenH264 的库路径槽位；由 [`init_from_dir`] 在引擎启动时填充
 static OPENH264_LIB_PATH: OnceLock<PathBuf> = OnceLock::new();
 
-/// 注入库路径；重复注入幂等。`.bz2` 先解压并白名单校验，失败删除产物且不注入。
-pub fn init_library(path: &str) {
-    if path.is_empty() {
-        return;
-    }
-    match install(path) {
-        Ok(final_path) => {
-            let _ = OPENH264_LIB_PATH.set(final_path);
-        }
-        Err(e) => log::error!("openh264 库安装失败，软件编码不可用: {e}"),
-    }
+/// 外部软编库注册表的一条：codec 与它在 natives 目录里的库文件名
+struct SoftwareLibSpec {
+    codec: VideoCodec,
+    /// 解压后的库文件名；平台相关，与 Java 安装器落盘的名字一致
+    lib_name: &'static str,
+    /// 该 codec 的库路径槽位；进程内只写一次
+    path: &'static OnceLock<PathBuf>,
 }
 
-/// `.bz2` 归档安装：解压到最终名并做白名单校验，失败删除产物；非 `.bz2` 原样返回。
-fn install(path: &str) -> Result<PathBuf, String> {
-    let source = PathBuf::from(path);
+#[cfg(windows)]
+const OPENH264_LIB_NAME: &str = "openh264.dll";
+#[cfg(not(windows))]
+const OPENH264_LIB_NAME: &str = "libopenh264.so";
+
+/// 外部软编库注册表：新增 codec 只加一条
+///
+/// Java 安装器把文件落到 `vistrel/natives/`（库文件或官方 `.bz2` 归档），Native 启动时
+/// 在该目录按本表自行解析并注入。目录是两侧唯一的交接面，JNI 签名不随 codec 增加而变。
+static SOFTWARE_LIBS: &[SoftwareLibSpec] = &[SoftwareLibSpec {
+    codec: VideoCodec::H264,
+    lib_name: OPENH264_LIB_NAME,
+    path: &OPENH264_LIB_PATH,
+}];
+
+/// 配置项 `softwareEncoder` 的启动期快照：决定软编后端是否进入能力清单与协商候选。
+/// 与库是否已安装分开：配置启用时即使库尚未安装也保持可选中（设置面板据此提供导入入口），
+/// 真正创建编码器时才因缺库显式失败。未调用 `startEngine` 的测试路径按默认启用处理。
+static SOFTWARE_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// 记录配置项 `softwareEncoder`（由 `startEngine` 入口调用）
+pub fn set_enabled(enabled: bool) {
+    SOFTWARE_ENABLED.store(enabled, Ordering::SeqCst);
+}
+
+/// 软件编码后端是否按配置启用
+pub fn is_enabled() -> bool {
+    SOFTWARE_ENABLED.load(Ordering::SeqCst)
+}
+
+/// 指定 codec 的软编库是否已注入
+pub fn is_codec_available(codec: VideoCodec) -> bool {
+    library_path(codec).is_some()
+}
+
+fn library_path(codec: VideoCodec) -> Option<&'static Path> {
+    SOFTWARE_LIBS
+        .iter()
+        .find(|spec| spec.codec == codec)
+        .and_then(|spec| spec.path.get())
+        .map(PathBuf::as_path)
+}
+
+/// 从 natives 目录初始化全部已注册的外部软编库
+///
+/// 每个 codec 独立成败：目录里有解压后的库文件或官方归档即安装并注入，缺失只跳过。
+/// 返回本次成功注入的 codec 清单，供启动回执告知 Java 侧「已加载」状态。
+pub fn init_from_dir(dir: &Path) -> Vec<VideoCodec> {
+    if !dir.is_dir() {
+        log::warn!("natives 目录不存在，软件编码库未加载: {dir:?}");
+        return Vec::new();
+    }
+    let mut loaded = Vec::new();
+    for spec in SOFTWARE_LIBS {
+        if init_spec(spec, dir) {
+            loaded.push(spec.codec);
+        }
+    }
+    loaded
+}
+
+/// 初始化单条注册项；已注入时幂等返回 `true`
+fn init_spec(spec: &SoftwareLibSpec, dir: &Path) -> bool {
+    if spec.path.get().is_some() {
+        return true;
+    }
+    // 目录里可能同时存在库文件与归档：按优先级逐个尝试，前一个校验失败就换下一个，
+    // 不让一个损坏的库文件挡住可用的归档
+    for source in candidate_sources(dir, spec.lib_name) {
+        match install(&source) {
+            Ok(final_path) => {
+                // 并发启动时先到者胜出：后到者丢弃自己的路径，读取方始终看到同一份
+                let _ = spec.path.set(final_path);
+                return true;
+            }
+            Err(e) => log::warn!("{} 软编库来源 {source:?} 不可用: {e}", spec.codec.as_str()),
+        }
+    }
+    false
+}
+
+/// 目录里一条库的可能来源，按优先级排序：解压后的库文件优先，其次官方归档
+fn candidate_sources(dir: &Path, lib_name: &str) -> Vec<PathBuf> {
+    let final_path = dir.join(lib_name);
+    let archive = dir.join(format!("{lib_name}.bz2"));
+    [final_path, archive]
+        .into_iter()
+        .filter(|source| source.is_file())
+        .collect()
+}
+
+/// `.bz2` 归档安装：解压到最终名并做白名单校验，失败删除产物；非 `.bz2` 校验后原样返回。
+fn install(source: &Path) -> Result<PathBuf, String> {
     if source.extension().and_then(|e| e.to_str()) != Some("bz2") {
-        return Ok(source);
+        // 直接给定的库文件与解压产物用同一把白名单尺子：不通过即视为不可用
+        OpenH264API::from_blob_path(source)
+            .map_err(|e| format!("白名单校验失败 ({source:?}): {e:?}"))?;
+        return Ok(source.to_path_buf());
     }
     let final_path = source.with_extension("");
     let archive =
-        std::fs::File::open(&source).map_err(|e| format!("打开归档失败 ({source:?}): {e}"))?;
+        std::fs::File::open(source).map_err(|e| format!("打开归档失败 ({source:?}): {e}"))?;
     let mut decoder = bzip2::read::BzDecoder::new(archive);
     let mut out = std::fs::File::create(&final_path)
         .map_err(|e| format!("创建库文件失败 ({final_path:?}): {e}"))?;
-    std::io::copy(&mut decoder, &mut out)
-        .map_err(|e| format!("解压失败 ({source:?} → {final_path:?}): {e}"))?;
+    let copied = std::io::copy(&mut decoder, &mut out);
+    drop(out);
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&final_path);
+        return Err(format!("解压失败 ({source:?} → {final_path:?}): {e}"));
+    }
     if let Err(e) = OpenH264API::from_blob_path(&final_path) {
         let _ = std::fs::remove_file(&final_path);
         return Err(format!("白名单校验失败 ({final_path:?}): {e:?}"));
     }
-    let _ = std::fs::remove_file(&source);
+    let _ = std::fs::remove_file(source);
     Ok(final_path)
 }
 
 /// 每次构造现场 dlopen 并做 SHA-256 白名单校验；不缓存句柄，避免跨编码器共享
 /// `libloading::Library` 的生命周期问题。
 fn load_api() -> Result<OpenH264API, String> {
-    let path = OPENH264_LIB_PATH
-        .get()
-        .ok_or_else(|| "openh264 库路径未注入：startEngine 未携带 openh264LibPath".to_string())?;
+    let path = library_path(VideoCodec::H264)
+        .ok_or_else(|| "OpenH264 库未注入：natives 目录中没有可用的库文件".to_string())?;
     OpenH264API::from_blob_path(path).map_err(|e| format!("加载 openh264 库失败 ({path:?}): {e:?}"))
 }
 
@@ -516,24 +608,17 @@ fn openh264_level(width: usize, height: usize, fps: usize, bitrate_bps: usize) -
 pub(crate) fn init_api_for_tests() -> bool {
     static ATTEMPTED: OnceLock<bool> = OnceLock::new();
     *ATTEMPTED.get_or_init(|| {
-        let name = if cfg!(windows) {
-            "openh264.dll"
-        } else {
-            "libopenh264.so"
-        };
         let archive = if cfg!(windows) {
             "openh264-2.6.0-win64.dll.bz2"
         } else {
             "libopenh264-2.6.0-linux64.8.so.bz2"
         };
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-assets");
-        let lib = dir.join(name);
-        if lib.exists() {
-            init_library(lib.to_str().expect("库路径非 UTF-8"));
-            return OPENH264_LIB_PATH.get().is_some();
-        }
         let _ = std::fs::create_dir_all(&dir);
-        let bz2 = dir.join(format!("{name}.bz2"));
+        if init_from_dir(&dir).contains(&VideoCodec::H264) {
+            return true;
+        }
+        let bz2 = dir.join(format!("{OPENH264_LIB_NAME}.bz2"));
         let fetched = std::process::Command::new("curl")
             .args(["-fSL", "--max-time", "120", "-o"])
             .arg(&bz2)
@@ -545,8 +630,7 @@ pub(crate) fn init_api_for_tests() -> bool {
             eprintln!("跳过软编用例：openh264 测试库不可用（无法下载，检查网络）");
             return false;
         }
-        init_library(bz2.to_str().expect("归档路径非 UTF-8"));
-        OPENH264_LIB_PATH.get().is_some()
+        init_from_dir(&dir).contains(&VideoCodec::H264)
     })
 }
 
@@ -743,5 +827,55 @@ mod tests {
             // 无 SSSE3 的机器上没有快速路径可对比
             let _ = (fast_u, fast_v);
         }
+    }
+
+    /// 目录来源与 Java 安装器同序：库文件优先，其次官方归档
+    #[test]
+    fn test_candidate_sources_prefer_library_then_archive() {
+        let dir = std::env::temp_dir().join(format!("vistrel-softlib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib_name = "libopenh264.so";
+        let archive = dir.join(format!("{lib_name}.bz2"));
+        let library = dir.join(lib_name);
+
+        assert!(
+            candidate_sources(&dir, lib_name).is_empty(),
+            "空目录没有可用来源"
+        );
+
+        std::fs::write(&archive, b"archive").unwrap();
+        assert_eq!(candidate_sources(&dir, lib_name), vec![archive.clone()]);
+
+        std::fs::write(&library, b"library").unwrap();
+        assert_eq!(
+            candidate_sources(&dir, lib_name),
+            vec![library, archive],
+            "解压后的库文件必须排在归档之前"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 归档损坏时解压失败：不得在目录里留下半成品库文件
+    #[test]
+    fn test_install_corrupt_archive_leaves_no_partial_library() {
+        let dir =
+            std::env::temp_dir().join(format!("vistrel-softlib-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("libopenh264.so.bz2");
+        std::fs::write(&archive, b"not a bzip2 stream").unwrap();
+
+        let err = install(&archive).unwrap_err();
+
+        assert!(err.contains("解压失败"), "错误信息应说明解压失败: {err}");
+        assert!(
+            !dir.join("libopenh264.so").exists(),
+            "解压失败不得留下半成品库文件"
+        );
+        assert!(archive.exists(), "失败时保留原始归档，便于用户重新导入");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -16,19 +16,19 @@ class HttpRouteTest {
         HttpRoute route = HttpRoute.get("/api/ping", NOOP);
         Assertions.assertEquals(HttpRoute.Kind.EXACT, route.kind());
         Assertions.assertEquals("/api/ping", route.path());
-        Assertions.assertTrue(route.matches("/api/ping"), "精确路径必须命中");
-        Assertions.assertFalse(route.matches("/api/ping/"), "尾斜杠不等价");
-        Assertions.assertFalse(route.matches("/api/ping/sub"), "精确路由不得前缀命中");
+        Assertions.assertTrue(route.matches("GET", "/api/ping"), "精确路径必须命中");
+        Assertions.assertFalse(route.matches("GET", "/api/ping/"), "尾斜杠不等价");
+        Assertions.assertFalse(route.matches("GET", "/api/ping/sub"), "精确路由不得前缀命中");
     }
 
     @Test
     void testPrefixRouteMatchesSuffixes() {
         HttpRoute route = HttpRoute.getPrefix("/api/download/", NOOP);
         Assertions.assertEquals(HttpRoute.Kind.PREFIX, route.kind());
-        Assertions.assertTrue(route.matches("/api/download/token"), "前缀路由必须命中带后缀路径");
-        Assertions.assertTrue(route.matches("/api/download/"), "前缀路由必须命中空前缀余部");
-        Assertions.assertFalse(route.matches("/api/download"), "缺少分隔斜杠不得命中");
-        Assertions.assertFalse(route.matches("/api/downloadx/a"), "同名前缀不得误命中");
+        Assertions.assertTrue(route.matches("GET", "/api/download/token"), "前缀路由必须命中带后缀路径");
+        Assertions.assertTrue(route.matches("GET", "/api/download/"), "前缀路由必须命中空前缀余部");
+        Assertions.assertFalse(route.matches("GET", "/api/download"), "缺少分隔斜杠不得命中");
+        Assertions.assertFalse(route.matches("GET", "/api/downloadx/a"), "同名前缀不得误命中");
     }
 
     @Test
@@ -36,8 +36,8 @@ class HttpRouteTest {
         HttpRoute route = HttpRoute.fallback(NOOP);
         Assertions.assertEquals(HttpRoute.Kind.FALLBACK, route.kind());
         Assertions.assertEquals("", route.path());
-        Assertions.assertTrue(route.matches("/"), "兜底路由必须命中根路径");
-        Assertions.assertTrue(route.matches("/assets/app.js"), "兜底路由必须命中任意静态路径");
+        Assertions.assertTrue(route.matches("GET", "/"), "兜底路由必须命中根路径");
+        Assertions.assertTrue(route.matches("GET", "/assets/app.js"), "兜底路由必须命中任意静态路径");
     }
 
     @Test

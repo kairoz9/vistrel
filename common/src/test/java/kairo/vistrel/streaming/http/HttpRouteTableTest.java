@@ -23,17 +23,34 @@ class HttpRouteTableTest {
         HttpRoute exact = HttpRoute.get("/api/ping", NOOP);
         HttpRouteTable table = new HttpRouteTable(List.of(fallback, prefix, exact));
 
-        Assertions.assertSame(exact, table.match("/api/ping"), "精确路由必须优先于前缀");
-        Assertions.assertSame(prefix, table.match("/api/other"), "前缀路由命中时不得落入兜底");
-        Assertions.assertSame(fallback, table.match("/"), "未命中时必须返回兜底路由");
-        Assertions.assertSame(fallback, table.match("/assets/app.js"), "任意静态路径必须命中兜底路由");
+        Assertions.assertSame(exact, table.match("GET", "/api/ping"), "精确路由必须优先于前缀");
+        Assertions.assertSame(prefix, table.match("GET", "/api/other"), "前缀路由命中时不得落入兜底");
+        Assertions.assertSame(fallback, table.match("GET", "/"), "未命中时必须返回兜底路由");
+        Assertions.assertSame(fallback, table.match("GET", "/assets/app.js"), "任意静态路径必须命中兜底路由");
+    }
+
+    @Test
+    void testMatchIsMethodAware() {
+        HttpRoute getRoute = HttpRoute.get("/api/thing", NOOP);
+        HttpRoute postRoute = HttpRoute.post("/api/thing", NOOP);
+        HttpRouteTable table = new HttpRouteTable(List.of(getRoute, postRoute));
+
+        Assertions.assertSame(getRoute, table.match("GET", "/api/thing"), "GET 只命中 GET 路由");
+        Assertions.assertSame(postRoute, table.match("POST", "/api/thing"), "POST 只命中 POST 路由");
+        Assertions.assertSame(postRoute, table.match("post", "/api/thing"), "方法名大小写不敏感");
+        Assertions.assertNull(table.match("POST", "/api/other"), "POST 不参与前缀/兜底匹配");
+        Assertions.assertThrows(
+                IllegalArgumentException.class,
+                () -> new HttpRouteTable(List.of(HttpRoute.post("/api/a", NOOP), HttpRoute.post("/api/a", NOOP))),
+                "同方法重复精确路由必须拒绝"
+        );
     }
 
     @Test
     void testMatchWithoutFallbackReturnsNull() {
         HttpRouteTable table = new HttpRouteTable(List.of(HttpRoute.get("/api/ping", NOOP)));
-        Assertions.assertNotNull(table.match("/api/ping"));
-        Assertions.assertNull(table.match("/missing"), "无兜底且未命中时必须返回 null");
+        Assertions.assertNotNull(table.match("GET", "/api/ping"));
+        Assertions.assertNull(table.match("GET", "/missing"), "无兜底且未命中时必须返回 null");
     }
 
     @Test
