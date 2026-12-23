@@ -115,6 +115,14 @@ impl SlotImportGuard {
         }
     }
 
+    /// 驱动未接管时关闭并摘除原始信号量句柄；已接管时为空操作
+    fn close_sem_handle(&mut self) {
+        if let Some(h) = self.sem_handle.take() {
+            // SAFETY: 句柄仍归本守卫所有，说明驱动未接管；由本进程关闭一次
+            unsafe { close_raw_handle(h) };
+        }
+    }
+
     fn finish(mut self, slot_idx: u32, width: u32, height: u32) -> VramSlot {
         let image = self.image.take().expect("外部图像已创建");
         let memory = self.memory.take().expect("外部显存已导入");
@@ -129,10 +137,8 @@ impl SlotImportGuard {
             if let Some(h) = self.mem_handle.take() {
                 close_raw_handle(h);
             }
-            if let Some(h) = self.sem_handle.take() {
-                close_raw_handle(h);
-            }
         }
+        self.close_sem_handle();
 
         VramSlot {
             slot_idx,
@@ -372,10 +378,7 @@ fn import_semaphore(
     {
         if !device.has_extension("VK_KHR_external_semaphore_fd") {
             log::warn!("槽位 {slot_idx}: 未启用 VK_KHR_external_semaphore_fd，跳过信号量导入");
-            if let Some(h) = guard.sem_handle.take() {
-                // SAFETY: 驱动未接管该 fd，由本进程关闭一次
-                unsafe { close_raw_handle(h) };
-            }
+            guard.close_sem_handle();
             return;
         }
         let raw = device.device();
@@ -418,10 +421,7 @@ fn import_semaphore(
     {
         if !device.has_extension("VK_KHR_external_semaphore_win32") {
             log::warn!("槽位 {slot_idx}: 未启用 VK_KHR_external_semaphore_win32，跳过信号量导入");
-            if let Some(h) = guard.sem_handle.take() {
-                // SAFETY: 驱动未接管该句柄，由本进程关闭一次
-                unsafe { close_raw_handle(h) };
-            }
+            guard.close_sem_handle();
             return;
         }
         let raw = device.device();
@@ -463,10 +463,7 @@ fn import_semaphore(
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = (device, slot_idx);
-        if let Some(h) = guard.sem_handle.take() {
-            // SAFETY: 本平台不支持外部信号量，句柄由本进程关闭一次
-            unsafe { close_raw_handle(h) };
-        }
+        guard.close_sem_handle();
     }
 }
 
