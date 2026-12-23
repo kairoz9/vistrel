@@ -1,5 +1,8 @@
 package kairo.vistrel.streaming.natives;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -26,7 +29,7 @@ import kairo.vistrel.platform.Services;
  * <p>
  * 白名单为 Cisco OpenH264 2.6.0 官方两平台归档与解压后二进制的 SHA-256；校验不通过一律拒绝，
  * 不做任何「可能兼容」的回退。归档的落盘名为 {@code <libName>.bz2}，由 Rust 侧
- * {@code software::init_library} 在引擎启动时解压并按其内嵌白名单二次校验。
+ * {@code software::init_from_dir} 在引擎启动时解压并按其内嵌白名单二次校验。
  */
 public final class OpenH264Loader {
     /**
@@ -129,47 +132,57 @@ public final class OpenH264Loader {
     ) {}
 
     /**
-     * 本次引擎启动时是否成功注入库路径：{@link #ensureLibrary()} 复位，
-     * {@link #confirmLoaded(boolean)} 按 Native 启动回执刷新
+     * 本次引擎启动时已成功注入的软编库：{@link #confirmLoaded(String)} 按 Native 启动回执刷新
      */
     private static volatile boolean loadedAtStart = false;
+    /**
+     * 面板展示的 OpenH264 codec 令牌；与 Native 启动回执同词汇，比较时忽略大小写
+     */
+    private static final String OPENH264_CODEC_TOKEN = "h264";
 
     private OpenH264Loader() {
     }
 
     /**
-     * 引擎启动前定位 OpenH264 库；不发起任何网络请求
+     * 软件编码外部库目录：远程玩家导入的文件与 Native 启动时查找的文件都在这里
      *
-     * <p>
-     * 只复位加载状态并解析路径，不置位：真正是否加载成功由 Rust 侧解压/二次校验决定，
-     * 必须等 {@link #confirmLoaded(boolean)} 收到启动回执。
-     *
-     * @return 可传给 Rust {@code startEngine} 的路径（解压后库文件或官方归档）；禁用或未安装时返回空串，
-     *         由 Rust 侧按软编不可用降级，硬件编码路径不受影响
+     * @return {@code <configDir>/vistrel/natives} 的绝对路径
      */
-    public static String ensureLibrary() {
-        loadedAtStart = false;
-        PlatformSpec spec = currentSpec();
-        if (spec == null) {
-            Constants.LOG.warn("当前平台不受支持，软件编码不可用");
-            return "";
-        }
-        if (!VistrelConfig.current().softwareEncoder()) {
-            Constants.LOG.info("softwareEncoder=false，跳过 OpenH264 加载，软件编码禁用");
-            return "";
-        }
-        Path cacheDir = cacheDir();
-        String path = resolveLibraryPath(cacheDir, spec);
-        return path != null ? path : "";
+    public static String nativesDirectory() {
+        return cacheDir().toAbsolutePath().toString();
     }
 
     /**
-     * 引擎启动回执：Rust 已确认库路径是否注入成功，刷新本次启动的加载状态
+     * 引擎启动回执：按 Native 报告的已加载 codec 清单刷新本次启动的加载状态
      *
-     * @param loaded {@code startEngine} 的返回值；启动抛异常时不应调用，状态保持未加载
+     * @param loadedCodecsJson {@code startEngine} 返回的 JSON 数组；null、空串或解析失败一律按未加载处理
      */
-    public static void confirmLoaded(boolean loaded) {
-        loadedAtStart = loaded;
+    public static void confirmLoaded(String loadedCodecsJson) {
+        loadedAtStart = containsCodec(loadedCodecsJson, OPENH264_CODEC_TOKEN);
+    }
+
+    /**
+     * JSON 字符串数组里是否含指定 codec 令牌（忽略大小写）
+     *
+     * @param loadedCodecsJson JSON 数组文本
+     * @param token            codec 令牌
+     * @return 命中时为 true；输入缺失或不是合法的字符串数组时为 false
+     */
+    static boolean containsCodec(String loadedCodecsJson, String token) {
+        if (loadedCodecsJson == null || loadedCodecsJson.isBlank()) {
+            return false;
+        }
+        try {
+            JsonArray array = JsonParser.parseString(loadedCodecsJson).getAsJsonArray();
+            for (JsonElement element : array) {
+                if (element.isJsonPrimitive() && token.equalsIgnoreCase(element.getAsString())) {
+                    return true;
+                }
+            }
+        } catch (RuntimeException e) {
+            return false;
+        }
+        return false;
     }
 
     /**

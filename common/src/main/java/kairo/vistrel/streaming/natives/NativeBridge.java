@@ -152,18 +152,17 @@ public class NativeBridge {
     /**
      * 初始化 Rust Native 多媒体编解码与 WebRTC 核心引擎
      *
-     * @param openh264LibPath        软件编码库路径：缓存命中的最终库路径、
-     *                               已安装的 Cisco .bz2 归档路径（Native 解压安装），或空串
-     *                               （禁用/未安装，软编降级、硬件路径照常）
-     * @param udpBindAddress         媒体面 UDP 绑定地址（`ip:port`）：复用信令的监听地址与端口号；
-     *                               缺失或空白抛 {@link IllegalArgumentException}
+     * @param softwareLibDir        软件编码外部库目录（{@code vistrel/natives/}）：Native 按 codec
+     *                              注册表自行解析解压后的库文件或官方归档，Java 只负责安装与展示
+     * @param udpBindAddress        媒体面 UDP 绑定地址（`ip:port`）：复用信令的监听地址与端口号；
+     *                              缺失或空白抛 {@link IllegalArgumentException}
      * @param softwareEncoderEnabled 配置项 {@code softwareEncoder}：false 时能力清单与协商候选
-     *                               不包含软件编码后端
-     * @return 本次启动 OpenH264 库是否可用（配置启用且路径注入成功）；调用方据此刷新
-     *         {@link OpenH264Loader} 的加载状态
+     *                               不包含软件编码后端，也不加载任何软编库
+     * @return 本次成功注入的软件编码 codec 令牌 JSON 数组（如 {@code ["H264"]}）；禁用或全部缺失时
+     *         为空数组，调用方据此刷新 {@link OpenH264Loader} 的加载状态
      */
-    public static native boolean startEngine(
-            String openh264LibPath,
+    public static native String startEngine(
+            String softwareLibDir,
             String udpBindAddress,
             boolean softwareEncoderEnabled
     );

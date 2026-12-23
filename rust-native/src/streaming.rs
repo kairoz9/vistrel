@@ -79,7 +79,7 @@ fn encoder_unavailable_reason(preferred: Option<EncodeBackendKind>) -> String {
     encoder_unavailable_reason_with(
         preferred,
         crate::encode::software::is_enabled(),
-        crate::encode::software::is_library_available(),
+        crate::encode::software::is_codec_available(VideoCodec::H264),
     )
 }
 

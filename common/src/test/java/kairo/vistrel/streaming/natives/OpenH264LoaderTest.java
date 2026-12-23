@@ -193,4 +193,19 @@ class OpenH264LoaderTest {
         Assertions.assertNull(OpenH264Loader.resolveLibraryPath(tempDir, spec), "哈希不符的库不得被使用");
         Assertions.assertFalse(OpenH264Loader.status(tempDir, spec, true, false).installed());
     }
+
+    /**
+     * Native 启动回执：codec 令牌大小写不敏感，缺失或畸形输入按未加载处理
+     */
+    @Test
+    void testLoadedCodecReceiptParsing() {
+        Assertions.assertTrue(OpenH264Loader.containsCodec("[\"H264\"]", "h264"));
+        Assertions.assertTrue(OpenH264Loader.containsCodec("[\"av1\",\"h264\"]", "h264"));
+        Assertions.assertFalse(OpenH264Loader.containsCodec("[\"av1\"]", "h264"));
+        Assertions.assertFalse(OpenH264Loader.containsCodec("[]", "h264"));
+        Assertions.assertFalse(OpenH264Loader.containsCodec("", "h264"));
+        Assertions.assertFalse(OpenH264Loader.containsCodec(null, "h264"));
+        Assertions.assertFalse(OpenH264Loader.containsCodec("not json", "h264"), "畸形回执不得当成已加载");
+        Assertions.assertFalse(OpenH264Loader.containsCodec("{\"loaded\":[\"h264\"]}", "h264"), "只接受数组回执");
+    }
 }
