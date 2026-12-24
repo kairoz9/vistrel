@@ -128,7 +128,7 @@ jobs:
           if-no-files-found: error
 
   build-web:
-    name: Lint & Build Web
+    name: Lint, Test & Build Web
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -148,6 +148,10 @@ jobs:
 
       - name: Lint web
         run: pnpm run lint
+        working-directory: web
+
+      - name: Test web
+        run: pnpm test
         working-directory: web
 
       - name: Build web
