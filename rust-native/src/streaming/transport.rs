@@ -108,10 +108,9 @@ impl KeyframeThrottle {
     pub(crate) fn request_throttled(&self) -> bool {
         let mut prev = self.last.load(Ordering::Relaxed);
         loop {
-            // now 必须每轮重取：CAS 失败时 prev 换成了赢家的盖章值，若沿用本轮
-            // 之前读的 now，win 的盖章可能晚于该 now，差值下溢（u64 回绕成巨数，
-            // 节流窗被击穿）。单调时钟保证每轮重取的 now ≥ 任何历史盖章
-            let now = CLOCK_BASE.elapsed().as_nanos() as u64;
+            // now 必须每轮重取：CAS 失败后 prev 已是赢家盖章，沿用旧 now 会下溢击穿节流窗。
+            // +1 避免盖章为 0 与「从未放行」哨兵重合（首调瞬间 elapsed 可能为 0 而重复放行）
+            let now = (CLOCK_BASE.elapsed().as_nanos() as u64).saturating_add(1);
             if prev != 0 && now - prev < KEYFRAME_THROTTLE_NANOS {
                 return false;
             }
