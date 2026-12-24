@@ -39,7 +39,7 @@ public abstract class MixinNativeImage {
      * @param candidate      候选文件
      * @return 匹配时为 {@code true}
      */
-    static boolean isScreenshotInDirectory(Path screenshotsDir, Path candidate) {
+    private static boolean isScreenshotInDirectory(Path screenshotsDir, Path candidate) {
         if (screenshotsDir == null || candidate == null) {
             return false;
         }
@@ -55,7 +55,7 @@ public abstract class MixinNativeImage {
      * @param screenshotFile 截图文件路径
      * @return 安全下载文件名
      */
-    static String screenshotDownloadName(Path screenshotFile) {
+    private static String screenshotDownloadName(Path screenshotFile) {
         Path fileName = screenshotFile.getFileName();
         String raw = fileName == null ? "" : fileName.toString();
         StringBuilder clean = new StringBuilder(raw.length());

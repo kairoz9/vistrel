@@ -1,8 +1,10 @@
 package kairo.vistrel.mixin;
 
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -10,8 +12,27 @@ import org.junit.jupiter.api.io.TempDir;
  * 截图写入过滤与下载名策略测试
  */
 public class MixinNativeImageTest {
+    private static Method isScreenshotInDirectory;
+    private static Method screenshotDownloadName;
     @TempDir
     Path tempDir;
+
+    @BeforeAll
+    static void reflectPrivateHelpers() throws Exception {
+        isScreenshotInDirectory = MixinNativeImage.class
+            .getDeclaredMethod("isScreenshotInDirectory", Path.class, Path.class);
+        isScreenshotInDirectory.setAccessible(true);
+        screenshotDownloadName = MixinNativeImage.class.getDeclaredMethod("screenshotDownloadName", Path.class);
+        screenshotDownloadName.setAccessible(true);
+    }
+
+    private static boolean isScreenshotInDirectory(Path screenshotsDir, Path candidate) throws Exception {
+        return (boolean) isScreenshotInDirectory.invoke(null, screenshotsDir, candidate);
+    }
+
+    private static String screenshotDownloadName(Path screenshotFile) throws Exception {
+        return (String) screenshotDownloadName.invoke(null, screenshotFile);
+    }
 
     @Test
     void testOnlyRegularFilesDirectlyInScreenshotsDirectoryMatch() throws Exception {
@@ -26,28 +47,25 @@ public class MixinNativeImageTest {
         Path prefixTrick = Files.createDirectories(tempDir.resolve("screenshots-evil")).resolve("evil.png");
         Files.write(prefixTrick, new byte[] {1});
 
-        Assertions.assertTrue(MixinNativeImage.isScreenshotInDirectory(screenshots, valid), "直接位于 screenshots 的常规文件应匹配");
-        Assertions.assertFalse(MixinNativeImage.isScreenshotInDirectory(screenshots, nested), "子目录文件不得匹配");
-        Assertions.assertFalse(MixinNativeImage.isScreenshotInDirectory(screenshots, save), "其它目录文件不得匹配");
-        Assertions.assertFalse(MixinNativeImage.isScreenshotInDirectory(screenshots, prefixTrick), "前缀相似目录不得匹配");
-        Assertions.assertFalse(
-                MixinNativeImage.isScreenshotInDirectory(screenshots, screenshots.resolve("missing.png")),
-                "不存在的文件不得匹配"
-        );
-        Assertions.assertFalse(MixinNativeImage.isScreenshotInDirectory(screenshots, null));
-        Assertions.assertFalse(MixinNativeImage.isScreenshotInDirectory(null, valid));
+        Assertions.assertTrue(isScreenshotInDirectory(screenshots, valid), "直接位于 screenshots 的常规文件应匹配");
+        Assertions.assertFalse(isScreenshotInDirectory(screenshots, nested), "子目录文件不得匹配");
+        Assertions.assertFalse(isScreenshotInDirectory(screenshots, save), "其它目录文件不得匹配");
+        Assertions.assertFalse(isScreenshotInDirectory(screenshots, prefixTrick), "前缀相似目录不得匹配");
+        Assertions.assertFalse(isScreenshotInDirectory(screenshots, screenshots.resolve("missing.png")), "不存在的文件不得匹配");
+        Assertions.assertFalse(isScreenshotInDirectory(screenshots, null));
+        Assertions.assertFalse(isScreenshotInDirectory(null, valid));
     }
 
     @Test
-    void testDownloadNamePrefixAndSanitize() {
+    void testDownloadNamePrefixAndSanitize() throws Exception {
         Assertions.assertEquals(
                 "vistrel-2026-12-16_12.34.56.png",
-                MixinNativeImage.screenshotDownloadName(Path.of("2026-12-16_12.34.56.png"))
+                screenshotDownloadName(Path.of("2026-12-16_12.34.56.png"))
         );
         Assertions.assertEquals(
                 "vistrel-badX-Injected: 1.png",
-                MixinNativeImage.screenshotDownloadName(Path.of("bad\"\r\nX-Injected: 1.png"))
+                screenshotDownloadName(Path.of("bad\"\r\nX-Injected: 1.png"))
         );
-        Assertions.assertEquals("vistrel-screenshot.png", MixinNativeImage.screenshotDownloadName(Path.of("\r\n")));
+        Assertions.assertEquals("vistrel-screenshot.png", screenshotDownloadName(Path.of("\r\n")));
     }
 }
