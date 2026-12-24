@@ -11,6 +11,7 @@ use rtc::peer_connection::configuration::media_engine::{
 };
 use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtc::peer_connection::sdp::RTCSessionDescription;
+use rtc::peer_connection::transport::RTCDtlsRole;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
     RTCRtpEncodingParameters, RTCRtpHeaderExtensionCapability, RtpCodecKind,
@@ -410,6 +411,8 @@ impl StreamingSession {
 
         let registry = transport::build_interceptor_registry(&mut media_engine, rate, throttle)?;
         let setting_engine = SettingEngineBuilder::new()
+            // 作为 Answerer 固定 DTLS Server：使 SCTP 端点持有 server_config，直接接受浏览器的 INIT
+            .with_answering_dtls_role(RTCDtlsRole::Server)
             .with_ice_timeouts(
                 Some(Duration::from_secs(5)),
                 Some(Duration::from_secs(10)),
