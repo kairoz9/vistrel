@@ -248,7 +248,7 @@ public class VideoCaptureScheduler {
             return;
         }
         if (this.vramPipeline != null && generationChanged) {
-            // 同几何新代次：导出资源可原样复用，只把槽位导入重新绑定到新编码器代次
+            // 同几何新代次：只重绑槽位导入（导出句柄一次性，随重绑重建导出集）
             this.vramBreaker.reset();
             try {
                 rebindVramPipeline(this.vramPipeline, state.generation());

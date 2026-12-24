@@ -45,10 +45,10 @@ import java.util.Optional;
 /**
  * Minecraft 26.2+ 显存直通管线（vulkan_backend 门，驱动扩展支持运行期另判）。
  *
- * <p>资源分两层：{@link VramExportSet} 只随几何变化；{@link VramBinding} 只对导入时的
- * 绑定句柄有效。控制面新代次时 {@link #rebind} 先把旧绑定从 Native 注销：获得确认
- * 就复用导出集重新导入，未获确认则弃置整个导出集并新建，避免编码器仍持有跨 API 导入时
- * 销毁游戏侧资源。
+ * <p>资源分两层：{@link VramExportSet} 承载几何绑定的 Vulkan 对象与一次性导出句柄；
+ * {@link VramBinding} 只对导入时的绑定句柄有效。控制面新代次时 {@link #rebind} 先注销旧绑定，
+ * 再在新导出集上整批导入：导出句柄经通道一次性提交，注销获确认、几何未变也不可复用旧导出集。
+ * 旧导出资源在注销获确认时立即释放，未获确认时弃置并留给 VkDevice 关停回收。
  *
  * <p>线程归属：capture、rebind 与 close 均在渲染线程执行（stop 会把拆除投递到渲染线程）。
  */
@@ -202,8 +202,8 @@ public class RenderpearlVramPipeline implements FrameSource {
                 throw new IllegalStateException("翻转 blit 管线预编译失败");
             }
             this.exportSet = new VramExportSet(device, vulkanDevice, width, height);
-            // 一次性注册整批槽位 (要么全成要么全败)，失败由通道抛出且 Native 侧已整批回滚
-            this.vramBinding = channel.bindVram(exportSet.descriptors());
+            // 一次性注册整批槽位 (要么全成要么全败)，失败由通道抛出且整批导入已回滚
+            this.vramBinding = exportSet.bind(channel);
         } catch (Throwable t) {
             cleanupResources();
             if (t instanceof RuntimeException re) {
@@ -214,14 +214,15 @@ public class RenderpearlVramPipeline implements FrameSource {
     }
 
     /**
-     * 把当前导出集重新绑定到新的编码器代次。
+     * 把槽位导入重新绑定到新的编码器代次。
      *
-     * <p>旧绑定获 Native 确认则复用导出集，否则整个弃置新建；成功后记录新代次。
+     * <p>先注销旧绑定，再在新导出集上整批导入；旧导出集按注销结果释放或弃置，绝不复用其句柄。
+     * 成功后记录新代次。
      *
      * @param generation 新编码器代次；与控制面快照中的对象身份一致
      * @throws IllegalArgumentException                     generation 为 {@code null}
-     * @throws kairo.vistrel.streaming.EncoderChannel.ControlException Native 拒绝重新导入
-     *         或新编码器不可用；失败后本管线已无可用的显存绑定，且导出集句柄已被 Native
+     * @throws kairo.vistrel.streaming.EncoderChannel.ControlException 通道拒绝重新导入
+     *         或新编码器不可用；失败后本管线已无可用的显存绑定，且导出集句柄已被通道
      *         消费，不得用同一导出集重试
      */
     public void rebind(SessionServer.EncoderGeneration generation) {
@@ -241,15 +242,25 @@ public class RenderpearlVramPipeline implements FrameSource {
             }
             this.vramBinding = null;
         }
-        if (status == VramBinding.ReleaseStatus.RETAINED) {
+        VramExportSet previous = this.exportSet;
+        this.exportSet = null;
+        if (status == VramBinding.ReleaseStatus.RELEASED) {
+            // 旧绑定已注销，即便 Vulkan 对象仍存活，同一批描述符也绝不可再次提交
+            if (previous != null) {
+                previous.close();
+            }
+        } else {
             // 旧导出集可能仍被编码器导入：整个弃置（GpuTexture 无 Cleaner，随 VkDevice 关停回收）
             Constants.LOG.error("显存槽位注销未获原生侧确认，弃置当前导出集并在新导出集上重新绑定");
-            this.exportSet = null;
         }
-        if (this.exportSet == null) {
-            this.exportSet = new VramExportSet(device, vulkanDevice, width, height);
+        VramExportSet fresh = new VramExportSet(device, vulkanDevice, width, height);
+        try {
+            this.vramBinding = fresh.bind(channel);
+            this.exportSet = fresh;
+        } catch (Throwable t) {
+            fresh.close();
+            throw t;
         }
-        this.vramBinding = channel.bindVram(exportSet.descriptors());
         this.boundGeneration = generation;
         // 新编码器代次：停滞判定针对旧编码器的编码线程，不继承
         this.stallTriggered = false;

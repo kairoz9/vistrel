@@ -2,7 +2,9 @@ package kairo.vistrel.capture;
 
 //? if vulkan_backend {
 import kairo.vistrel.Constants;
+import kairo.vistrel.streaming.EncoderChannel;
 import kairo.vistrel.streaming.EncoderChannel.VramSlotDescriptor;
+import kairo.vistrel.streaming.VramBinding;
 import com.mojang.renderpearl.api.device.GpuDevice;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.textures.GpuTexture;
@@ -42,10 +44,10 @@ import java.util.List;
 /**
  * 几何绑定的显存导出集：同一采集尺寸下的导出池、槽位纹理、纹理视图与时间线信号量。
  *
- * <p>导出集不感知编码器代次：复用、弃置与新建由显存管线决定。
+ * <p>导出集不感知编码器代次：弃置与新建由显存管线决定；每套导出句柄只能提交一次。
  *
  * <p>线程归属：构造、绑定与释放都在渲染线程；{@link #close()} 只能在该导出集已确认不再被
- * Native 引用时调用。
+ * 导入方引用时调用。
  */
 public final class VramExportSet {
     /**
@@ -81,6 +83,10 @@ public final class VramExportSet {
     private long exportPool = 0L;
     private VkExportMemoryAllocateInfoKHR exportAllocInfo = null;
     private boolean closed = false;
+    /**
+     * 整批句柄是否已通过 {@link EncoderChannel} 提交；提交即被一次性消费，禁止重复绑定
+     */
+    private boolean submitted = false;
 
     /**
      * 构造三槽位导出集（RAII）：导出池、槽位纹理与时间线信号量一次建齐；
@@ -301,12 +307,20 @@ public final class VramExportSet {
     }
 
     /**
-     * 整批槽位描述：索引、导出句柄、几何与像素偏移，按槽位序排列
+     * 通过数据面通道一次性绑定整批槽位。
      *
-     * @return 不可变槽位描述列表
+     * <p>导出句柄一旦提交即由通道一次性消费，无论成败同一导出集都只能提交一次。
+     *
+     * @param channel 数据面通道
+     * @return 已导入的显存绑定
+     * @throws IllegalStateException 该导出集的句柄已提交过，或通道拒绝整批导入
      */
-    List<VramSlotDescriptor> descriptors() {
-        return descriptors;
+    VramBinding bind(EncoderChannel channel) {
+        if (submitted) {
+            throw new IllegalStateException("显存导出集已提交过一次性句柄，不可重复绑定");
+        }
+        submitted = true;
+        return channel.bindVram(descriptors);
     }
 
     /**
