@@ -541,12 +541,12 @@ mod tests {
         // 两次 push 只应留下一个许可——这是「唤醒是状态而非消息」的全部意义。
         // 若唤醒排队，Actor 会被叫醒两次，第二次只能发现收件箱已空，白跑一轮。
         let mut cx = Context::from_waker(Waker::noop());
-        let mut first = Box::pin(doorbell.notified());
+        let mut first = std::pin::pin!(doorbell.notified());
         assert!(
             first.as_mut().poll(&mut cx).is_ready(),
             "push 必须留下唤醒许可"
         );
-        let mut second = Box::pin(doorbell.notified());
+        let mut second = std::pin::pin!(doorbell.notified());
         assert!(
             second.as_mut().poll(&mut cx).is_pending(),
             "两次 push 只应留下一个许可，唤醒必须被合并"
