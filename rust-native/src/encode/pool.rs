@@ -9,9 +9,9 @@
 //! 1. **块的身份随块走**：`attach` 给整批块绑定同一个 [`BatchLease`]，池据此把归还的
 //!    块分回 `current` 或 `stale`，编码线程也据此判断何时可析构退役后端。
 //! 2. **任何线程都可以归还块**（[`FrameBuf`] 的 `Drop`），但**只进列表、不碰设备**；
-//!    设备的等待与释放全部发生在编码线程取回退役块时。
+//!    设备的等待与释放全部发生在编码线程取回退役块时；帧缓冲只持弱引用，不延长池寿命。
 //! 3. **换代只在池内发生**：后端换批时把新批交给池，旧批连同 `stale` 在编码线程释放。
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use ash::vk;
 use parking_lot::Mutex;
@@ -197,7 +197,7 @@ impl FramePool {
             block: Some(block),
             len: 0,
             display: None,
-            pool: Arc::clone(self),
+            pool: Arc::downgrade(self),
         })
     }
 
@@ -293,7 +293,8 @@ pub(crate) struct FrameBuf {
     ///
     /// 判断的是几何本身而非字节数：两种几何可能长度相同而行距不同
     display: Option<(usize, usize)>,
-    pool: Arc<FramePool>,
+    /// 弱引用：不延长池寿命
+    pool: Weak<FramePool>,
 }
 
 impl FrameBuf {
@@ -461,8 +462,13 @@ impl FrameBuf {
 
 impl Drop for FrameBuf {
     fn drop(&mut self) {
-        if let Some(block) = self.block.take() {
-            self.pool.recycle(block);
+        let Some(block) = self.block.take() else {
+            return;
+        };
+        match self.pool.upgrade() {
+            Some(pool) => pool.recycle(block),
+            // 池已析构：编码线程已退出，块无并发使用者，就地释放
+            None => drop(block),
         }
     }
 }

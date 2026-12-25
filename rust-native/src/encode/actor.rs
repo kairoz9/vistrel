@@ -4,7 +4,7 @@
 //! 经 `control` 串行处理生命周期命令并以一次性 ACK 应答调用方；
 //! Actor panic 时管线进入 fail-closed。
 
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::thread::ThreadId;
 
 use arc_swap::ArcSwapOption;
@@ -57,8 +57,8 @@ pub struct EncoderActor {
     profile: StreamingProfile,
     /// 生效 codec：协商定死的会话常量，只被协商落账命令改写；重定档按在位值派生
     codec: VideoCodec,
-    /// 主机帧池：只持一个弱引用，用来把后端新分配的块装进池。
-    pool: Weak<FramePool>,
+    /// 主机帧池：持强引用，使池的析构与清空始终落在编码线程，而非管线释放线程
+    pool: Arc<FramePool>,
     /// 编码循环的存活信号：主循环每轮 +1
     heartbeat: Arc<Heartbeat>,
     /// 编码路径的当前阶段：主循环与硬件后端写入
@@ -83,11 +83,11 @@ impl EncoderActor {
     /// 生产构造：注入真实驱动工厂并立即以软编打底，构造完成即具备编码能力
     ///
     /// 只装配不启动线程，主循环由 [`Self::run`] 在专用线程驱动；后端新分配的帧块
-    /// 随构造装入弱引用的帧池。测试注入假工厂走 `new_with_hardware_builder`
+    /// 随构造装入帧池。测试注入假工厂走 `new_with_hardware_builder`
     pub fn new(
         inbox: Arc<FrameInbox>,
         output: Arc<FrameOutbox>,
-        pool: Weak<FramePool>,
+        pool: Arc<FramePool>,
         heartbeat: Arc<Heartbeat>,
         stage: Arc<StageCell>,
         binding: Arc<ArcSwapOption<VramBinding>>,
@@ -109,7 +109,7 @@ impl EncoderActor {
     fn new_with_hardware_builder(
         inbox: Arc<FrameInbox>,
         output: Arc<FrameOutbox>,
-        pool: Weak<FramePool>,
+        pool: Arc<FramePool>,
         heartbeat: Arc<Heartbeat>,
         stage: Arc<StageCell>,
         binding: Arc<ArcSwapOption<VramBinding>>,
@@ -135,30 +135,21 @@ impl EncoderActor {
 
     /// 把后端新分配的块装进池，并在本线程释放换下的退役块
     ///
-    /// 这是唯一的改池动作（线程约束见模块文档不变量 2/3）。池已关停时新批在这里就地析构。
+    /// 这是唯一的改池动作（线程约束见模块文档不变量 2/3）。
     fn attach(&self, blocks: Vec<HostBlock>) {
-        match self.pool.upgrade() {
-            Some(pool) => pool.attach(blocks),
-            None => {
-                if !blocks.is_empty() {
-                    log::warn!("主机帧池已关闭，新建帧块就地释放");
-                }
-            }
-        }
+        self.pool.attach(blocks);
     }
 
     /// 取走池中迟到归还的陈旧块并在编码线程上释放（可能含 Vulkan 设备缓冲）
     fn drain_retired_blocks(&mut self) {
-        if let Some(pool) = self.pool.upgrade() {
-            pool.drain_stale();
-        }
+        self.pool.drain_stale();
     }
 
     /// 把一个编码器移入退役：先关会话释放硬件配额，块本体留到其批次结清
     fn retire_encoder(&mut self, mut encoder: VideoEncoder) {
         encoder.shutdown_session();
         if encoder.backend_kind() == EncodeBackendKind::Nvenc
-            && let Some(lease) = self.pool.upgrade().and_then(|pool| pool.current_lease())
+            && let Some(lease) = self.pool.current_lease()
         {
             self.retired_encoders.push((encoder, lease));
         }
@@ -185,9 +176,7 @@ impl EncoderActor {
         }
         // 先收回池内当前批与 stale：最后一批块的句柄消失后其批次才会结清
         self.drain_retired_blocks();
-        if let Some(pool) = self.pool.upgrade() {
-            pool.clear();
-        }
+        self.pool.clear();
         self.drain_retired_encoders();
         // 停机时仍有外部线程持有在途帧：宁可泄漏设备块也不释放悬空内存
         for (encoder, _) in self.retired_encoders.drain(..) {
@@ -1033,7 +1022,7 @@ mod tests {
         }]);
     }
 
-    /// 建一个测试 Actor：池由测试持有（与生产一致，Actor 只有弱引用）
+    /// 建一个测试 Actor：池由测试与 Actor 共享持有（与生产一致）
     fn test_actor(
         inbox: Arc<FrameInbox>,
         output: Arc<FrameOutbox>,
@@ -1058,7 +1047,7 @@ mod tests {
         let actor = EncoderActor::new_with_hardware_builder(
             inbox,
             output,
-            Arc::downgrade(&pool),
+            Arc::clone(&pool),
             Arc::new(Heartbeat::new()),
             Arc::new(StageCell::new()),
             empty_binding(),
@@ -1549,9 +1538,9 @@ mod tests {
         let (ctl_tx, ctl_rx) = tokio::sync::mpsc::channel::<ControlCommand>(16);
         let output = test_outbox();
 
-        // 池由测试线程持有，Actor 只拿弱引用：池消失即等于管线关停
+        // 池由测试线程与 Actor 共享持有
         let pool = FramePool::new();
-        let actor_pool = Arc::downgrade(&pool);
+        let actor_pool = Arc::clone(&pool);
         let actor_inbox = Arc::clone(&inbox);
         let actor_bell = Arc::clone(&bell);
         let actor_output = Arc::clone(&output);
@@ -1811,7 +1800,7 @@ mod tests {
         let actor = EncoderActor::new_with_hardware_builder(
             inbox,
             output,
-            Arc::downgrade(&pool),
+            Arc::clone(&pool),
             Arc::new(Heartbeat::new()),
             Arc::new(StageCell::new()),
             empty_binding(),

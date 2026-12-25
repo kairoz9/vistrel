@@ -138,7 +138,7 @@ impl VideoPipeline {
         // 先建池再建 Actor：Actor 构造时就要把第一批块（软编的堆块）装进去，
         // 这样第一帧到达时池里已有可用块
         let pool = FramePool::new();
-        let actor_pool = Arc::downgrade(&pool);
+        let actor_pool = Arc::clone(&pool);
         // 心跳、阶段与当前绑定随引擎持有；旧 Actor 拿旧 Arc，写不到后继引擎
         let heartbeat = Arc::new(Heartbeat::new());
         let stage = Arc::new(StageCell::new());
