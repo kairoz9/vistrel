@@ -15,7 +15,7 @@ use crate::encode::control::{ControlCommand, ControlStatus, RetierError};
 use crate::encode::frame::{FrameInbox, FrameOutbox, FrameOutcome, VideoFrame};
 use crate::encode::hardware::VramSlotDescriptor;
 use crate::encode::hardware::slots::{MAX_VRAM_SLOTS, VramBinding};
-use crate::encode::pool::{FramePool, HostBlock};
+use crate::encode::pool::{BatchLease, FramePool, HostBlock};
 use crate::encode::{
     EncodeStage, FramePayload, Heartbeat, StageCell, StampedVideoPacket, StreamingProfile,
     TierRequest, VideoCodec, VideoPacket, nv12_len,
@@ -46,6 +46,8 @@ pub struct EncoderActor {
     pending_keyframe: bool,
     /// 编码器：Hardware 或 Software；无硬件或未就绪时为 None
     encoder: Option<VideoEncoder>,
+    /// 已退役的后端与其块批次凭证：会话已关，等该批结清后再析构
+    retired_encoders: Vec<(VideoEncoder, BatchLease)>,
     /// 编码产物发件箱：管线持有、会话取用。这里只做同步入箱，写轨道由会话自己的写循环
     /// 完成，编码线程永不等待网络
     output: Arc<FrameOutbox>,
@@ -68,6 +70,13 @@ pub struct EncoderActor {
     /// true＝拒收显存帧：档位已换等重导入、或槽位表已清空等重新导入。
     /// 只开不关——恢复接收只认导入命令，见 `end_profile_command`；主机帧不受影响
     rejecting_frames: bool,
+}
+
+impl Drop for EncoderActor {
+    fn drop(&mut self) {
+        // 覆盖正常停机、控制面断流与 panic 展开：设备块只在编码线程释放
+        self.finalize();
+    }
 }
 
 impl EncoderActor {
@@ -110,6 +119,7 @@ impl EncoderActor {
             inbox,
             pending_keyframe: true,
             encoder: None,
+            retired_encoders: Vec::new(),
             output,
             bitrate: 0,
             profile: StreamingProfile::default(),
@@ -123,10 +133,9 @@ impl EncoderActor {
         }
     }
 
-    /// 把后端新分配的块装进池
+    /// 把后端新分配的块装进池，并在本线程释放换下的退役块
     ///
-    /// 这是唯一的改池动作与旧批析构点（线程约束见模块文档不变量 2/3）。
-    /// 池已关停时块在这里就地析构（此时设备仍由块自己拖住）。
+    /// 这是唯一的改池动作（线程约束见模块文档不变量 2/3）。池已关停时新批在这里就地析构。
     fn attach(&self, blocks: Vec<HostBlock>) {
         match self.pool.upgrade() {
             Some(pool) => pool.attach(blocks),
@@ -135,6 +144,55 @@ impl EncoderActor {
                     log::warn!("主机帧池已关闭，新建帧块就地释放");
                 }
             }
+        }
+    }
+
+    /// 取走池中迟到归还的陈旧块并在编码线程上释放（可能含 Vulkan 设备缓冲）
+    fn drain_retired_blocks(&mut self) {
+        if let Some(pool) = self.pool.upgrade() {
+            pool.drain_stale();
+        }
+    }
+
+    /// 把一个编码器移入退役：先关会话释放硬件配额，块本体留到其批次结清
+    fn retire_encoder(&mut self, mut encoder: VideoEncoder) {
+        encoder.shutdown_session();
+        if encoder.backend_kind() == EncodeBackendKind::Nvenc
+            && let Some(lease) = self.pool.upgrade().and_then(|pool| pool.current_lease())
+        {
+            self.retired_encoders.push((encoder, lease));
+        }
+        self.drain_retired_encoders();
+    }
+
+    /// 释放块批次已结清的退役后端；后端析构即其块内存的唯一释放点
+    fn drain_retired_encoders(&mut self) {
+        self.retired_encoders
+            .retain(|(_, lease)| Arc::strong_count(lease) != 1);
+    }
+
+    /// 停机收尾（幂等）：排空在途帧 → 退役当前编码器 → 回收可释放后端与池中块
+    ///
+    /// 正常停机、控制面断流与 panic 展开都经此收尾；设备释放总在编码线程上完成。
+    fn finalize(&mut self) {
+        // 摘除绑定并清空在途帧：句柄从此失效
+        self.invalidate_binding();
+        // 无活动显存绑定时 invalidate_binding 不会清收件箱，这里无条件排空
+        self.inbox.clear();
+        self.ack_discarded();
+        if let Some(encoder) = self.encoder.take() {
+            self.retire_encoder(encoder);
+        }
+        // 先收回池内当前批与 stale：最后一批块的句柄消失后其批次才会结清
+        self.drain_retired_blocks();
+        if let Some(pool) = self.pool.upgrade() {
+            pool.clear();
+        }
+        self.drain_retired_encoders();
+        // 停机时仍有外部线程持有在途帧：宁可泄漏设备块也不释放悬空内存
+        for (encoder, _) in self.retired_encoders.drain(..) {
+            log::warn!("停机时仍有在途帧持有块，退役后端留待进程退出回收");
+            std::mem::forget(encoder);
         }
     }
 
@@ -162,6 +220,10 @@ impl EncoderActor {
             .expect("编码线程 runtime 构建失败");
         runtime.block_on(async move {
             loop {
+                // 0. 回收迟到归还的陈旧块，并释放设备块已全部归还的退役后端
+                self.drain_retired_blocks();
+                self.drain_retired_encoders();
+
                 // 1. 阻塞等待第一个输入。
                 self.stage.set(EncodeStage::Idle);
                 tokio::select! {
@@ -208,10 +270,7 @@ impl EncoderActor {
         match cmd {
             ControlCommand::Shutdown => {
                 self.stage.set(EncodeStage::Shutdown);
-                // 摘除绑定并清空在途帧：句柄从此失效
-                self.invalidate_binding();
-                // 编码器随 Actor 一起析构：先摘掉引用，避免后续路径误用已排空的编码器
-                self.encoder = None;
+                self.finalize();
                 return false;
             }
             ControlCommand::BitrateChange(bitrate) => {
@@ -593,8 +652,10 @@ impl EncoderActor {
         // 旧实例即将销毁：先摘除绑定，旧句柄的导入/推送/注销从此刻起全部失效
         self.invalidate_binding();
 
-        // 必须先释放旧编码器
-        self.encoder = None;
+        // 先关旧会话并移入退役队列：块本体要等其批次结清才能释放，新后端才可开新会话
+        if let Some(old) = self.encoder.take() {
+            self.retire_encoder(old);
+        }
         let built = if target == EncodeBackendKind::Software {
             self.install_software(profile, codec);
             self.encoder.is_some()
@@ -909,8 +970,6 @@ mod tests {
         }
     }
 
-    const FAKE_DEVICE_DOMAIN: usize = 0xDEAD_BEEF;
-
     /// softwareEncoder 禁用时软编不进入候选：自动不再兜底软编，显式指定软编也没有候选
     #[test]
     fn test_candidate_backends_respects_software_enabled() {
@@ -950,12 +1009,12 @@ mod tests {
         }
     }
 
-    /// 假硬编工厂：按给定后端身份交出编码器与新域块，形状与生产入口一致
+    /// 假硬编工厂：按给定后端身份交出编码器与新批块，形状与生产入口一致
     fn fake_hardware_builder() -> Arc<HardwareBuilder> {
         Arc::new(move |profile, codec, kind, _stage| {
             Ok((
                 VideoEncoder::from_backend(profile, codec, Box::new(FakeBackend { kind })),
-                fake_device_blocks(FAKE_DEVICE_DOMAIN),
+                fake_device_blocks(),
             ))
         })
     }
@@ -1026,7 +1085,7 @@ mod tests {
         (actor, output, pool)
     }
 
-    /// 控制命令的单一出口必须在 ACK 之前把后端交回的块装进池；换代时旧域块整体下水
+    /// 控制命令的单一出口必须在 ACK 之前把后端交回的块装进池；换批时旧块在换批点释放
     ///
     /// 硬编由注入的假后端模拟（硬件身份 + 假设备块），不触碰真实驱动；
     /// 驱动契约仍由 `encode::hardware` 的真设备用例覆盖
@@ -1053,15 +1112,11 @@ mod tests {
         );
         assert_eq!(pool.len(), POOL_DEPTH, "装批必须在 ACK 之前完成");
         let frame = pool.acquire().expect("硬编必须给块");
-        assert_eq!(
-            frame.fake_domain(),
-            Some(FAKE_DEVICE_DOMAIN),
-            "池必须装的是假后端交回的设备块"
-        );
+        assert!(frame.is_fake_device(), "池必须装的是假后端交回的设备块");
         drop(frame);
         assert_eq!(pool.stale_len(), 0);
 
-        // 2. 退回软编：旧域块在换批时释放，ACK 时池已是堆块
+        // 2. 退回软编：旧批块在换批时释放，ACK 时池已是堆块
         assert_eq!(
             prepare(
                 &mut actor,
@@ -1073,13 +1128,13 @@ mod tests {
         );
         let frame = pool.acquire().expect("软编必须给块");
         assert!(
-            frame.cuda_host().is_none()
+            frame.cuda_ptr().is_none()
                 && frame.vulkan_buffer().is_none()
-                && frame.fake_domain().is_none(),
+                && !frame.is_fake_device(),
             "软编的块必须来自堆，不得持有任何设备内存"
         );
         drop(frame);
-        assert_eq!(pool.stale_len(), 0, "换域时旧设备块必须已释放");
+        assert_eq!(pool.stale_len(), 0, "换批时旧块必须已释放");
     }
 
     /// 换 codec 时发件箱里的旧 codec 包必须清掉：新会话的轨道只认新 codec 的码流
@@ -1728,7 +1783,7 @@ mod tests {
                         usable: true,
                     }),
                 ),
-                fake_device_blocks(FAKE_DEVICE_DOMAIN),
+                fake_device_blocks(),
             ))
         })
     }

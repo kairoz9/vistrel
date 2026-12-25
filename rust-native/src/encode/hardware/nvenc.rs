@@ -182,8 +182,9 @@ pub(crate) struct NvencBackend {
     /// 当前编码会话；重建期间与失败后为 `None`——失败不保留旧会话，
     /// 由下一次协商（用户刷新）整体重建
     session: Option<NvencSession>,
-    /// 池块强引用：与帧池、会话共享，重构几何时据此重建输入缓冲
-    block_handles: Vec<Arc<PinnedHost>>,
+    /// 锁页块本体：由本后端独占持有，由会话构造取基址、随后端析构释放
+    /// （排在 `session` 之后，保证先注销输入登记再放开内存）
+    blocks: Vec<PinnedHost>,
     slots: SlotTable<SlotEntry>,
     /// 编码阻塞阶段出口：本后端只写阶段码，心跳由编码循环推进
     stage: Arc<StageCell>,
@@ -250,7 +251,7 @@ impl NvencBackend {
             self.cuda_ctx.clone(),
             new_profile,
             new_codec,
-            &self.block_handles,
+            &self.blocks,
             self.stream.cu_stream(),
         )
         .map_err(|e| {
@@ -262,15 +263,16 @@ impl NvencBackend {
             )
         })?;
         self.session = Some(session);
-        // 上下文未变，老块仍属于本后端的 CUDA 域，继续用
+        // 上下文未变，老块仍属于本后端，继续用
         Ok(Vec::new())
     }
 
     /// 按档位构建（主机帧一律 NV12，行距即宽度）
     ///
     /// 帧块必须分配在**本后端自己的 CUDA 上下文**上，且几何一变也不失效
-    /// （`cuda_ctx` 不随会话重建），因此构造时分配一次，随构造一并交回，由调用方
-    /// 装进帧池。分配失败即整体构造失败。
+    /// （`cuda_ctx` 不随会话重建），因此构造时分配一次，块本体归本后端独占，
+    /// 句柄随构造交回、由调用方装进帧池。任一分配或会话建立失败即整体构造失败，
+    /// 已分配的块随构造返回就地析构（仍在编码线程，上下文已绑定）。
     pub(crate) fn new(
         profile: StreamingProfile,
         codec: VideoCodec,
@@ -278,19 +280,31 @@ impl NvencBackend {
     ) -> Result<(Self, Vec<HostBlock>), String> {
         let driver = NvencDriver::load()?;
         let cuda_ctx = new_cuda_context(crate::encode::hardware::nvenc_device_ordinal())?;
+        cuda_ctx
+            .bind_to_thread()
+            .map_err(|e| format!("CUDA 上下文绑定失败: {e}"))?;
         let stream = cuda_ctx
             .new_stream()
             .map_err(|e| format!("CUDA 流创建失败: {e}"))?;
 
         // 池块先分配：会话构造期就要用它们的基址包装成系统内存输入缓冲，
         // 会话因此不会出现「已建但还没有输入缓冲」的状态
-        let (blocks, block_handles) = allocate_host_frames(&cuda_ctx)?;
+        let blocks: Vec<PinnedHost> = (0..POOL_DEPTH)
+            .map(|_| PinnedHost::alloc(HOST_SLOT_BYTES))
+            .collect::<Result<_, _>>()?;
+        let handles: Vec<HostBlock> = blocks
+            .iter()
+            .map(|b| HostBlock::Cuda {
+                ptr: b.as_ptr() as usize,
+                cap: b.capacity(),
+            })
+            .collect();
         let session = NvencSession::new(
             driver,
             cuda_ctx.clone(),
             profile,
             codec,
-            &block_handles,
+            &blocks,
             stream.cu_stream(),
         )?;
 
@@ -298,7 +312,7 @@ impl NvencBackend {
             Self {
                 cuda_ctx,
                 session: Some(session),
-                block_handles,
+                blocks,
                 slots: SlotTable::new(),
                 stage,
                 stream,
@@ -307,7 +321,7 @@ impl NvencBackend {
                 #[cfg(test)]
                 gpu_slot: crate::testing::GpuSlot::acquire(),
             },
-            blocks,
+            handles,
         ))
     }
 
@@ -344,7 +358,7 @@ impl NvencBackend {
         }
         // 2. 时间线信号量等待：异步入队进专属 CUDA Stream，由 GPU 硬件流调度
         self.stage.set(EncodeStage::WaitTimeline);
-        wait_timeline_sem(&self.cuda_ctx, ext_sem, sync_value, self.stream.cu_stream())?;
+        wait_timeline_sem(ext_sem, sync_value, self.stream.cu_stream())?;
         // 3. 映射 → 提交 → 锁定 → 拷出 → 解映射
         let spec = InputSpec {
             width: slot_width as usize,
@@ -463,6 +477,15 @@ impl VideoEncodeBackend for NvencBackend {
         self.slots.clear();
     }
 
+    /// 提前拆掉 NVENC 会话与显存槽位，保留锁页块本体
+    ///
+    /// 重建/换后端时 NVENC 并发会话配额有限，旧会话必须先关闭才能开新会话；
+    /// 块内存则须留到池确认该批块句柄全部消失后才能释放。
+    fn shutdown_session(&mut self) {
+        self.clear_vram_slots();
+        self.session = None;
+    }
+
     /// 重新配置编码器分辨率与码率
     ///
     /// 几何与 codec 都未变时走会话内 `nvEncReconfigureEncoder`（帧率 / 码率）；
@@ -505,7 +528,7 @@ impl VideoEncodeBackend for NvencBackend {
         let (nalu, is_key) = match payload {
             FramePayload::Host { frame } => {
                 let host = frame
-                    .cuda_host()
+                    .cuda_ptr()
                     .ok_or_else(|| "NVENC 收到非 CUDA 主机帧".to_string())?;
                 // 池块已按 CUDADEVICEPTR 登记（UVA 主机别名，零拷贝）：每帧映射后由
                 // 引擎经 PCIe 直读帧内容，没有 H2D 拷贝也没有主机同步点。
@@ -513,7 +536,7 @@ impl VideoEncodeBackend for NvencBackend {
                 self.session
                     .as_mut()
                     .ok_or_else(|| "NVENC 会话不可用".to_string())?
-                    .encode_host(host.as_ptr(), force_idr, frame_idx, &self.stage)?
+                    .encode_host(host, force_idr, frame_idx, &self.stage)?
             }
             FramePayload::VramSlot { slot, sync_value } => {
                 // 同步编码：`lock_bitstream` 返回时输入已读完；槽位认领随帧载荷析构归还
@@ -563,23 +586,6 @@ impl VideoEncodeBackend for NvencBackend {
             .map(|session| session.benchmark_stages())
             .unwrap_or_default()
     }
-}
-
-/// 帧块：CUDA 锁页内存，最大几何容量（一次性）
-///
-/// 必须建在**本后端自己的 CUDA 上下文**上；整批分配失败时已分配的块随 `?` 逆序释放。
-/// 每块以 `Arc` 交给帧池与后端，任一侧先放手都不悬空。
-fn allocate_host_frames(
-    cuda_ctx: &Arc<CudaContext>,
-) -> Result<(Vec<HostBlock>, Vec<Arc<PinnedHost>>), String> {
-    let mut blocks = Vec::with_capacity(POOL_DEPTH);
-    let mut handles = Vec::with_capacity(POOL_DEPTH);
-    for _ in 0..POOL_DEPTH {
-        let pinned = Arc::new(PinnedHost::alloc(cuda_ctx, HOST_SLOT_BYTES)?);
-        handles.push(Arc::clone(&pinned));
-        blocks.push(HostBlock::Cuda(pinned));
-    }
-    Ok((blocks, handles))
 }
 
 #[cfg(test)]

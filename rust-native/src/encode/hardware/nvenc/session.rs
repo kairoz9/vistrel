@@ -86,11 +86,11 @@ impl Drop for InflightEncode<'_> {
 /// 输入**：该形态在本机 Linux 驱动上静默产出空壳码流（GL 黑屏排查时的真机实证），
 /// 且登记资源类型枚举里本就不存在 SYSMEM。
 ///
-/// 句柄由 `nvEncRegisterResource` 创建、必须由本会话注销；`block` 的 `Arc` 让会话
-/// 自己钉住内存，注销先于最后一个引用释放。
+/// 句柄由 `nvEncRegisterResource` 创建、必须由本会话注销；块内存归 `NvencBackend`
+/// 独占持有，其寿命覆盖本会话（会话先于块析构），因此这里只需保留块基址用于逐帧查表。
 struct DeviceInput {
-    /// 帧池块：会话持有强引用，保证登记与逐帧映射期间基址不悬空
-    block: Arc<PinnedHost>,
+    /// 帧池块基址：用于把帧指针匹配回本会话的登记句柄
+    block_addr: usize,
     /// 本会话上的登记句柄
     registered: RegisteredResource,
 }
@@ -149,7 +149,7 @@ impl Drop for NvencSession {
             }
         }
 
-        // 注销输入登记要 encoder 存活；系统内存由帧池与会话的 `Arc` 共享，
+        // 注销输入登记要 encoder 存活；块内存由 `NvencBackend` 持有且晚于本会话析构，
         // 这里只解除驱动包装
         self.destroy_device_inputs();
 
@@ -179,15 +179,15 @@ impl NvencSession {
 
     /// 会话构造：开会话、建编码参数、把给定池块登记为编码输入资源
     ///
-    /// `blocks` 是帧池的锁页内存块；会话为每块保留一份 `Arc`，调用方此后可以放手。
-    /// 构造即完整——会话不存在「还没有输入资源」的状态；任一环节失败，已建的部分随
-    /// 本会话析构逆序释放
+    /// `blocks` 是各锁页块，由所属后端独占持有并覆盖本会话寿命，会话只在构造期取
+    /// 基址查表。构造即完整——会话不存在「还没有输入资源」的状态；任一环节
+    /// 失败，已建的部分随本会话析构逆序释放
     pub fn new(
         driver: NvencDriver,
         cuda_ctx: Arc<CudaContext>,
         profile: StreamingProfile,
         codec: VideoCodec,
-        blocks: &[Arc<PinnedHost>],
+        blocks: &[PinnedHost],
         io_stream: CUstream,
     ) -> Result<Self, String> {
         let (width, height) = (profile.width() as u32, profile.height() as u32);
@@ -224,7 +224,7 @@ impl NvencSession {
         let mut device_inputs = Vec::new();
         let register = nvfn!(driver, nvEncRegisterResource);
         for (i, block) in blocks.iter().enumerate() {
-            let base = block.as_ptr();
+            let base = block.as_ptr() as usize;
             // SAFETY: 该结构为 bindgen 生成的 C POD，成员均为整型/指针或 0 值合法的
             // 枚举（UNDEFINED / DIRECTX 等），全零位模式合法；NVENC 约定调用方零初始化
             // 并回填 version，保留字段必须保持 0
@@ -235,11 +235,11 @@ impl NvencSession {
             reg_params.width = width;
             reg_params.height = height;
             reg_params.pitch = width;
-            reg_params.resourceToRegister = base.cast_mut().cast();
+            reg_params.resourceToRegister = base as *mut c_void;
             reg_params.bufferFormat = buffer_format;
             let registered = unsafe {
-                // SAFETY: reg_params 已完整初始化；block 由本会话的 `Arc` 保证存活；
-                // encoder 由本会话独占持有
+                // SAFETY: reg_params 已完整初始化；base 指向所属后端持有的锁页块，
+                // 其生命周期覆盖本会话；encoder 由本会话独占持有
                 let res = register(encoder.as_raw(), &mut reg_params);
                 if res != NVENCSTATUS::NV_ENC_SUCCESS {
                     return Err(format!("block {i}: nvEncRegisterResource failed: {res:?}"));
@@ -248,7 +248,7 @@ impl NvencSession {
             }
             .ok_or_else(|| format!("block {i}: nvEncRegisterResource 返回成功但句柄为空"))?;
             device_inputs.push(DeviceInput {
-                block: Arc::clone(block),
+                block_addr: base,
                 registered,
             });
         }
@@ -535,7 +535,7 @@ impl NvencSession {
     fn device_input(&self, block: *const u8) -> Result<RegisteredResource, String> {
         self.device_inputs
             .iter()
-            .find(|input| input.block.as_ptr() == block)
+            .find(|input| input.block_addr == block as usize)
             .map(|input| input.registered)
             .ok_or_else(|| "主机帧块基址不在本会话的登记表里".to_string())
     }

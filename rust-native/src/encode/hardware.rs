@@ -140,8 +140,8 @@ fn probe_nvenc_internal() -> Option<BackendCapability> {
         .find(|d| d.ordinal == ordinal)
         .map(|d| d.name)
         .unwrap_or_default();
-    // `new` 内部已显式绑定当前线程（primary context 不像 cuCtxCreate 那样自动绑定）；
-    // 析构时先解绑、再 `cuDevicePrimaryCtxRelease` 减引用计数
+    // 探测只在编码线程执行：显式绑定当前上下文，并保留为该线程的长期绑定
+    cuda_ctx.bind_to_thread().ok()?;
 
     let encoder = nvenc::session_params::open_encoder(nvenc_driver, &cuda_ctx).ok()?;
 
@@ -289,9 +289,8 @@ impl ProbeOutcome {
 
 /// 进程级编码能力：由 `bootstrap_hardware_caps` 在探测时写入，此后常驻
 ///
-/// 探测本身不是查询：它会创建并销毁一个 `CudaContext`、开关一次真实 NVENC session
-/// （`bootstrap_hardware_caps` 的探测段），或构建完整的 Vulkan instance + device。代价落在
-/// **第一个调用它的线程**上
+/// 探测本身不是查询：它会 retain CUDA primary context、开关一次真实 NVENC session
+/// （`bootstrap_hardware_caps` 的探测段），或构建完整的 Vulkan instance + device。
 ///
 /// 用 `LazyLock` 而非 `ArcSwapOption::const_empty()`：`ArcSwap::from_pointee` 不是
 /// const fn，而这里需要构造一个带初值的 `NotProbed`，让它只分配一次。
@@ -738,7 +737,7 @@ mod tests {
         assert_eq!(heap.len(), POOL_DEPTH, "软编交回的是一整批堆块");
         assert!(
             heap.iter()
-                .all(|b| b.cuda_host().is_none() && b.vulkan_buffer().is_none()),
+                .all(|b| b.cuda_ptr().is_none() && b.vulkan_buffer().is_none()),
             "软编的块不得持有任何设备内存"
         );
     }

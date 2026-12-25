@@ -29,7 +29,6 @@ use crate::encode::hardware::slots::VramBinding;
 use crate::encode::pool::FramePool;
 use crate::encode::{
     Heartbeat, StageCell, StreamingProfile, TierRequest, VideoCodec, bootstrap_hardware_caps,
-    is_hardware_caps_bootstrapped,
 };
 /// 关停等待编码线程的上限
 ///
@@ -148,11 +147,15 @@ impl VideoPipeline {
         let actor_stage = Arc::clone(&stage);
         let actor_binding = Arc::clone(&binding);
 
+        // 启动期硬件探测在编码线程上执行并由本函数同步等待
+        let (bootstrap_tx, bootstrap_rx) = std::sync::mpsc::channel::<()>();
         let handle = std::thread::Builder::new()
             .name("vistrel-encoder-actor".to_string())
             .spawn(move || {
                 // `extern "system"` 不允许 unwind 穿过互操作边界，编码线程必须自己兜住 panic
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    bootstrap_hardware_caps();
+                    let _ = bootstrap_tx.send(());
                     let actor = EncoderActor::new(
                         actor_inbox,
                         actor_output,
@@ -166,14 +169,12 @@ impl VideoPipeline {
                 if outcome.is_err() {
                     log::error!("编码 Actor 发生 panic");
                 }
+                // 此时编码器与块均已析构或弃置：在本线程归还进程级 primary context
+                crate::encode::hardware::nvenc::cuda::release_cuda_context();
             })
             .expect("Failed to spawn vistrel-encoder-actor thread");
-
-        // 自动后端以能力快照为依据：未探测时补一次启动期探测（正常路径上 `jni/api.rs` 已探测过）
-        if !is_hardware_caps_bootstrapped() {
-            log::warn!("起编码管线时硬件能力尚未探测，就地补一次启动期探测");
-            bootstrap_hardware_caps();
-        }
+        // 探测完成、或在探测/线程启动期 panic 导致发送端断开时解除等待
+        let _ = bootstrap_rx.recv();
 
         Arc::new(Self {
             inbox,

@@ -104,10 +104,6 @@ fn start_engine<'caller>(
 
     callback::init(env, &class);
 
-    // 硬件能力探测的唯一发生地：必须是引擎启动路径，不能是「谁先查询谁探测」。
-    // 探测会创建并销毁一个 CudaContext / 开关一次 NVENC session，代价落在本线程上。
-    encode::bootstrap_hardware_caps();
-
     // 构造编码管线组合根并拉起编码线程（资源全部归属 Actor 线程）
     let pipeline = VideoPipeline::spawn();
     let audio = AudioLoopback::new();

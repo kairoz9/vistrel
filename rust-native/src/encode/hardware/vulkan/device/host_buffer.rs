@@ -157,17 +157,10 @@ impl HostBuffer {
 
     /// 这块缓冲是否创建在 `device` 上
     ///
-    /// 池里的块可能跨越一次后端重建：旧域的块属于旧设备，绝不能喂给新设备使用（池按域拦下，这里再判一次）
+    /// 池里的块可能跨越一次后端重建：旧批次的块属于旧设备，绝不能喂给新设备使用
     /// （`vkCmdCopyBufferToImage` 要求命令缓冲与源缓冲同属一个 `VkDevice`）。
     pub(crate) fn belongs_to(&self, device: &VideoDevice) -> bool {
         Arc::ptr_eq(&self.device.inner, &device.inner)
-    }
-
-    /// 所属 `VkDevice` 的身份
-    ///
-    /// 设备由本结构的 `VideoDevice` 持有，块存活期间该地址不可能被复用，故可直接当域身份用
-    pub(crate) fn domain_identity(&self) -> usize {
-        Arc::as_ptr(&self.device.inner) as usize
     }
 
     pub fn size(&self) -> u64 {

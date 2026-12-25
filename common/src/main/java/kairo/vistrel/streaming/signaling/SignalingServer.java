@@ -201,7 +201,8 @@ public final class SignalingServer {
             throw new IOException("配置项 bindAddress 无法解析: " + bindAddress, e);
         }
         bossGroup = new NioEventLoopGroup(1);
-        workerGroup = new NioEventLoopGroup(2);
+        // 同步 SDP 协商占住一个 worker，留出余量处理其它连接
+        workerGroup = new NioEventLoopGroup(4);
         ServerBootstrap b = new ServerBootstrap();
         b
             .group(bossGroup, workerGroup)

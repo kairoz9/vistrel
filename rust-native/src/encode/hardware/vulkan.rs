@@ -350,7 +350,7 @@ impl VideoEncodeBackend for VulkanVideoBackend {
         }
 
         // 先建新后端再替换：新建失败时旧后端仍然可用。新后端带在自己的新设备上分配的帧块，
-        // 由调用方装进帧池——池里旧域的块会落进 `stale`，等下次 `attach` 时释放
+        // 由调用方装进帧池——池里旧域的块会落进 `stale`，由编码线程取走释放
         let (new_backend, blocks) = Self::new(new_profile, new_codec, Arc::clone(&self.stage))?;
         *self = new_backend;
         Ok(blocks)

@@ -92,8 +92,8 @@ pub(crate) trait VideoEncodeBackend {
     ///
     /// `new_codec` 是本次要编码的 codec：实现体据此判断能否就地重配（codec 不可就地
     /// 更换的后端在此报错，由门面/调用方转重建）。
-    /// 重建可能换设备/上下文，即换了块所在的内存域：实现体换域时把新批块**交回**调用方，
-    /// 由它装进帧池；返回空批＝内存域未变，旧块仍然有效。不吃设备帧的后端恒返回空批。
+    /// 重建可能换设备/上下文，即换了块所在批次：实现体换批时把新批块**交回**调用方，
+    /// 由它装进帧池；返回空批＝批次未变，旧块仍然有效。不吃设备帧的后端恒返回空批。
     fn reconfigure(
         &mut self,
         new_profile: StreamingProfile,
@@ -106,6 +106,12 @@ pub(crate) trait VideoEncodeBackend {
     fn is_usable(&self) -> bool {
         true
     }
+
+    /// 提前关闭会话但保留设备块本体
+    ///
+    /// 重建/换后端时并发会话配额有限的硬件后端须先关旧会话；块本体留到该批块句柄
+    /// 全部消失后再随后端析构释放。
+    fn shutdown_session(&mut self) {}
 
     /// 跟随 Followed Bitrate 的无状态码率下发
     fn set_bitrate(&mut self, bps: u32) -> Result<(), String>;
@@ -155,7 +161,7 @@ impl VideoEncoder {
     ///
     /// 生产路径经 [`Self::new_software`] 与 Actor 的硬编工厂进入；后端生命周期用例
     /// 借此直接指定目标后端（请求即所得）。硬编种类必须携带阶段出口，缺它直接报错——
-    /// 停滞时需要知道后端卡在哪一步
+    /// 停滞时需要知道后端卡在哪一步。
     pub(crate) fn new_backend(
         profile: StreamingProfile,
         codec: VideoCodec,
@@ -163,7 +169,7 @@ impl VideoEncoder {
         stage: Option<Arc<StageCell>>,
     ) -> Result<(Self, Vec<HostBlock>), String> {
         // 硬件后端在自己的设备/上下文上分配帧块并随构造一并交回（失败即整体构造失败）；
-        // 软编吃堆块，走的是同一个池——帧只有一条路，按内存域区分而已
+        // 软编吃堆块，走的是同一个池——帧只有一条路，按块家族区分而已
         let (backend, blocks): (Box<dyn VideoEncodeBackend>, Vec<HostBlock>) = match kind {
             EncodeBackendKind::Nvenc => {
                 let stage = stage.ok_or("NVENC 后端缺少阶段出口")?;
@@ -255,7 +261,7 @@ impl VideoEncoder {
 
     /// 动态档位/codec 重配
     ///
-    /// 返回空批＝内存域未变；非空则调用方必须把新批装进帧池（旧批已失效）。
+    /// 返回空批＝批次未变；非空则调用方必须把新批装进帧池（旧批已失效）。
     pub(crate) fn reconfigure(
         &mut self,
         new_profile: StreamingProfile,
@@ -287,6 +293,11 @@ impl VideoEncoder {
     /// 后端当前是否仍可编码；重建失败后为 `false`
     pub(crate) fn is_usable(&self) -> bool {
         self.backend.is_usable()
+    }
+
+    /// 提前关闭后端会话但保留设备块本体（退役前释放并发会话配额）
+    pub(crate) fn shutdown_session(&mut self) {
+        self.backend.shutdown_session();
     }
 
     /// 排空当前编码后端的所有在途任务并等待硬件闲置
@@ -409,7 +420,7 @@ mod tests {
         assert!(
             encoder
                 .reconfigure(new_profile, VideoCodec::H264)
-                .expect("软编重配不会换内存域")
+                .expect("软编重配不会换批")
                 .is_empty(),
             "软编不碰设备，重配不该交回新批"
         );

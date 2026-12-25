@@ -2,22 +2,20 @@
 //!
 //! 采集侧取用主机帧的统一入口：渲染线程从中取块写入整帧，编码后端从块里读。
 //! 块由后端在**自己的设备/上下文**上分配，经 [`FramePool::attach`] 装进池；池负责取用
-//! 与归还，后端保留 `Arc` 用于重建会话。池、后端、在途帧都不再引用时块才真正释放。
+//! 与归还。CUDA 锁页块的本体由 NVENC 后端独占持有，池与帧缓冲只传递无 `Drop` 的
+//! `(ptr, cap)` 句柄；Vulkan 块随 [`HostBuffer`] 自身持有资源。
 //!
 //! 三条不变量：
-//! 1. **块的身份随块走**：每块自带所属内存域（CUDA 上下文 / `VideoDevice` 的地址），
-//!    池据此把归还的块分回 `current` 或 `stale`，后端再按自己的设备复核。
+//! 1. **块的身份随块走**：`attach` 给整批块绑定同一个 [`BatchLease`]，池据此把归还的
+//!    块分回 `current` 或 `stale`，编码线程也据此判断何时可析构退役后端。
 //! 2. **任何线程都可以归还块**（[`FrameBuf`] 的 `Drop`），但**只进列表、不碰设备**；
-//!    设备的等待与释放全部发生在编码线程的 [`FramePool::attach`] 里。
-//! 3. **换代只在池内发生**：后端换内存域时把新批交给池，旧批连同全部 `stale` 就在
-//!    编码线程上析构。池句柄本身永不更换，逐帧路径看不到「后端换了」。
-
+//!    设备的等待与释放全部发生在编码线程取回退役块时。
+//! 3. **换代只在池内发生**：后端换批时把新批交给池，旧批连同 `stale` 在编码线程释放。
 use std::sync::Arc;
 
 use ash::vk;
 use parking_lot::Mutex;
 
-use crate::encode::hardware::nvenc::cuda::PinnedHost;
 use crate::encode::hardware::vulkan::{HostBuffer, VideoDevice};
 use crate::encode::{MAX_CODED_ALIGN, MAX_HEIGHT, MAX_WIDTH, nv12_len};
 
@@ -40,38 +38,33 @@ pub(crate) const HOST_SLOT_BYTES: usize = nv12_len(
     MAX_HEIGHT.div_ceil(MAX_CODED_ALIGN) * MAX_CODED_ALIGN,
 );
 
-// 内存域身份 = 域对象（CUDA 上下文 / `VideoDevice`）的地址：域对象由块的 `Arc` 持有，
-// 块存活期间其地址不会被复用，故地址即稳定身份，无需单调计数。
-// 下面两个哨兵是真实分配地址取不到的值。
-/// 池尚未装入任何批
-const DOMAIN_NONE: usize = 0;
-/// 堆块共用的域：堆内存与设备无关，任何软编都能消费
-const DOMAIN_HEAP: usize = usize::MAX;
+/// 一批主机帧块的共享寿命凭证：`strong_count == 1` 即该批全部块句柄已消失
+pub(crate) type BatchLease = Arc<()>;
 
 /// 池中的一块主机帧内存
 ///
 /// 三种家族只在「谁读得懂这块内存」上不同，对生产者都是可直写的字节区。
 /// 跨线程流转，指针值无诊断意义，故 `Debug` 只报家族。
 pub(crate) enum HostBlock {
-    /// CUDA 锁页内存：NVENC 后端直接异步 H2D；与后端共享同一 `Arc`，池先析构不悬空
-    Cuda(Arc<PinnedHost>),
+    /// CUDA 锁页内存句柄：内存本体归 NVENC 后端独占持有
+    Cuda { ptr: usize, cap: usize },
     /// Vulkan 持久映射的 host-visible 缓冲：Vulkan Video 后端可零拷贝直用
     Vulkan(HostBuffer),
     /// 普通堆内存：软编自给自足，不需要设备可读
     Heap(Vec<u8>),
-    /// 测试用假设备块：只带域标签，不持有任何真实设备资源
+    /// 测试用假设备块：只携带字节区，不持有任何真实设备资源
     #[cfg(test)]
-    FakeDevice { buf: Vec<u8>, domain: usize },
+    FakeDevice(Vec<u8>),
 }
 
 impl HostBlock {
     pub(crate) fn as_ptr(&self) -> *const u8 {
         match self {
-            Self::Cuda(host) => host.as_ptr(),
+            Self::Cuda { ptr, .. } => *ptr as *const u8,
             Self::Vulkan(buf) => buf.as_ptr(),
             Self::Heap(vec) => vec.as_ptr(),
             #[cfg(test)]
-            Self::FakeDevice { buf, .. } => buf.as_ptr(),
+            Self::FakeDevice(buf) => buf.as_ptr(),
         }
     }
 
@@ -79,51 +72,38 @@ impl HostBlock {
     fn as_mut_slice(&mut self) -> &mut [u8] {
         let capacity = self.capacity();
         match self {
-            // SAFETY: 锁页内存由本块独占、覆盖 `capacity` 字节，`&mut self` 排除别名
-            Self::Cuda(host) => unsafe {
-                std::slice::from_raw_parts_mut(host.as_ptr() as *mut u8, capacity)
+            // SAFETY: 锁页内存由编码线程独占持有、覆盖 `capacity` 字节；`&mut self` 排除别名
+            Self::Cuda { ptr, .. } => unsafe {
+                std::slice::from_raw_parts_mut(*ptr as *mut u8, capacity)
             },
             // SAFETY: 持久映射基址覆盖 `size()` 字节，本块存活期内恒有效
             Self::Vulkan(buf) => unsafe { std::slice::from_raw_parts_mut(buf.as_ptr(), capacity) },
             Self::Heap(vec) => vec.as_mut_slice(),
             #[cfg(test)]
-            Self::FakeDevice { buf, .. } => buf.as_mut_slice(),
+            Self::FakeDevice(buf) => buf.as_mut_slice(),
         }
     }
 
     pub(crate) fn capacity(&self) -> usize {
         match self {
-            Self::Cuda(host) => host.capacity(),
+            Self::Cuda { cap, .. } => *cap,
             Self::Vulkan(buf) => buf.size() as usize,
             // 堆块按槽长分配且从不缩短，长度即可写容量（与 `as_mut_slice` 同一口径）
             Self::Heap(vec) => vec.len(),
             #[cfg(test)]
-            Self::FakeDevice { buf, .. } => buf.len(),
+            Self::FakeDevice(buf) => buf.len(),
         }
     }
 
-    fn domain(&self) -> usize {
-        match self {
-            Self::Cuda(host) => host.domain_identity(),
-            Self::Vulkan(buf) => buf.domain_identity(),
-            Self::Heap(_) => DOMAIN_HEAP,
-            #[cfg(test)]
-            Self::FakeDevice { domain, .. } => *domain,
-        }
-    }
-
-    /// 测试用：假设备块的域标签；真实块恒为 `None`
+    /// 测试用：是否假设备块；真实块恒为 `false`
     #[cfg(test)]
-    fn fake_domain(&self) -> Option<usize> {
-        match self {
-            Self::FakeDevice { domain, .. } => Some(*domain),
-            _ => None,
-        }
+    fn is_fake_device(&self) -> bool {
+        matches!(self, Self::FakeDevice(_))
     }
 
-    pub(crate) fn cuda_host(&self) -> Option<&PinnedHost> {
+    pub(crate) fn cuda_ptr(&self) -> Option<*const u8> {
         match self {
-            Self::Cuda(host) => Some(host.as_ref()),
+            Self::Cuda { ptr, .. } => Some(*ptr as *const u8),
             _ => None,
         }
     }
@@ -152,11 +132,11 @@ impl HostBlock {
 impl std::fmt::Debug for HostBlock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let family = match self {
-            Self::Cuda(_) => "Cuda",
+            Self::Cuda { .. } => "Cuda",
             Self::Vulkan(_) => "Vulkan",
             Self::Heap(_) => "Heap",
             #[cfg(test)]
-            Self::FakeDevice { .. } => "FakeDevice",
+            Self::FakeDevice(_) => "FakeDevice",
         };
         f.debug_struct("HostBlock")
             .field("family", &family)
@@ -174,23 +154,22 @@ pub(crate) fn heap_blocks() -> Vec<HostBlock> {
 
 /// 测试用假设备块批：模拟后端在自己的设备上分配的一批块
 #[cfg(test)]
-pub(crate) fn fake_device_blocks(domain: usize) -> Vec<HostBlock> {
-    debug_assert!(domain != DOMAIN_NONE && domain != DOMAIN_HEAP);
+pub(crate) fn fake_device_blocks() -> Vec<HostBlock> {
     (0..POOL_DEPTH)
-        .map(|_| HostBlock::FakeDevice {
-            buf: vec![0u8; HOST_SLOT_BYTES],
-            domain,
-        })
+        .map(|_| HostBlock::FakeDevice(vec![0u8; HOST_SLOT_BYTES]))
         .collect()
 }
 
+/// 带批次凭证的池块：块与所属批次的共享寿命绑定在一起
+type LeasedBlock = (BatchLease, HostBlock);
+
 struct PoolState {
-    /// 当前批所属内存域（`DOMAIN_NONE` = 尚未装批）
-    domain: usize,
+    /// 当前批凭证（`None` = 尚未装批）
+    current_lease: Option<BatchLease>,
     /// 可再取用的块
-    current: Vec<HostBlock>,
+    current: Vec<LeasedBlock>,
     /// 已被换下、等着在编码线程上释放的块
-    stale: Vec<HostBlock>,
+    stale: Vec<LeasedBlock>,
 }
 
 /// 主机帧池
@@ -202,7 +181,7 @@ impl FramePool {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(PoolState {
-                domain: DOMAIN_NONE,
+                current_lease: None,
                 current: Vec::with_capacity(POOL_DEPTH),
                 stale: Vec::new(),
             }),
@@ -222,36 +201,65 @@ impl FramePool {
         })
     }
 
-    /// 装新批：后端新建/换域后调用（「只在编码线程碰设备」的不变量见模块文档 2/3）
+    /// 装新批：后端新建/换设备后调用（「只在编码线程碰设备」的不变量见模块文档 2/3）
     ///
-    /// 旧批与全部 `stale` 在这里放手（可能含 `vkDeviceWaitIdle`），必须在锁外做；
-    /// CUDA 底层分配若仍被后端 `Arc` 持有，会延后到最后一个引用释放。
-    /// 空批表示「内存域没变」，保留当前批——但 `stale` 照样放手，所以「任何一次 `attach`
-    /// 都收走上一批」是无条件成立的。
+    /// 为新批创建凭证并装到每块上；被换下的旧批与 `stale` 在本线程（编码线程）释放：
+    /// Vulkan 缓冲在此析构，CUDA 句柄无析构（块本体归后端）。空批表示「沿用当前批」，
+    /// 仍收走 `stale`。
     pub(crate) fn attach(&self, blocks: Vec<HostBlock>) {
-        // 一批块是同一次分配出来的，域必然一致；取首块的域即整批的域
-        let domain = blocks.first().map(HostBlock::domain);
+        let retired = {
+            let mut state = self.state.lock();
+            let mut retired = std::mem::take(&mut state.stale);
+            if !blocks.is_empty() {
+                let lease = Arc::new(());
+                retired.append(&mut std::mem::take(&mut state.current));
+                state.current = blocks
+                    .into_iter()
+                    .map(|block| (Arc::clone(&lease), block))
+                    .collect();
+                state.current_lease = Some(lease);
+            }
+            retired
+        };
+        drop(retired);
+    }
+
+    /// 清空池并在本线程释放全部块（当前批与 `stale`）：停机前由编码线程调用
+    pub(crate) fn clear(&self) {
+        let all = {
+            let mut state = self.state.lock();
+            state.current_lease = None;
+            let mut all = std::mem::take(&mut state.stale);
+            all.append(&mut std::mem::take(&mut state.current));
+            all
+        };
+        drop(all);
+    }
+
+    /// 取走池中迟到归还的陈旧块并在本线程释放（编码线程每轮调用）
+    pub(crate) fn drain_stale(&self) {
         let stale = {
             let mut state = self.state.lock();
-            let mut stale = std::mem::take(&mut state.stale);
-            if let Some(domain) = domain {
-                state.domain = domain;
-                let current = std::mem::replace(&mut state.current, blocks);
-                stale.extend(current);
-            }
-            stale
+            std::mem::take(&mut state.stale)
         };
-        // 旧批属于已换下的设备/上下文：就地放手合法——本函数只在编码线程执行
-        // （模块文档不变量 2 的落地处）
         drop(stale);
+    }
+
+    /// 当前批凭证的克隆：退役后端据此等待该批块全部消失
+    pub(crate) fn current_lease(&self) -> Option<BatchLease> {
+        self.state.lock().current_lease.clone()
     }
 
     /// 归还一块：任意线程，只进列表
     ///
-    /// 域与当前批一致就回到可再取队列，否则进 `stale` 等下一次 `attach` 释放。
-    fn recycle(&self, block: HostBlock) {
+    /// 批次与当前批一致就回到可再取队列，否则进 `stale` 等编码线程取走释放。
+    fn recycle(&self, block: LeasedBlock) {
         let mut state = self.state.lock();
-        if block.domain() == state.domain {
+        if state
+            .current_lease
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &block.0))
+        {
             state.current.push(block);
         } else {
             state.stale.push(block);
@@ -279,7 +287,7 @@ impl FramePool {
 /// 析构即归还（任何线程、任何路径：编码成功、编码失败、收件箱覆盖），因此不存在泄漏，
 /// 也不需要调用方显式释放。`len` 是生产者写进去的整帧字节数。
 pub(crate) struct FrameBuf {
-    block: Option<HostBlock>,
+    block: Option<LeasedBlock>,
     len: usize,
     /// 采集几何：随帧写入声明（`None` = 调用方直给成品布局，见 [`FrameBuf::write`]）
     ///
@@ -291,12 +299,12 @@ pub(crate) struct FrameBuf {
 impl FrameBuf {
     fn block(&self) -> &HostBlock {
         // 只在本结构析构时取出，此前固定为 Some
-        self.block.as_ref().expect("帧缓冲已归还")
+        &self.block.as_ref().expect("帧缓冲已归还").1
     }
 
     fn block_mut(&mut self) -> &mut HostBlock {
         // 与 `block` 同一不变量：只在本结构析构时取出
-        self.block.as_mut().expect("帧缓冲已归还")
+        &mut self.block.as_mut().expect("帧缓冲已归还").1
     }
 
     /// 就地补齐到编码尺寸：右侧复制行尾采样、底部复制最后一行
@@ -390,18 +398,14 @@ impl FrameBuf {
             ));
         }
         match block {
-            HostBlock::Cuda(host) => {
-                // SAFETY: 块由本结构独占持有，`as_ptr` 指向 cuMemAllocHost_v2 分配的
-                // `capacity` 字节且无别名；长度已按容量校验；源切片与它不可能重叠。
+            HostBlock::Cuda { ptr, .. } => {
+                // SAFETY: 块由本结构独占租借，编码后端保证 `ptr` 指向的 `capacity` 字节
+                // 锁页内存在归还前有效且无别名；长度已按容量校验；源切片与它不可能重叠。
                 // 刻意不用流式 NT（copy_streaming）：1080p 时目标大部分落在 L3 内，
                 // NT 绕缓存即放弃该收益（实测 +44~78%）；1440p 超 L3 后受 NT 存储吞吐
                 // 上限限制仍略慢（+11~18%）
                 unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        src.as_ptr(),
-                        host.as_ptr() as *mut u8,
-                        src.len(),
-                    );
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), *ptr as *mut u8, src.len());
                 }
                 Ok(())
             }
@@ -413,7 +417,7 @@ impl FrameBuf {
                 Ok(())
             }
             #[cfg(test)]
-            HostBlock::FakeDevice { buf, .. } => {
+            HostBlock::FakeDevice(buf) => {
                 buf[..src.len()].copy_from_slice(src);
                 Ok(())
             }
@@ -434,8 +438,8 @@ impl FrameBuf {
         self.len
     }
 
-    pub(crate) fn cuda_host(&self) -> Option<&PinnedHost> {
-        self.block().cuda_host()
+    pub(crate) fn cuda_ptr(&self) -> Option<*const u8> {
+        self.block().cuda_ptr()
     }
 
     /// 本帧在此设备上的 `VkBuffer`；跨域或家族不符时为 `None`
@@ -448,10 +452,10 @@ impl FrameBuf {
         self.block().vulkan_buffer()
     }
 
-    /// 测试用：假设备块的域标签；真实块恒为 `None`
+    /// 测试用：是否为假设备块；真实块恒为 `false`
     #[cfg(test)]
-    pub(crate) fn fake_domain(&self) -> Option<usize> {
-        self.block().fake_domain()
+    pub(crate) fn is_fake_device(&self) -> bool {
+        self.block().is_fake_device()
     }
 }
 
@@ -466,7 +470,7 @@ impl Drop for FrameBuf {
 impl std::fmt::Debug for FrameBuf {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FrameBuf")
-            .field("backing", &self.block)
+            .field("backing", &self.block.as_ref().map(|(_, block)| block))
             .field("len", &self.len)
             .finish()
     }
@@ -502,7 +506,7 @@ mod tests {
     use super::*;
     use crate::encode::{StreamingProfile, host_nv12_len};
 
-    /// 归还进当前域后必须能再取到：池深固定，取空即 None
+    /// 归还后必须能再取到：池深固定，取空即 None
     #[test]
     fn test_acquire_and_recycle_round_trip() {
         let pool = FramePool::new();
@@ -661,9 +665,9 @@ mod tests {
         assert!(frame.write(&too_big, None).is_err(), "超容量必须报错");
     }
 
-    /// 同域换批不产生 stale；跨域的 stale 路径由硬件后端用例（真设备换代）覆盖
+    /// 同批换块（如重新分配相同家族的一批）：池仍满，不产生 stale
     #[test]
-    fn test_attach_same_domain_keeps_pool_full() {
+    fn test_attach_replaces_batch_and_keeps_pool_full() {
         let pool = FramePool::new();
         pool.attach(heap_blocks());
         let inflight = pool.acquire().unwrap();
@@ -671,16 +675,46 @@ mod tests {
         assert_eq!(pool.len(), POOL_DEPTH);
 
         pool.attach(heap_blocks());
-        assert_eq!(pool.len(), POOL_DEPTH, "同域换批后仍是满池");
-        assert_eq!(pool.stale_len(), 0, "同域换批不产生 stale");
+        assert_eq!(pool.len(), POOL_DEPTH, "换批后仍是满池");
+        assert_eq!(
+            pool.stale_len(),
+            0,
+            "换批时已归还的旧块直接退役，不进 stale"
+        );
     }
 
-    /// 空批是「域没变」，绝不能把当前批清掉
+    /// 批次凭证在旧块全部离开池与在途帧后才结清
+    #[test]
+    fn test_batch_lease_settles_after_old_handles_gone() {
+        let pool = FramePool::new();
+        pool.attach(heap_blocks());
+        let lease = pool.current_lease().expect("装批后必须有当前批凭证");
+        assert!(Arc::strong_count(&lease) > 1, "池内仍有旧批块");
+
+        let in_flight = pool.acquire().expect("池里必须有块");
+        pool.attach(heap_blocks());
+        assert!(
+            Arc::strong_count(&lease) > 1,
+            "在途帧仍持有旧批块，不得结清"
+        );
+
+        drop(in_flight);
+        assert_eq!(pool.stale_len(), 1, "晚归的旧批块只能进 stale");
+        pool.drain_stale();
+        assert_eq!(Arc::strong_count(&lease), 1, "旧批句柄全部消失后即结清");
+    }
+
+    /// 空批是「沿用当前批」，绝不能换批或把当前批清掉
     #[test]
     fn test_attach_empty_keeps_current_batch() {
         let pool = FramePool::new();
         pool.attach(heap_blocks());
+        let before = pool.current_lease().expect("装批后必须有当前批凭证");
         pool.attach(Vec::new());
+        assert!(
+            Arc::ptr_eq(&before, &pool.current_lease().expect("当前批不得被清")),
+            "空批不得换批"
+        );
         assert_eq!(pool.len(), POOL_DEPTH);
         assert!(pool.acquire().is_some());
     }

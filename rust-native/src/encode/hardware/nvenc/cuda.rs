@@ -8,7 +8,7 @@
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cudarc::driver::CudaContext;
 
@@ -23,6 +23,22 @@ const COLOR_NUM_CHANNELS_RGBA: u32 = 4;
 // CUDA 上下文(CUDA Context)
 // ============================================================================
 
+/// 进程级 primary context 锚：探测期首次 retain 后常驻至引擎停机，
+/// 由 [`release_cuda_context`] 在编码线程退出前统一归还
+static CUDA_CONTEXT: Mutex<Option<(i32, Arc<CudaContext>)>> = Mutex::new(None);
+
+/// 归还 primary context 锚；须在编码线程退出前（编码器与块均已析构或弃置）调用
+///
+/// 调用线程已长期绑定该上下文，cudarc 的 Drop 绑定为 no-op；该线程随后即退出，
+/// 不存在把上下文残留在宿主线程上的问题。
+pub(crate) fn release_cuda_context() {
+    let old = {
+        let mut anchor = CUDA_CONTEXT.lock().unwrap_or_else(|e| e.into_inner());
+        anchor.take()
+    };
+    drop(old);
+}
+
 /// 创建（或复用）设备 `ordinal` 上的 CUDA primary context
 ///
 /// **顺序有硬约束：必须先在本地探路 + 初始化，再交给 cudarc。**
@@ -31,23 +47,34 @@ const COLOR_NUM_CHANNELS_RGBA: u32 = 4;
 /// （返回 `-> !`，直接 panic），而不是返回错误。`ensure_cuda_init` 先 dlopen 探一次
 /// 并缓存结果，无 NVIDIA 驱动的机器（核显 / AMD）在这里就拿到 Err，走不到 cudarc，
 /// 「降级到 Vulkan / 软编」的路径才成立。
+///
+/// 必须在持有设备资源的线程（编码线程）调用：cudarc 内部会替换调用线程的当前上下文，
+/// 若锚点已存在且换了设备，旧上下文也在本线程释放。返回后不保证当前上下文已绑定
+/// （命中缓存时不触发 cudarc 绑定），调用方须显式 `bind_to_thread` 建立长期绑定。
 pub(crate) fn new_cuda_context(ordinal: i32) -> Result<Arc<CudaContext>, String> {
     ensure_cuda_init()?;
     let idx = usize::try_from(ordinal).map_err(|_| format!("CUDA 设备序号非法: {ordinal}"))?;
     // cudarc 的 `new` 走 `cuDevicePrimaryCtxRetain`（进程级共享 + 引用计数），
-    // 析构时按其 `is_primary` 调 `cuDevicePrimaryCtxRelease`
-    let ctx = CudaContext::new(idx)
-        .map_err(|e| format!("CUDA primary context 创建失败 (device {idx}): {e}"))?;
-    // `cuCtxCreate` 会把新上下文压到线程栈顶，`cuDevicePrimaryCtxRetain` **不会**，
-    // 而 cudarc 的 `new` 也不代劳。这里必须显式补一次，否则后续驱动调用全部落空
-    ctx.bind_to_thread()
-        .map_err(|e| format!("CUDA 上下文绑定失败: {e}"))?;
+    // 首次 retain 会初始化整套驱动上下文；锚定后每次只需克隆 Arc
+    let ctx = {
+        let mut anchor = CUDA_CONTEXT.lock().unwrap_or_else(|e| e.into_inner());
+        match anchor.as_ref() {
+            Some((cached_ordinal, cached)) if *cached_ordinal == ordinal => Arc::clone(cached),
+            _ => {
+                let ctx = CudaContext::new(idx)
+                    .map_err(|e| format!("CUDA primary context 创建失败 (device {idx}): {e}"))?;
+                *anchor = Some((ordinal, Arc::clone(&ctx)));
+                ctx
+            }
+        }
+    };
     Ok(ctx)
 }
 
 /// 在指定流上排队等待外部时间线信号量到达 `value`
+///
+/// 调用方须已在当前线程绑定所属 CUDA 上下文（编码线程的长期绑定由后端建立）。
 pub(crate) fn wait_timeline_sem(
-    ctx: &CudaContext,
     sem: NonNull<CUextSemaphore_st>,
     value: u64,
     stream: CUstream,
@@ -58,10 +85,8 @@ pub(crate) fn wait_timeline_sem(
     wait_params.params.fence.value = value;
     let sem_arr = [sem.as_ptr()];
     let params_arr = [wait_params];
-    ctx.bind_to_thread()
-        .map_err(|e| format!("CUDA 上下文绑定失败: {e}"))?;
     unsafe {
-        // SAFETY: sem 为已导入的有效外部信号量；params 完全初始化；
+        // SAFETY: sem 为已导入的有效外部信号量；params 完全初始化；当前线程上下文已绑定；
         // 等待操作入队进 stream，由 GPU 侧按流序生效
         let res = cuWaitExternalSemaphoresAsync(sem_arr.as_ptr(), params_arr.as_ptr(), 1, stream);
         if res != CUresult::CUDA_SUCCESS {
@@ -133,20 +158,12 @@ pub(crate) fn enumerate_devices() -> Vec<CudaDeviceInfo> {
 /// 这块内存由帧环持有并**跨帧复用**：生产者把整帧直接写进来，NVENC 引擎经
 /// PCIe DMA 从同一个指针读帧（`backend.rs` 的系统内存输入缓冲路径）。
 ///
-/// 分配与释放都自带幂等上下文绑定，是唯一允许脱离编码 actor 线程析构的 CUDA 资源
-/// （设备块的最后一个 `Arc` 可能落在管线拆除线程或在途帧的析构线程）。
+/// 由 NVENC 后端独占持有（非 `Send`，创建与析构必在同一线程），只在编码线程分配与
+/// 析构，是自闭环的 RAII；该线程的上下文由后端长期绑定。
 pub(crate) struct PinnedHost {
     ptr: NonNull<c_void>,
     cap: usize,
-    ctx: Arc<CudaContext>,
 }
-
-// SAFETY: 构造后字段只读；`ptr` 随最后一个 `Arc` 恰好释放一次，跨线程移动只转移所有权。
-unsafe impl Send for PinnedHost {}
-
-// SAFETY: `&PinnedHost` 只暴露指针/容量/上下文身份，不触碰字节内容；字节只在
-// `FrameBuf` 独占期由 CPU 写、在帧在途期由设备读，二者由帧池保证不重叠。
-unsafe impl Sync for PinnedHost {}
 
 impl std::fmt::Debug for PinnedHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -158,11 +175,9 @@ impl std::fmt::Debug for PinnedHost {
 
 impl Drop for PinnedHost {
     fn drop(&mut self) {
-        // 唯一可能脱离编码 actor 线程析构的 CUDA 资源：设备块的最后一个 Arc 可能落在
-        // 管线拆除线程或在途帧的析构线程（见 `FrameBuf` 文档），幂等绑定兜底
-        let _ = self.ctx.bind_to_thread();
         unsafe {
-            // SAFETY: ptr 由 cuMemAllocHost_v2 成功分配且尚未释放，此处释放一次
+            // SAFETY: ptr 由 cuMemAllocHost_v2 成功分配且尚未释放，此处释放一次；
+            // 本值不跨线程，当前线程的上下文由所属后端长期绑定
             let _ = cuMemFreeHost(self.ptr.as_ptr());
         }
     }
@@ -170,15 +185,15 @@ impl Drop for PinnedHost {
 
 impl PinnedHost {
     /// 分配 `cap` 字节锁页内存；容量不足或驱动拒绝时返回错误，由调用方决定是否降级
-    pub(crate) fn alloc(ctx: &Arc<CudaContext>, cap: usize) -> Result<Self, String> {
+    ///
+    /// 调用方须已在当前线程绑定所属 CUDA 上下文（编码线程的长期绑定由后端建立）。
+    pub(crate) fn alloc(cap: usize) -> Result<Self, String> {
         if cap == 0 {
             return Err("锁页缓冲容量不能为 0".to_string());
         }
-        ctx.bind_to_thread()
-            .map_err(|e| format!("CUDA 上下文绑定失败: {e}"))?;
         let mut ptr: *mut c_void = std::ptr::null_mut();
         unsafe {
-            // SAFETY: 出参 ptr 由驱动写入；失败时不接管任何所有权
+            // SAFETY: 出参 ptr 由驱动写入；失败时不接管任何所有权；当前线程上下文已绑定
             let res = cuMemAllocHost_v2(&mut ptr, cap);
             if res != CUresult::CUDA_SUCCESS {
                 return Err(format!("cuMemAllocHost_v2 failed: {:?}", res));
@@ -186,11 +201,7 @@ impl PinnedHost {
         }
         let ptr =
             NonNull::new(ptr).ok_or_else(|| format!("cuMemAllocHost_v2 返回空指针 (cap {cap})"))?;
-        Ok(Self {
-            ptr,
-            cap,
-            ctx: Arc::clone(ctx),
-        })
+        Ok(Self { ptr, cap })
     }
 
     #[inline]
@@ -201,13 +212,6 @@ impl PinnedHost {
     #[inline]
     pub(crate) fn as_ptr(&self) -> *const u8 {
         self.ptr.as_ptr() as *const u8
-    }
-
-    /// 所属 CUDA 上下文的身份
-    ///
-    /// 上下文由本结构的 `Arc` 持有，块存活期间该地址不可能被复用，故可直接当域身份用
-    pub(crate) fn domain_identity(&self) -> usize {
-        Arc::as_ptr(&self.ctx) as usize
     }
 }
 
