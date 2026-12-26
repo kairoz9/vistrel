@@ -37,6 +37,7 @@ public class GlfwInputAdapter extends InputAdapter {
 //? } else {
 /*import static org.lwjgl.glfw.GLFW.*;
 
+import java.util.Arrays;
 import kairo.vistrel.Constants;
 import org.lwjgl.glfw.GLFW;
 import org.lwjgl.glfw.GLFWCharCallback;
@@ -58,10 +59,13 @@ public class GlfwInputAdapter extends InputAdapter {
     // GLFW 时代的 vanilla 存在绕过回调、直接查询 GLFW.glfwGetKey 判定按键状态的路径，
     // 而注入仅复调用回调不会更新 GLFW 内部按键表；以三态虚拟表补齐被注入管理过的键。
     // 索引为 GLFW 键码；UNTOUCHED 表示从未注入过，查询穿透真实 GLFW 状态
-    private static final byte VIRTUAL_KEY_UNTOUCHED = 0;
-    private static final byte VIRTUAL_KEY_PRESSED = 1;
-    private static final byte VIRTUAL_KEY_RELEASED = 2;
-    private static final byte[] VIRTUAL_KEY_STATES = new byte[GLFW_KEY_LAST + 1];
+    private enum VirtualKeyState {
+        UNTOUCHED,
+        PRESSED,
+        RELEASED
+    }
+
+    private static final VirtualKeyState[] VIRTUAL_KEY_STATES = new VirtualKeyState[GLFW_KEY_LAST + 1];
     // 上下文为空时句柄为 0，vanilla 的窗口比对会丢弃全部注入；只提示一次
     private static boolean reportedEmptyContext;
 
@@ -97,10 +101,11 @@ public class GlfwInputAdapter extends InputAdapter {
         int glfwKey = hidToGlfw(hidCode);
         if (glfwKey != 0) {
             if (rawAction == ACTION_PRESS) {
-                VIRTUAL_KEY_STATES[glfwKey] = VIRTUAL_KEY_PRESSED;
-            } else if (rawAction == ACTION_RELEASE || VIRTUAL_KEY_STATES[glfwKey] == VIRTUAL_KEY_UNTOUCHED) {
+                VIRTUAL_KEY_STATES[glfwKey] = VirtualKeyState.PRESSED;
+            } else if (rawAction == ACTION_RELEASE
+                    || VIRTUAL_KEY_STATES[glfwKey] == VirtualKeyState.UNTOUCHED) {
                 // REPEAT 保持既有按下态；首次即 REPEAT 的键归一为已管理释放态
-                VIRTUAL_KEY_STATES[glfwKey] = VIRTUAL_KEY_RELEASED;
+                VIRTUAL_KEY_STATES[glfwKey] = VirtualKeyState.RELEASED;
             }
             invokeKey(windowHandle, glfwKey, rawAction);
         }
@@ -112,9 +117,9 @@ public class GlfwInputAdapter extends InputAdapter {
             return null;
         }
         return switch (VIRTUAL_KEY_STATES[glfwKey]) {
-            case VIRTUAL_KEY_PRESSED -> GLFW_PRESS;
-            case VIRTUAL_KEY_RELEASED -> GLFW_RELEASE;
-            default -> null;
+            case UNTOUCHED -> null;
+            case PRESSED -> GLFW_PRESS;
+            case RELEASED -> GLFW_RELEASE;
         };
     }
 
@@ -153,6 +158,7 @@ public class GlfwInputAdapter extends InputAdapter {
     private static final int[] HID_TO_GLFW = new int[256];
 
     static {
+        Arrays.fill(VIRTUAL_KEY_STATES, VirtualKeyState.UNTOUCHED);
         // A..Z (4..29 -> GLFW_KEY_A..Z)
         for (int i = 0; i < 26; i++) HID_TO_GLFW[4 + i] = GLFW_KEY_A + i;
         // 1..9 (30..38 -> GLFW_KEY_1..9), 0 (39 -> GLFW_KEY_0)
