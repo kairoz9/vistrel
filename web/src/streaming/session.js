@@ -127,6 +127,7 @@ export class StreamingSession {
         this.statsInterval = null;
         this.statsBusyPc = null;
         this.reconnectTimer = null;
+        this.reconnectFailures = 0;
 
         this.lastDecodedFrames = 0;
         this.lastTimestamp = 0;
@@ -245,11 +246,14 @@ export class StreamingSession {
                 return;
             }
             this.clearReconnectTimer();
+            // 连续失败按 3s → 6s → 12s → 24s 退避，协商成功清零
+            const delay = Math.min(24000, 3000 * (1 << Math.min(this.reconnectFailures, 3)));
+            this.reconnectFailures++;
             this.reconnectTimer = setTimeout(() => {
                 if (!this.isKicked && !this.isAuthFailed) {
                     this.start(this.currentPassword);
                 }
-            }, 3000);
+            }, delay);
         };
 
         ws.onerror = (err) => {
@@ -324,6 +328,7 @@ export class StreamingSession {
                 }
 
                 // SDP 生效后才算认证成功：避免 setRemoteDescription 失败时提前持久化凭据
+                this.reconnectFailures = 0;
                 this.setAuth({ ok: true });
                 this.setProfile(ackCodec, msg.backend, msg.backends);
                 console.log(`Vistrel: Negotiation complete: ${msg.width}x${msg.height}@${msg.fps} (${ackCodec})`);

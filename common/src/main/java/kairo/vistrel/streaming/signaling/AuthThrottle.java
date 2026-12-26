@@ -17,7 +17,7 @@ final class AuthThrottle {
     /**
      * 每分钟允许的认证尝试总次数
      */
-    static final int MAX_ATTEMPTS_PER_MINUTE = 10;
+    static final int MAX_ATTEMPTS_PER_MINUTE = 60;
     /**
      * 连续失败多少次进入冷却
      */
