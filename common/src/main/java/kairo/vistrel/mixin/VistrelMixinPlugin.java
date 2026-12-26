@@ -21,7 +21,9 @@ public class VistrelMixinPlugin implements IMixinConfigPlugin {
 
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
-        if (mixinClassName.contains("Vulkan") || mixinClassName.contains("FrontendGpuDevice")) {
+        if (mixinClassName.contains("Vulkan")
+                || mixinClassName.contains("FrontendGpuDevice")
+                || mixinClassName.contains("MixinGlfw")) {
             try {
                 String resourcePath = targetClassName.replace('.', '/') + ".class";
                 return getClass().getClassLoader().getResource(resourcePath) != null;
@@ -48,6 +50,9 @@ public class VistrelMixinPlugin implements IMixinConfigPlugin {
         mixins.add("MixinFramerateLimiter");
         //? } else {
         /*mixins.add("MixinRenderSystem");*/
+        //? }
+        //? if <26.3 {
+        /*mixins.add("MixinGlfw");*/
         //? }
         //? if renderpearl_era {
         mixins.addAll(List.of(

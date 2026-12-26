@@ -124,6 +124,9 @@ public abstract class InputAdapter {
      * @param windowHandle 适配器语义的窗口句柄（见 {@link #windowHandle(Window)}）
      */
     public final void reset(Minecraft mc, long windowHandle) {
+        // 先清零修饰键，避免补发的合成释放事件携带陈旧修饰键位掩码
+        currentModifiers = 0;
+
         for (int key = pressedKeys.nextSetBit(0); key >= 0; key = pressedKeys.nextSetBit(key + 1)) {
             doInjectKey(mc, windowHandle, key, ACTION_RELEASE);
         }
@@ -134,8 +137,13 @@ public abstract class InputAdapter {
         }
         pressedMouseButtons.clear();
 
-        currentModifiers = 0;
+        onReset();
     }
+
+    /**
+     * 重置末尾的平台扩展钩子；即使窗口句柄不可用，也允许子类清理进程级输入状态
+     */
+    protected void onReset() {}
 
     public int getCurrentModifiers() {
         return currentModifiers;

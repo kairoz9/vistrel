@@ -76,6 +76,8 @@ public final class InputInjector {
             discardPendingText();
             if (mc != null && window != null) {
                 adapter.reset(mc, adapter.windowHandle(window));
+            } else {
+                adapter.onReset();
             }
             return;
         }
@@ -133,6 +135,8 @@ public final class InputInjector {
         Window window = mc != null ? mc.getWindow() : null;
         if (mc != null && window != null) {
             adapter.reset(mc, adapter.windowHandle(window));
+        } else {
+            adapter.onReset();
         }
     }
 
