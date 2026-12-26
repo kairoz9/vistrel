@@ -14,13 +14,13 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-// 让绕过回调、直接查询 GLFW.glfwGetKey 的 vanilla 逻辑看到远程注入的按键状态：
-// 注入写入与查询均发生在渲染线程，未注入过的键原样穿透到真实 GLFW 状态
-@Mixin(GLFW.class)
+// 让绕过回调、直接查询 GLFW.glfwGetKey 的 vanilla 逻辑看到当前会话注入的按键状态：
+// 仅对当前绑定窗口的已接管按键返回虚拟状态，其余情况穿透真实 GLFW 状态
+@Mixin(value = GLFW.class, remap = false)
 public class MixinGlfw {
     @Inject(method = "glfwGetKey", at = @At("HEAD"), cancellable = true)
     private static void onVirtualKey(long window, int key, CallbackInfoReturnable<Integer> cir) {
-        Integer state = GlfwInputAdapter.virtualKeyState(key);
+        Integer state = GlfwInputAdapter.virtualKeyState(window, key);
         if (state != null) {
             cir.setReturnValue(state);
         }
