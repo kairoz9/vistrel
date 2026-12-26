@@ -246,8 +246,9 @@ public final class SignalingServer {
 
         Channel cur = activeChannel.getAndSet(null);
         if (cur != null && cur.isActive()) {
-            cur.writeAndFlush(WebSocketFrameCodec.closeFrame(1001, "Server shutting down"));
-            cur.close();
+            cur
+                .writeAndFlush(WebSocketFrameCodec.closeFrame(1001, "Server shutting down"))
+                .addListener(ChannelFutureListener.CLOSE);
         }
 
         if (serverChannel != null) {
@@ -493,8 +494,9 @@ public final class SignalingServer {
         }
         notifySessionActivated(channel);
         if (prev != null && prev != channel && prev.isActive()) {
-            prev.writeAndFlush(WebSocketFrameCodec.closeFrame(4001, "Preempted by new session"));
-            prev.close();
+            prev
+                .writeAndFlush(WebSocketFrameCodec.closeFrame(4001, "Preempted by new session"))
+                .addListener(ChannelFutureListener.CLOSE);
         }
     }
 
