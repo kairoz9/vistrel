@@ -55,6 +55,13 @@ import org.lwjgl.glfw.GLFWScrollCallback;
 // 与 glfwPollEvents 同线程顺序执行，取回与还原之间不存在轮询交错窗口。
 // 每次注入成对取回/还原（两次 JNI 调用）。
 public class GlfwInputAdapter extends InputAdapter {
+    // GLFW 时代的 vanilla 存在绕过回调、直接查询 GLFW.glfwGetKey 判定按键状态的路径，
+    // 而注入仅复调用回调不会更新 GLFW 内部按键表；以三态虚拟表补齐被注入管理过的键。
+    // 索引为 GLFW 键码；UNTOUCHED 表示从未注入过，查询穿透真实 GLFW 状态
+    private static final byte VIRTUAL_KEY_UNTOUCHED = 0;
+    private static final byte VIRTUAL_KEY_PRESSED = 1;
+    private static final byte VIRTUAL_KEY_RELEASED = 2;
+    private static final byte[] VIRTUAL_KEY_STATES = new byte[GLFW_KEY_LAST + 1];
     // 上下文为空时句柄为 0，vanilla 的窗口比对会丢弃全部注入；只提示一次
     private static boolean reportedEmptyContext;
 
@@ -89,8 +96,26 @@ public class GlfwInputAdapter extends InputAdapter {
     protected void doInjectKey(Minecraft mc, long windowHandle, int hidCode, int rawAction) {
         int glfwKey = hidToGlfw(hidCode);
         if (glfwKey != 0) {
+            if (rawAction == ACTION_PRESS) {
+                VIRTUAL_KEY_STATES[glfwKey] = VIRTUAL_KEY_PRESSED;
+            } else if (rawAction == ACTION_RELEASE || VIRTUAL_KEY_STATES[glfwKey] == VIRTUAL_KEY_UNTOUCHED) {
+                // REPEAT 保持既有按下态；首次即 REPEAT 的键归一为已管理释放态
+                VIRTUAL_KEY_STATES[glfwKey] = VIRTUAL_KEY_RELEASED;
+            }
             invokeKey(windowHandle, glfwKey, rawAction);
         }
+    }
+
+    // 返回被远程注入管理过的 GLFW 键的虚拟状态；未注入过的键返回 null 交由真实 GLFW 状态决定
+    public static Integer virtualKeyState(int glfwKey) {
+        if (glfwKey < 0 || glfwKey >= VIRTUAL_KEY_STATES.length) {
+            return null;
+        }
+        return switch (VIRTUAL_KEY_STATES[glfwKey]) {
+            case VIRTUAL_KEY_PRESSED -> GLFW_PRESS;
+            case VIRTUAL_KEY_RELEASED -> GLFW_RELEASE;
+            default -> null;
+        };
     }
 
     @Override
