@@ -128,8 +128,8 @@ export class CaptureController {
         videoTrack.addEventListener("ended", this.trackEndedHandler);
 
         recorder.ondataavailable = (e) => {
-            // 收尾后到达的分片直接丢弃，停止路径因此不需要摘句柄
-            if (this.recorder !== recorder) return;
+            // 收尾后到达的分片直接丢弃；stop() 触发的末分片在 settle() 之前必须接收
+            if (this.settled) return;
             if (!e.data || e.data.size === 0) return;
             this.retention.push(e.data);
             this.onChunk();
