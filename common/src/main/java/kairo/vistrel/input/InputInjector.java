@@ -72,13 +72,8 @@ public final class InputInjector {
 
         ResetDetector.Event event = resetDetector.poll(isStreaming, mc != null && mc.mouseHandler.isMouseGrabbed());
         if (event == ResetDetector.Event.STREAMING_EXIT) {
-            // 退出推流：释放全部按下的键并丢弃未消费文本（游戏实例缺席时安全跳过）
             discardPendingText();
-            if (mc != null && window != null) {
-                adapter.reset(mc, adapter.windowHandle(window));
-            } else {
-                adapter.onReset();
-            }
+            resetAdapter(mc, window);
             return;
         }
         if (!isStreaming || mc == null || window == null) {
@@ -133,6 +128,11 @@ public final class InputInjector {
         discardPendingText();
         Minecraft mc = Minecraft.getInstance();
         Window window = mc != null ? mc.getWindow() : null;
+        resetAdapter(mc, window);
+    }
+
+    // 窗口缺席时仍执行平台清理
+    private void resetAdapter(Minecraft mc, Window window) {
         if (mc != null && window != null) {
             adapter.reset(mc, adapter.windowHandle(window));
         } else {

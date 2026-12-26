@@ -56,10 +56,8 @@ import org.lwjgl.glfw.GLFWScrollCallback;
 // 与 glfwPollEvents 同线程顺序执行，取回与还原之间不存在轮询交错窗口。
 // 每次注入成对取回/还原（两次 JNI 调用）。
 public class GlfwInputAdapter extends InputAdapter {
-    // GLFW 时代的 vanilla 存在绕过回调、直接查询 GLFW.glfwGetKey 判定按键状态的路径，
-    // 而注入仅复调用回调不会更新 GLFW 内部按键表；以三态虚拟表补齐当前会话已注入的键。
-    // 索引为 GLFW 键码；UNTOUCHED 表示未由当前会话接管，查询穿透真实 GLFW 状态；
-    // 重置（退出推流、释放抓取、停机）时全表归位 UNTOUCHED 并解除窗口句柄绑定。
+    // 补齐直接查 glfwGetKey 的路径（回调复调用不更新 GLFW 按键表）；
+    // UNTOUCHED 穿透真实状态，reset 时全表归位并解绑窗口
     private enum VirtualKeyState {
         UNTOUCHED,
         PRESSED,
@@ -69,7 +67,7 @@ public class GlfwInputAdapter extends InputAdapter {
     private static final Object VIRTUAL_KEY_LOCK = new Object();
     private static final AtomicReferenceArray<VirtualKeyState> VIRTUAL_KEY_STATES =
             new AtomicReferenceArray<>(GLFW_KEY_LAST + 1);
-    // 虚拟状态表仅对当前绑定的 GLFW 窗口生效；0L 表示无活跃接管状态
+    // 0L 表示无活跃绑定且全表已为 UNTOUCHED
     private static volatile long virtualWindowHandle = 0L;
     // 上下文为空时句柄为 0，vanilla 的窗口比对会丢弃全部注入；只提示一次
     private static boolean reportedEmptyContext;
@@ -124,7 +122,7 @@ public class GlfwInputAdapter extends InputAdapter {
         }
         VirtualKeyState next = rawAction == ACTION_PRESS ? VirtualKeyState.PRESSED : VirtualKeyState.RELEASED;
         synchronized (VIRTUAL_KEY_LOCK) {
-            if (windowHandle != virtualWindowHandle) {
+            if (virtualWindowHandle != 0L && windowHandle != virtualWindowHandle) {
                 clearVirtualKeySlotsLocked();
             }
             VIRTUAL_KEY_STATES.setRelease(glfwKey, next);
@@ -132,8 +130,7 @@ public class GlfwInputAdapter extends InputAdapter {
         }
     }
 
-    // 清空全部虚拟按键状态并解除窗口句柄绑定，恢复穿透真实 GLFW 状态
-    public static void clearVirtualKeys() {
+    static void clearVirtualKeys() {
         synchronized (VIRTUAL_KEY_LOCK) {
             clearVirtualKeySlotsLocked();
         }
@@ -146,8 +143,7 @@ public class GlfwInputAdapter extends InputAdapter {
         }
     }
 
-    // 返回当前绑定窗口中被远程注入接管的 GLFW 键虚拟状态；
-    // 窗口为 0、不匹配绑定窗口或键未被接管时返回 null 穿透真实 GLFW 状态
+    // 未绑定、窗口不匹配或键未接管时返回 null 穿透真实状态
     public static Integer virtualKeyState(long window, int glfwKey) {
         long boundWindow = virtualWindowHandle;
         if (boundWindow == 0L || window != boundWindow) {
@@ -274,8 +270,7 @@ public class GlfwInputAdapter extends InputAdapter {
         GLFWKeyCallback cb = GLFW.glfwSetKeyCallback(win, null);
         GLFW.glfwSetKeyCallback(win, cb);
         if (cb != null) {
-            // 仅在窗口有效且回调存在时写入虚拟状态，且早于回调派发，
-            // 使回调内同步调用 glfwGetKey 的 vanilla 逻辑读到最新状态
+            // 早于回调写入，使回调内同步查询 glfwGetKey 读到最新状态
             recordVirtualKey(win, key, action);
             cb.invoke(win, key, 0, action, currentModifiers);
         }

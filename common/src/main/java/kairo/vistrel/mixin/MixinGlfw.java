@@ -14,8 +14,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-// 让绕过回调、直接查询 GLFW.glfwGetKey 的 vanilla 逻辑看到当前会话注入的按键状态：
-// 仅对当前绑定窗口的已接管按键返回虚拟状态，其余情况穿透真实 GLFW 状态
+// 让直接查询 glfwGetKey 的路径看到远程注入状态，未接管时穿透真实值
 @Mixin(value = GLFW.class, remap = false)
 public class MixinGlfw {
     @Inject(method = "glfwGetKey", at = @At("HEAD"), cancellable = true)

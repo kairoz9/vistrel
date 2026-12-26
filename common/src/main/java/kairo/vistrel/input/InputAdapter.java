@@ -124,7 +124,7 @@ public abstract class InputAdapter {
      * @param windowHandle 适配器语义的窗口句柄（见 {@link #windowHandle(Window)}）
      */
     public final void reset(Minecraft mc, long windowHandle) {
-        // 先清零修饰键，避免补发的合成释放事件携带陈旧修饰键位掩码
+        // 先清修饰键，避免合成释放携带旧掩码
         currentModifiers = 0;
 
         for (int key = pressedKeys.nextSetBit(0); key >= 0; key = pressedKeys.nextSetBit(key + 1)) {
