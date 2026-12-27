@@ -14,6 +14,7 @@ use openh264_sys2::{
     ENCODER_OPTION, ENCODER_OPTION_BITRATE, ENCODER_OPTION_MAX_BITRATE, SBitrateInfo,
     SPATIAL_LAYER_0, SPATIAL_LAYER_ALL,
 };
+use parking_lot::Mutex;
 
 #[cfg(test)]
 use crate::encode::encoder::BackendStageTimings;
@@ -162,17 +163,31 @@ fn validate_library(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("白名单校验失败 ({path:?}): {e:?}"))
 }
 
-/// 每次构造现场 dlopen 并做 SHA-256 白名单校验；不缓存句柄，避免跨编码器共享
-/// `libloading::Library` 的生命周期问题。
+/// 常驻动态库句柄，避免编码器析构时卸载仍被工作线程使用的镜像
+static OPENH264_API: OnceLock<Result<OpenH264API, String>> = OnceLock::new();
+
+/// 串行化 `CWelsThreadPool` 单例的全局状态转换
+static OPENH264_GLOBAL_LOCK: Mutex<()> = Mutex::new(());
+
 fn load_api() -> Result<OpenH264API, String> {
     let path = library_path(VideoCodec::H264)
         .ok_or_else(|| "OpenH264 库未注入：natives 目录中没有可用的库文件".to_string())?;
-    OpenH264API::from_blob_path(path).map_err(|e| format!("加载 openh264 库失败 ({path:?}): {e:?}"))
+    OPENH264_API
+        .get_or_init(|| {
+            OpenH264API::from_blob_path(path)
+                .map_err(|e| format!("加载 openh264 库失败 ({path:?}): {e:?}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    // SAFETY: 常驻句柄已对同一路径完成 SHA-256 白名单校验且不 Drop，
+    // 镜像在进程生命周期内有效，按值句柄析构不会卸载它。
+    unsafe { OpenH264API::from_blob_path_unchecked(path) }
+        .map_err(|e| format!("加载 openh264 库失败 ({path:?}): {e:?}"))
 }
 
 /// OpenH264 软编码后端（系统默认底座）；实现体被编码线程独占，终生不跨线程
 pub struct SoftwareBackend {
-    encoder: Encoder,
+    encoder: Option<Encoder>,
     width: usize,
     height: usize,
     /// 编码器当前目标码率 (bps)；用于判断本次升降，决定两个 SetOption 的先后
@@ -254,13 +269,16 @@ impl SoftwareBackend {
         let config = tune(config);
 
         let api = load_api()?;
-        let encoder = Encoder::with_api_config(api, config)
-            .map_err(|e| format!("Failed to create openh264 encoder: {:?}", e))?;
+        let encoder = {
+            let _guard = OPENH264_GLOBAL_LOCK.lock();
+            Encoder::with_api_config(api, config)
+                .map_err(|e| format!("Failed to create openh264 encoder: {:?}", e))?
+        };
 
         let uv_len = (width / 2) * (height / 2);
 
         Ok(Self {
-            encoder,
+            encoder: Some(encoder),
             width,
             height,
             applied_bitrate: profile.bitrate() as u32,
@@ -288,7 +306,7 @@ impl SoftwareBackend {
     /// 意图的失败回滚由门面策略层保管（编码失败即意图未兑现，还原待重试），
     /// 本方法不自管
     pub fn force_intra_frame(&mut self) {
-        self.encoder.force_intra_frame();
+        self.encoder_mut().force_intra_frame();
     }
 
     /// 提交码率。`ENCODER_OPTION_BITRATE` 不改 `iMaxSpatialBitrate`，而
@@ -336,7 +354,7 @@ impl SoftwareBackend {
         // `raw_api` 的文档警告「不要设置编码器依赖的参数」，而码率正是我们刻意要改的运行期
         // 参数——这正是 openh264 C API 为动态码率提供的官方入口。
         let ret = unsafe {
-            self.encoder
+            self.encoder_mut()
                 .raw_api()
                 .set_option(option, std::ptr::from_mut(&mut info).cast())
         };
@@ -392,7 +410,12 @@ impl SoftwareBackend {
 
         #[cfg(test)]
         let encode_start = std::time::Instant::now();
-        let (nalu, is_keyframe) = encode_i420(&mut self.encoder, &source)?;
+        // 首帧 InitializeExt 触及全局线程池单例
+        let encoder = self.encoder.as_mut().expect("编码器在析构前应始终存在");
+        let (nalu, is_keyframe) = {
+            let _guard = (!self.initialized).then(|| OPENH264_GLOBAL_LOCK.lock());
+            encode_i420(encoder, &source)?
+        };
         #[cfg(test)]
         {
             self.benchmark_stages.encode_ns = encode_start.elapsed().as_nanos() as u64;
@@ -403,6 +426,20 @@ impl SoftwareBackend {
         self.flush_pending_bitrate();
 
         Ok((nalu, is_keyframe))
+    }
+
+    fn encoder_mut(&mut self) -> &mut Encoder {
+        self.encoder.as_mut().expect("编码器在析构前应始终存在")
+    }
+}
+
+impl Drop for SoftwareBackend {
+    fn drop(&mut self) {
+        // Uninitialize / 销毁触及全局线程池单例
+        if let Some(encoder) = self.encoder.take() {
+            let _guard = OPENH264_GLOBAL_LOCK.lock();
+            drop(encoder);
+        }
     }
 }
 
@@ -804,6 +841,48 @@ mod tests {
         for frame in 1..=fps + 5 {
             let (_, is_key) = enc.encode_nv12(&dummy).expect("后续帧编码应成功");
             assert!(!is_key, "第 {frame} 帧不得出现周期 IDR");
+        }
+    }
+
+    /// 并发构造、首帧初始化、编码与析构，覆盖全局线程池与动态库生命周期竞态
+    #[test]
+    fn test_concurrent_encoder_lifecycle() {
+        if !init_api_for_tests() {
+            eprintln!("跳过：openh264 测试库不可用");
+            return;
+        }
+        let (w, h) = (640usize, 360usize);
+        let mut nv12 = vec![0u8; w * h * 3 / 2];
+        for (i, px) in nv12.iter_mut().enumerate() {
+            *px = (i * 37 % 251) as u8;
+        }
+        let threads = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(4, 8);
+
+        let handles: Vec<_> = (0..threads)
+            .map(|id| {
+                let nv12 = nv12.clone();
+                thread::spawn(move || {
+                    let profile = StreamingProfile::new(w, h, 60, 2_000_000 + id * 100_000);
+                    for _ in 0..4 {
+                        let mut enc =
+                            SoftwareBackend::new(profile, crate::encode::VideoCodec::H264)
+                                .expect("并发构建编码器应成功");
+                        let (first, is_key) = enc.encode_nv12(&nv12).expect("并发首帧编码应成功");
+                        assert!(!first.is_empty() && is_key, "首帧必须是非空 IDR");
+                        for _ in 0..3 {
+                            let (nalu, _) = enc.encode_nv12(&nv12).expect("并发编码应成功");
+                            assert!(!nalu.is_empty(), "编码产物不应为空");
+                        }
+                        drop(enc);
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("并发编码器线程不得崩溃");
         }
     }
 
