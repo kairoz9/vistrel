@@ -45,63 +45,10 @@ jobs:
 
       - name: Publish all combinations
         env:
+          PLATFORM: bbsmc
           MATRIX: ${{ inputs.matrix }}
           VERSION: ${{ inputs.version }}
-          BBSMC_TOKEN: ${{ secrets.BBSMC_TOKEN }}
           BBSMC_PROJECT_ID: ${{ vars.BBSMC_PROJECT_ID }}
+          BBSMC_TOKEN: ${{ secrets.BBSMC_TOKEN }}
           PARALLEL: 4
-        run: |
-          set -euo pipefail
-          mkdir -p logs status
-          while IFS= read -r row; do
-            printf 'failed\n' > "status/$(jq -r '.mc' <<< "$row")-$(jq -r '.loader' <<< "$row")"
-          done < <(jq -c '.[]' <<< "$MATRIX")
-
-          publish_leg() {
-            local row="$1"
-            local mc loader pattern game_versions log status
-            mc="$(jq -r '.mc' <<< "$row")"
-            loader="$(jq -r '.loader' <<< "$row")"
-            pattern="$(jq -r '.file' <<< "$row")"
-            game_versions="$(jq -c '.["game-versions"]' <<< "$row")"
-            log="logs/${mc}-${loader}.log"
-            status="status/${mc}-${loader}"
-            if node .github/scripts/publish-bbsmc.mjs \
-                --version "$VERSION" \
-                --mc "$mc" \
-                --loader "$loader" \
-                --pattern "$pattern" \
-                --game-versions "$game_versions" \
-                --changelog changelogs/changelog-zh.md >"$log" 2>&1; then
-              printf 'ok\n' > "$status"
-            else
-              printf 'failed\n' > "$status"
-            fi
-          }
-
-          running=0
-          while IFS= read -r row; do
-            publish_leg "$row" &
-            running=$((running + 1))
-            if (( running >= PARALLEL )); then
-              wait -n || true
-              running=$((running - 1))
-            fi
-          done < <(jq -c '.[]' <<< "$MATRIX")
-          wait || true
-
-          total="$(jq 'length' <<< "$MATRIX")"
-          failed=0
-          while IFS= read -r row; do
-            mc="$(jq -r '.mc' <<< "$row")"
-            loader="$(jq -r '.loader' <<< "$row")"
-            if [ "$(cat "status/${mc}-${loader}")" = ok ]; then
-              echo "::notice::BBSMC ${mc} ${loader} 成功"
-            else
-              echo "::error::BBSMC ${mc} ${loader} 发布失败"
-              cat "logs/${mc}-${loader}.log"
-              failed=$((failed + 1))
-            fi
-          done < <(jq -c '.[]' <<< "$MATRIX")
-          echo "::notice::BBSMC 完成：${total} 条中 $((total - failed)) 成功，${failed} 失败"
-          (( failed == 0 ))
+        run: bash .github/scripts/publish-matrix.sh
