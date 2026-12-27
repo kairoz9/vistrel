@@ -158,7 +158,6 @@ fn install(source: &Path) -> Result<PathBuf, String> {
 
 /// 白名单校验：SHA-256 固定哈希不匹配即视为不可用
 fn validate_library(path: &Path) -> Result<(), String> {
-    let _guard = OPENH264_GLOBAL_LOCK.lock();
     OpenH264API::from_blob_path(path)
         .map(|_| ())
         .map_err(|e| format!("白名单校验失败 ({path:?}): {e:?}"))
@@ -173,7 +172,6 @@ static OPENH264_GLOBAL_LOCK: Mutex<()> = Mutex::new(());
 fn load_api() -> Result<OpenH264API, String> {
     let path = library_path(VideoCodec::H264)
         .ok_or_else(|| "OpenH264 库未注入：natives 目录中没有可用的库文件".to_string())?;
-    let _guard = OPENH264_GLOBAL_LOCK.lock();
     OPENH264_API
         .get_or_init(|| {
             OpenH264API::from_blob_path(path)
@@ -414,10 +412,8 @@ impl SoftwareBackend {
         let encode_start = std::time::Instant::now();
         // 首帧 InitializeExt 触及全局线程池单例
         let encoder = self.encoder.as_mut().expect("编码器在析构前应始终存在");
-        let (nalu, is_keyframe) = if self.initialized {
-            encode_i420(encoder, &source)?
-        } else {
-            let _guard = OPENH264_GLOBAL_LOCK.lock();
+        let (nalu, is_keyframe) = {
+            let _guard = (!self.initialized).then(|| OPENH264_GLOBAL_LOCK.lock());
             encode_i420(encoder, &source)?
         };
         #[cfg(test)]
