@@ -59,6 +59,8 @@ jobs:
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-native
 
       - name: Check formatting
         if: ${{ !inputs.skip_checks }}
@@ -105,6 +107,8 @@ jobs:
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-native
 
       - name: Check formatting
         if: ${{ !inputs.skip_checks }}
