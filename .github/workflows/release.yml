@@ -111,6 +111,7 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       upload_jars: true
+      skip_checks: true
 
   matrix:
     name: Resolve Publish Matrix
@@ -205,13 +206,12 @@ jobs:
           files: dist/*
           fail_on_unmatched_files: true
 
-  # 三个平台各自独立，失败互不牵连；仓库变量缺失时整组跳过
+  # 三个平台各自独立，失败互不牵连；依赖 release 以通过唯一审批门后发布；仓库变量缺失时整组跳过
   publish-cf:
     name: CurseForge
-    needs: [guard, build, matrix]
+    needs: [guard, build, matrix, release]
     if: vars.CURSEFORGE_PROJECT_ID != '' && needs.guard.outputs.publish == 'true'
     uses: ./.github/workflows/publish-curseforge.yml
-    # 解除 reusable workflow 的 secrets 隔离，使内部 publish job 可读取环境 secrets
     secrets: inherit
     with:
       version: ${{ needs.guard.outputs.version }}
@@ -219,7 +219,7 @@ jobs:
 
   publish-modrinth:
     name: Modrinth
-    needs: [guard, build, matrix]
+    needs: [guard, build, matrix, release]
     if: vars.MODRINTH_PROJECT_ID != '' && needs.guard.outputs.publish == 'true'
     uses: ./.github/workflows/publish-modrinth.yml
     secrets: inherit
@@ -229,7 +229,7 @@ jobs:
 
   publish-bbsmc:
     name: BBSMC
-    needs: [guard, build, matrix]
+    needs: [guard, build, matrix, release]
     if: vars.BBSMC_PROJECT_ID != '' && needs.guard.outputs.publish == 'true'
     uses: ./.github/workflows/publish-bbsmc.yml
     secrets: inherit

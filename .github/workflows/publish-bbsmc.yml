@@ -21,7 +21,7 @@ jobs:
   publish:
     name: BBSMC (${{ inputs.version }})
     runs-on: ubuntu-latest
-    environment: release-approval
+    environment: publish-secrets
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
