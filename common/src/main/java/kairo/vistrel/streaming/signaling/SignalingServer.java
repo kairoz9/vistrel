@@ -15,12 +15,13 @@ import kairo.vistrel.streaming.http.HttpWire;
 import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.util.Addresses;
 import io.netty.bootstrap.ServerBootstrap;
-import io.netty.buffer.ByteBuf;
-import io.netty.buffer.Unpooled;
 import io.netty.channel.*;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.netty.handler.codec.http.HttpResponseStatus;
+import io.netty.handler.codec.http.websocketx.CloseWebSocketFrame;
+import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
@@ -146,8 +147,7 @@ public final class SignalingServer {
         JsonObject authInfo = new JsonObject();
         authInfo.addProperty("passwordRequired", required);
         return new HttpResponse.Bytes(
-                200,
-                "OK",
+                HttpResponseStatus.OK,
                 "application/json; charset=utf-8",
                 GSON.toJson(authInfo).getBytes(StandardCharsets.UTF_8)
         );
@@ -162,18 +162,18 @@ public final class SignalingServer {
             path = "index.html";
         }
         if (path.contains("..") || path.contains("\\")) {
-            return new HttpResponse.Error(403);
+            return new HttpResponse.Error(HttpResponseStatus.FORBIDDEN);
         }
         String resourcePath = "/web/" + path;
         try (InputStream in = getClass().getResourceAsStream(resourcePath)) {
             if (in == null) {
-                return new HttpResponse.Error(404);
+                return new HttpResponse.Error(HttpResponseStatus.NOT_FOUND);
             }
             byte[] data = in.readAllBytes();
-            return new HttpResponse.Bytes(200, "OK", HttpWire.contentTypeForPath(path), data);
+            return new HttpResponse.Bytes(HttpResponseStatus.OK, HttpWire.contentTypeForPath(path), data);
         } catch (Exception e) {
             Constants.LOG.error("读取静态资源异常: {}", resourcePath, e);
-            return new HttpResponse.Error(500);
+            return new HttpResponse.Error(HttpResponseStatus.INTERNAL_SERVER_ERROR);
         }
     }
 
@@ -246,9 +246,9 @@ public final class SignalingServer {
 
         Channel cur = activeChannel.getAndSet(null);
         if (cur != null && cur.isActive()) {
-            cur
-                .writeAndFlush(WebSocketFrameCodec.closeFrame(1001, "Server shutting down"))
-                .addListener(ChannelFutureListener.CLOSE);
+            cur.writeAndFlush(new CloseWebSocketFrame(1001, "Server shutting down")).addListener(
+                    ChannelFutureListener.CLOSE
+            );
         }
 
         if (serverChannel != null) {
@@ -310,7 +310,7 @@ public final class SignalingServer {
     public void sendToActiveClient(String json) {
         Channel cur = activeChannel.get();
         if (cur != null && cur.isActive()) {
-            cur.writeAndFlush(WebSocketFrameCodec.textFrame(json));
+            cur.writeAndFlush(new TextWebSocketFrame(json));
         }
     }
 
@@ -430,10 +430,10 @@ public final class SignalingServer {
     }
 
     /**
-     * 构造单连接 Handler（测试经 EmbeddedChannel 直驱时同用此入口）
+     * 构造单连接 pipeline（测试经 EmbeddedChannel 直驱时同用此入口）
      */
-    SignalingChannelHandler newChannelHandler() {
-        return new SignalingChannelHandler(this);
+    ChannelHandler[] newChannelHandler() {
+        return SignalingChannelHandler.pipeline(this);
     }
 
     /**
@@ -494,9 +494,9 @@ public final class SignalingServer {
         }
         notifySessionActivated(channel);
         if (prev != null && prev != channel && prev.isActive()) {
-            prev
-                .writeAndFlush(WebSocketFrameCodec.closeFrame(4001, "Preempted by new session"))
-                .addListener(ChannelFutureListener.CLOSE);
+            prev.writeAndFlush(new CloseWebSocketFrame(4001, "Preempted by new session")).addListener(
+                    ChannelFutureListener.CLOSE
+            );
         }
     }
 

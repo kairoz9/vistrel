@@ -1,5 +1,6 @@
 package kairo.vistrel.streaming;
 
+import io.netty.handler.codec.http.HttpResponseStatus;
 import java.util.Objects;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
@@ -31,7 +32,7 @@ public final class DownloadHttpEndpoint implements SignalingServer.SignalingSess
             String token = request.path().substring(DownloadTicketGate.PATH_PREFIX.length());
             DownloadTicketGate.Entry entry = gate.claim(token, request.activeSession());
             if (entry == null) {
-                return new HttpResponse.Error(404);
+                return new HttpResponse.Error(HttpResponseStatus.NOT_FOUND);
             }
             return new HttpResponse.File(entry.path(), entry.downloadName(), entry.contentType());
         });

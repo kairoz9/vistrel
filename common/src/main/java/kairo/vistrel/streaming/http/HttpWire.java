@@ -4,32 +4,10 @@ import java.util.Locale;
 import java.util.Objects;
 
 /**
- * HTTP 线格式辅助：状态行、头行、静态资源 Content-Type 与附件文件名过滤
+ * HTTP 辅助：静态资源 Content-Type 与附件文件名过滤
  */
 public final class HttpWire {
     private HttpWire() {
-    }
-
-    /**
-     * 拼装 HTTP 状态行（含末尾 CRLF）
-     *
-     * @param code   状态码
-     * @param phrase 原因短语
-     * @return 状态行文本
-     */
-    public static String statusLine(int code, String phrase) {
-        return "HTTP/1.1 " + code + " " + phrase + "\r\n";
-    }
-
-    /**
-     * 拼装一行 {@code Name: value} 响应头（含末尾 CRLF）
-     *
-     * @param name  头名称
-     * @param value 头值
-     * @return 头行文本
-     */
-    public static String header(String name, String value) {
-        return name + ": " + value + "\r\n";
     }
 
     /**

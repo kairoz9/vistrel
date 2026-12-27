@@ -44,12 +44,15 @@ repositories {
 }
 
 val mixinExtrasVersion = libs.versions.mixinextras.get()
+val nettyCodecHttpVersion = libs.versions.netty.codec.http.get()
 
 dependencies {
     val forgeVersion = sc.properties.get<String>("deps.api_version")
     implementation(minecraft.dependency("net.minecraftforge:forge:${sc.current.version}-$forgeVersion"))
     // Forge 1.20 系运行期不提供 MixinExtras（官方 1.21.10+ 才内置），编译需显式声明；
     compileOnly(libs.mixinextras.common)
+    // 1.20 节点的 MC 自带 Netty 核心缺 codec-http，编译期补齐
+    compileOnly(libs.netty.codec.http) { isTransitive = false }
     annotationProcessor(libs.mixinextras.common)
     runtimeOnly(libs.mixinextras.forge)
     // Mixin 注解处理器：renamer 的 refmap 流水线靠它在编译期生成 refmap；
@@ -74,6 +77,14 @@ dependencies { add("jarJar", mixinExtrasDep) }
 jarJar.configure(mixinExtrasDep) {
     setVersion(mixinExtrasVersion)
     setRange("[$mixinExtrasVersion,)")
+}
+// 1.20 节点的 MC 自带 Netty 核心缺 codec-http，内嵌 4.1.82 补齐；版本范围允许被更高版本覆盖
+val nettyCodecHttpDep = dependencies.create(libs.netty.codec.http.get()) as ExternalModuleDependency
+nettyCodecHttpDep.isTransitive = false
+dependencies { add("jarJar", nettyCodecHttpDep) }
+jarJar.configure(nettyCodecHttpDep) {
+    setVersion(nettyCodecHttpVersion)
+    setRange("[$nettyCodecHttpVersion,)")
 }
 
 tasks.jar {

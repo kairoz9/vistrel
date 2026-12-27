@@ -1,5 +1,6 @@
 package kairo.vistrel.streaming.http;
 
+import io.netty.handler.codec.http.HttpResponseStatus;
 import java.util.List;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRouteHandler;
@@ -10,7 +11,7 @@ import org.junit.jupiter.api.Test;
  * 不可变路由表的装配校验与匹配优先级
  */
 class HttpRouteTableTest {
-    private static final HttpRouteHandler NOOP = request -> new HttpResponse.Error(404);
+    private static final HttpRouteHandler NOOP = request -> new HttpResponse.Error(HttpResponseStatus.NOT_FOUND);
 
     private static HttpRoute tagged(String tag) {
         return HttpRoute.getPrefix("/" + tag + "/", NOOP);
@@ -18,7 +19,7 @@ class HttpRouteTableTest {
 
     @Test
     void testMatchPrefersExactThenPrefixThenFallbackRegardlessOfRegistrationOrder() {
-        HttpRoute fallback = HttpRoute.fallback(request -> new HttpResponse.Error(404));
+        HttpRoute fallback = HttpRoute.fallback(request -> new HttpResponse.Error(HttpResponseStatus.NOT_FOUND));
         HttpRoute prefix = HttpRoute.getPrefix("/api/", NOOP);
         HttpRoute exact = HttpRoute.get("/api/ping", NOOP);
         HttpRouteTable table = new HttpRouteTable(List.of(fallback, prefix, exact));

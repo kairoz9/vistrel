@@ -17,6 +17,7 @@ import kairo.vistrel.streaming.http.HttpRouteTable.HttpRouteHandler;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.handler.codec.http.HttpResponseStatus;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -595,7 +596,9 @@ class SignalingServerTest {
 
         Assertions.assertThrows(
                 IllegalArgumentException.class,
-                () -> newRouteServer(List.of(HttpRoute.fallback(request -> new HttpResponse.Error(404)))),
+                () -> newRouteServer(List.of(HttpRoute.fallback(request -> new HttpResponse.Error(
+                        HttpResponseStatus.NOT_FOUND
+                )))),
                 "内置静态兜底路由已占用，功能兜底路由必须在装配期拒绝"
         );
     }
@@ -1164,8 +1167,7 @@ class SignalingServerTest {
                 HttpRoute.get("/api/ping", request -> {
                     exactSeen.set(request.path());
                     return new HttpResponse.Bytes(
-                            200,
-                            "OK",
+                            HttpResponseStatus.OK,
                             "application/json; charset=utf-8",
                             "{\"pong\":true}".getBytes(StandardCharsets.UTF_8)
                     );
@@ -1173,8 +1175,7 @@ class SignalingServerTest {
                 HttpRoute.getPrefix("/api/items/", request -> {
                     prefixSeen.set(request.path());
                     return new HttpResponse.Bytes(
-                            200,
-                            "OK",
+                            HttpResponseStatus.OK,
                             "text/plain; charset=utf-8",
                             request.path().getBytes(StandardCharsets.UTF_8)
                     );
@@ -1203,14 +1204,12 @@ class SignalingServerTest {
     void testHttpExactRoutePrecedesPrefixAndBuiltInAuthStaysAuthoritative() {
         SignalingServer server = newRouteServer(List.of(
                 HttpRoute.getPrefix("/api/download/", request -> new HttpResponse.Bytes(
-                        200,
-                        "OK",
+                        HttpResponseStatus.OK,
                         "text/plain; charset=utf-8",
                         "prefix".getBytes(StandardCharsets.UTF_8)
                 )),
                 HttpRoute.get("/api/download/special", request -> new HttpResponse.Bytes(
-                        200,
-                        "OK",
+                        HttpResponseStatus.OK,
                         "text/plain; charset=utf-8",
                         "exact".getBytes(StandardCharsets.UTF_8)
                 ))
@@ -1225,8 +1224,7 @@ class SignalingServerTest {
         Assertions.assertThrows(
                 IllegalArgumentException.class,
                 () -> newRouteServer(List.of(HttpRoute.get("/api/auth", request -> new HttpResponse.Bytes(
-                        200,
-                        "OK",
+                        HttpResponseStatus.OK,
                         "text/plain; charset=utf-8",
                         "hijacked".getBytes(StandardCharsets.UTF_8)
                 )))),
@@ -1236,7 +1234,7 @@ class SignalingServerTest {
 
     @Test
     void testHttpRouteConstructionRejectsDuplicateAndOverlapping() {
-        HttpRouteHandler noop = request -> new HttpResponse.Error(404);
+        HttpRouteHandler noop = request -> new HttpResponse.Error(HttpResponseStatus.NOT_FOUND);
         Assertions.assertThrows(
                 IllegalArgumentException.class,
                 () -> newRouteServer(List.of(HttpRoute.get("/api/a", noop), HttpRoute.get("/api/a", noop))),
@@ -1278,7 +1276,11 @@ class SignalingServerTest {
                 }),
                 HttpRoute.get("/api/bad-header", request -> {
                     invoked.incrementAndGet();
-                    return new HttpResponse.Bytes(200, "OK\r\nX-Injected: 1", "text/plain", new byte[0]);
+                    return new HttpResponse.Bytes(
+                            new HttpResponseStatus(200, "OK\r\nX-Injected: 1"),
+                            "text/plain",
+                            new byte[0]
+                    );
                 })
         ));
 
@@ -1337,8 +1339,7 @@ class SignalingServerTest {
                 new ProfileCoordinator(null),
                     text -> {},
                 List.of(HttpRoute.get("/api/session", request -> new HttpResponse.Bytes(
-                        200,
-                        "OK",
+                        HttpResponseStatus.OK,
                         "text/plain; charset=utf-8",
                         (request.activeSession() != null ? "active" : "none").getBytes(StandardCharsets.UTF_8)
                 ))),
@@ -1442,8 +1443,7 @@ class SignalingServerTest {
                     String header = request.header("authorization");
                     String token = header != null && header.startsWith("Bearer ") ? header.substring(7) : null;
                     return new HttpResponse.Bytes(
-                            200,
-                            "OK",
+                            HttpResponseStatus.OK,
                             "text/plain; charset=utf-8",
                             (tokens.isValid(token) ? "valid" : "invalid").getBytes(StandardCharsets.UTF_8)
                     );
@@ -1491,8 +1491,7 @@ class SignalingServerTest {
                     )
             );
             return new HttpResponse.Bytes(
-                    200,
-                    "OK",
+                    HttpResponseStatus.OK,
                     "text/plain; charset=utf-8",
                     "echoed".getBytes(StandardCharsets.UTF_8)
             );
@@ -1524,11 +1523,15 @@ class SignalingServerTest {
         AtomicInteger invoked = new AtomicInteger();
         SignalingServer server = newRouteServer(List.of(HttpRoute.post("/api/x", request -> {
             invoked.incrementAndGet();
-            return new HttpResponse.Bytes(200, "OK", "text/plain; charset=utf-8", "ok".getBytes(StandardCharsets.UTF_8));
+            return new HttpResponse.Bytes(
+                    HttpResponseStatus.OK,
+                    "text/plain; charset=utf-8",
+                    "ok".getBytes(StandardCharsets.UTF_8)
+            );
         })));
         Assertions.assertTrue(
                 httpRaw(server, "POST /api/x HTTP/1.1\r\nHost: embedded\r\nContent-Length: 999999999\r\n\r\n")
-                    .startsWith("HTTP/1.1 413 Payload Too Large"),
+                    .startsWith("HTTP/1.1 413 Request Entity Too Large"),
                 "超过上限的正文必须 413"
         );
         Assertions.assertTrue(

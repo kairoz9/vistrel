@@ -12,6 +12,8 @@ mixinextras = "0.5.5"
 asm = "9.7.1"
 gson = "2.10"
 guava = "31.1-jre"
+# 1.20 / 1.21 节点内嵌的 netty-codec-http；26.x 节点使用 MC 自带的 4.2.x
+netty-codec-http = "4.1.82.Final"
 
 # fabric-loom 版本同时钉住控制脚本 apply false 的双变体声明；loom-back-compat 据此按版本矩阵挑变体
 fabric-loom = "1.19.7"
@@ -36,6 +38,7 @@ asm-tree = { module = "org.ow2.asm:asm-tree", version.ref = "asm" }
 asm-commons = { module = "org.ow2.asm:asm-commons", version.ref = "asm" }
 gson = { module = "com.google.code.gson:gson", version.ref = "gson" }
 guava = { module = "com.google.guava:guava", version.ref = "guava" }
+netty-codec-http = { module = "io.netty:netty-codec-http", version.ref = "netty-codec-http" }
 
 [plugins]
 fabric-loom = { id = "net.fabricmc.fabric-loom", version.ref = "fabric-loom" }

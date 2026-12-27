@@ -1,5 +1,6 @@
 package kairo.vistrel.streaming.http;
 
+import io.netty.handler.codec.http.HttpResponseStatus;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRouteHandler;
 import org.junit.jupiter.api.Assertions;
@@ -9,7 +10,7 @@ import org.junit.jupiter.api.Test;
  * HTTP 路由定义的构造校验与匹配语义
  */
 class HttpRouteTest {
-    private static final HttpRouteHandler NOOP = request -> new HttpResponse.Error(404);
+    private static final HttpRouteHandler NOOP = request -> new HttpResponse.Error(HttpResponseStatus.NOT_FOUND);
 
     @Test
     void testExactRouteMatchesOnlyExactPath() {

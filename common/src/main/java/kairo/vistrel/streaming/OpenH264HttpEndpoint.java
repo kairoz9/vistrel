@@ -2,6 +2,7 @@ package kairo.vistrel.streaming;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
+import io.netty.handler.codec.http.HttpResponseStatus;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Objects;
@@ -116,7 +117,7 @@ public final class OpenH264HttpEndpoint {
         body.addProperty("archiveName", status.archiveName());
         body.addProperty("downloadUrl", status.downloadUrl());
         body.addProperty("licenseUrl", OpenH264Loader.LICENSE_URL);
-        return json(200, "OK", body);
+        return json(HttpResponseStatus.OK, body);
     }
 
     private CompletionStage<HttpResponse> handleInstall(HttpRequest request) {
@@ -126,7 +127,7 @@ public final class OpenH264HttpEndpoint {
         // 作用域内借用请求体：哈希与落盘是阻塞 I/O，整体挪到 worker 执行器
         return CompletableFuture.supplyAsync(() -> request.withBody(data -> {
             if (data.length == 0) {
-                return error(400, "Bad Request", "empty_body", "请求体为空");
+                return error(HttpResponseStatus.BAD_REQUEST, "empty_body", "请求体为空");
             }
             return installResponse(library.install(data));
         }), executor);
@@ -139,11 +140,15 @@ public final class OpenH264HttpEndpoint {
                 body.addProperty("ok", true);
                 body.addProperty("message", result.message());
                 body.addProperty("restartRequired", !library.status().loaded());
-                yield json(200, "OK", body);
+                yield json(HttpResponseStatus.OK, body);
             }
-            case INVALID_FILE -> error(422, "Unprocessable Entity", "invalid_file", result.message());
-            case UNSUPPORTED_PLATFORM -> error(422, "Unprocessable Entity", "unsupported_platform", result.message());
-            case IO_ERROR -> error(500, "Internal Server Error", "io_error", result.message());
+            case INVALID_FILE -> error(HttpResponseStatus.UNPROCESSABLE_ENTITY, "invalid_file", result.message());
+            case UNSUPPORTED_PLATFORM -> error(
+                    HttpResponseStatus.UNPROCESSABLE_ENTITY,
+                    "unsupported_platform",
+                    result.message()
+            );
+            case IO_ERROR -> error(HttpResponseStatus.INTERNAL_SERVER_ERROR, "io_error", result.message());
         };
     }
 
@@ -162,21 +167,20 @@ public final class OpenH264HttpEndpoint {
     }
 
     private static HttpResponse unauthorized() {
-        return error(401, "Unauthorized", "unauthorized", "认证失效，请重新连接");
+        return error(HttpResponseStatus.UNAUTHORIZED, "unauthorized", "认证失效，请重新连接");
     }
 
-    private static HttpResponse error(int status, String phrase, String code, String message) {
+    private static HttpResponse error(HttpResponseStatus status, String code, String message) {
         JsonObject body = new JsonObject();
         body.addProperty("ok", false);
         body.addProperty("code", code);
         body.addProperty("message", message);
-        return json(status, phrase, body);
+        return json(status, body);
     }
 
-    private static HttpResponse json(int status, String phrase, JsonObject body) {
+    private static HttpResponse json(HttpResponseStatus status, JsonObject body) {
         return new HttpResponse.Bytes(
                 status,
-                phrase,
                 "application/json; charset=utf-8",
                 GSON.toJson(body).getBytes(StandardCharsets.UTF_8)
         );
