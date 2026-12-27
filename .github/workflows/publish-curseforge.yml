@@ -1,6 +1,7 @@
 name: Publish to CurseForge
 
 # 由 release.yml 以 workflow_call 调用，matrix 来自 .github/release-matrix.json。
+# mc-publish 仅提供 Action 入口，故在单个 job 内按 matrix 顺序分步执行全部组合。
 on:
   workflow_call:
     inputs:
@@ -18,36 +19,246 @@ permissions:
 
 jobs:
   publish:
-    name: ${{ matrix.loader }} ${{ matrix.mc }}
+    name: CurseForge (${{ inputs.version }})
     runs-on: ubuntu-latest
     environment: release-approval
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(inputs.matrix) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Prepare artifacts and changelog
-        id: prepare
-        uses: ./.github/actions/prepare-publish
+      - name: Download distributable jars
+        uses: actions/download-artifact@v8
         with:
-          mc: ${{ matrix.mc }}
-          loader: ${{ matrix.loader }}
-          language: en
+          name: distributable-jars
+          path: dist
 
-      - name: Publish to CurseForge
+      - name: Download bilingual changelogs
+        uses: actions/download-artifact@v8
+        with:
+          name: publish-changelogs
+          path: changelogs
+
+      - name: Validate matrix size
+        env:
+          MATRIX: ${{ inputs.matrix }}
+        run: |
+          count="$(jq 'length' <<< "$MATRIX")"
+          if [ "$count" -ne 12 ]; then
+            echo "::error::CurseForge 发布步骤数与 matrix 行数不一致（steps=12, matrix=$count）"
+            exit 1
+          fi
+
+      - name: Publish 1.20 fabric
+        id: leg-0
+        continue-on-error: true
         # environment 显式 client；name 置空而非省略：省略时 mc-publish 回落到 release 标题
         uses: Kira-NT/mc-publish@c23376546a97f5ba7984e94445da359459b14419 # v3.3.2
         with:
           curseforge-id: ${{ vars.CURSEFORGE_PROJECT_ID }}
           curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}
-          files: dist/${{ matrix.file }}
+          files: dist/${{ fromJSON(inputs.matrix)[0].file }}
           name: ''
           version-type: release
-          game-versions: ${{ matrix.game-versions }}
-          loaders: ${{ matrix.loader }}
+          game-versions: ${{ fromJSON(inputs.matrix)[0]['game-versions'] }}
+          loaders: ${{ fromJSON(inputs.matrix)[0].loader }}
           environment: client
-          java: ${{ matrix.java }}
-          changelog-file: ${{ steps.prepare.outputs.changelog }}
+          java: ${{ fromJSON(inputs.matrix)[0].java }}
+          changelog-file: changelogs/changelog-en.md
+
+      - name: Publish 1.20 forge
+        id: leg-1
+        continue-on-error: true
+        uses: Kira-NT/mc-publish@c23376546a97f5ba7984e94445da359459b14419 # v3.3.2
+        with:
+          curseforge-id: ${{ vars.CURSEFORGE_PROJECT_ID }}
+          curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}
+          files: dist/${{ fromJSON(inputs.matrix)[1].file }}
+          name: ''
+          version-type: release
+          game-versions: ${{ fromJSON(inputs.matrix)[1]['game-versions'] }}
+          loaders: ${{ fromJSON(inputs.matrix)[1].loader }}
+          environment: client
+          java: ${{ fromJSON(inputs.matrix)[1].java }}
+          changelog-file: changelogs/changelog-en.md
+
+      - name: Publish 1.21 fabric
+        id: leg-2
+        continue-on-error: true
+        uses: Kira-NT/mc-publish@c23376546a97f5ba7984e94445da359459b14419 # v3.3.2
+        with:
+          curseforge-id: ${{ vars.CURSEFORGE_PROJECT_ID }}
+          curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}
+          files: dist/${{ fromJSON(inputs.matrix)[2].file }}
+          name: ''
+          version-type: release
+          game-versions: ${{ fromJSON(inputs.matrix)[2]['game-versions'] }}
+          loaders: ${{ fromJSON(inputs.matrix)[2].loader }}
+          environment: client
+          java: ${{ fromJSON(inputs.matrix)[2].java }}
+          changelog-file: changelogs/changelog-en.md
+
+      - name: Publish 1.21 neoforge
+        id: leg-3
+        continue-on-error: true
+        uses: Kira-NT/mc-publish@c23376546a97f5ba7984e94445da359459b14419 # v3.3.2
+        with:
+          curseforge-id: ${{ vars.CURSEFORGE_PROJECT_ID }}
+          curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}
+          files: dist/${{ fromJSON(inputs.matrix)[3].file }}
+          name: ''
+          version-type: release
+          game-versions: ${{ fromJSON(inputs.matrix)[3]['game-versions'] }}
+          loaders: ${{ fromJSON(inputs.matrix)[3].loader }}
+          environment: client
+          java: ${{ fromJSON(inputs.matrix)[3].java }}
+          changelog-file: changelogs/changelog-en.md
+
+      - name: Publish 26.1 fabric
+        id: leg-4
+        continue-on-error: true
+        uses: Kira-NT/mc-publish@c23376546a97f5ba7984e94445da359459b14419 # v3.3.2
+        with:
+          curseforge-id: ${{ vars.CURSEFORGE_PROJECT_ID }}
+          curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}
+          files: dist/${{ fromJSON(inputs.matrix)[4].file }}
+          name: ''
+          version-type: release
+          game-versions: ${{ fromJSON(inputs.matrix)[4]['game-versions'] }}
+          loaders: ${{ fromJSON(inputs.matrix)[4].loader }}
+          environment: client
+          java: ${{ fromJSON(inputs.matrix)[4].java }}
+          changelog-file: changelogs/changelog-en.md
+
+      - name: Publish 26.1 neoforge
+        id: leg-5
+        continue-on-error: true
+        uses: Kira-NT/mc-publish@c23376546a97f5ba7984e94445da359459b14419 # v3.3.2
+        with:
+          curseforge-id: ${{ vars.CURSEFORGE_PROJECT_ID }}
+          curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}
+          files: dist/${{ fromJSON(inputs.matrix)[5].file }}
+          name: ''
+          version-type: release
+          game-versions: ${{ fromJSON(inputs.matrix)[5]['game-versions'] }}
+          loaders: ${{ fromJSON(inputs.matrix)[5].loader }}
+          environment: client
+          java: ${{ fromJSON(inputs.matrix)[5].java }}
+          changelog-file: changelogs/changelog-en.md
+
+      - name: Publish 26.2 fabric
+        id: leg-6
+        continue-on-error: true
+        uses: Kira-NT/mc-publish@c23376546a97f5ba7984e94445da359459b14419 # v3.3.2
+        with:
+          curseforge-id: ${{ vars.CURSEFORGE_PROJECT_ID }}
+          curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}
+          files: dist/${{ fromJSON(inputs.matrix)[6].file }}
+          name: ''
+          version-type: release
+          game-versions: ${{ fromJSON(inputs.matrix)[6]['game-versions'] }}
+          loaders: ${{ fromJSON(inputs.matrix)[6].loader }}
+          environment: client
+          java: ${{ fromJSON(inputs.matrix)[6].java }}
+          changelog-file: changelogs/changelog-en.md
+
+      - name: Publish 26.2 neoforge
+        id: leg-7
+        continue-on-error: true
+        uses: Kira-NT/mc-publish@c23376546a97f5ba7984e94445da359459b14419 # v3.3.2
+        with:
+          curseforge-id: ${{ vars.CURSEFORGE_PROJECT_ID }}
+          curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}
+          files: dist/${{ fromJSON(inputs.matrix)[7].file }}
+          name: ''
+          version-type: release
+          game-versions: ${{ fromJSON(inputs.matrix)[7]['game-versions'] }}
+          loaders: ${{ fromJSON(inputs.matrix)[7].loader }}
+          environment: client
+          java: ${{ fromJSON(inputs.matrix)[7].java }}
+          changelog-file: changelogs/changelog-en.md
+
+      - name: Publish 26.3 fabric
+        id: leg-8
+        continue-on-error: true
+        uses: Kira-NT/mc-publish@c23376546a97f5ba7984e94445da359459b14419 # v3.3.2
+        with:
+          curseforge-id: ${{ vars.CURSEFORGE_PROJECT_ID }}
+          curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}
+          files: dist/${{ fromJSON(inputs.matrix)[8].file }}
+          name: ''
+          version-type: release
+          game-versions: ${{ fromJSON(inputs.matrix)[8]['game-versions'] }}
+          loaders: ${{ fromJSON(inputs.matrix)[8].loader }}
+          environment: client
+          java: ${{ fromJSON(inputs.matrix)[8].java }}
+          changelog-file: changelogs/changelog-en.md
+
+      - name: Publish 26.3 neoforge
+        id: leg-9
+        continue-on-error: true
+        uses: Kira-NT/mc-publish@c23376546a97f5ba7984e94445da359459b14419 # v3.3.2
+        with:
+          curseforge-id: ${{ vars.CURSEFORGE_PROJECT_ID }}
+          curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}
+          files: dist/${{ fromJSON(inputs.matrix)[9].file }}
+          name: ''
+          version-type: release
+          game-versions: ${{ fromJSON(inputs.matrix)[9]['game-versions'] }}
+          loaders: ${{ fromJSON(inputs.matrix)[9].loader }}
+          environment: client
+          java: ${{ fromJSON(inputs.matrix)[9].java }}
+          changelog-file: changelogs/changelog-en.md
+
+      - name: Publish 26.4 fabric
+        id: leg-10
+        continue-on-error: true
+        uses: Kira-NT/mc-publish@c23376546a97f5ba7984e94445da359459b14419 # v3.3.2
+        with:
+          curseforge-id: ${{ vars.CURSEFORGE_PROJECT_ID }}
+          curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}
+          files: dist/${{ fromJSON(inputs.matrix)[10].file }}
+          name: ''
+          version-type: release
+          game-versions: ${{ fromJSON(inputs.matrix)[10]['game-versions'] }}
+          loaders: ${{ fromJSON(inputs.matrix)[10].loader }}
+          environment: client
+          java: ${{ fromJSON(inputs.matrix)[10].java }}
+          changelog-file: changelogs/changelog-en.md
+
+      - name: Publish 26.4 neoforge
+        id: leg-11
+        continue-on-error: true
+        uses: Kira-NT/mc-publish@c23376546a97f5ba7984e94445da359459b14419 # v3.3.2
+        with:
+          curseforge-id: ${{ vars.CURSEFORGE_PROJECT_ID }}
+          curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}
+          files: dist/${{ fromJSON(inputs.matrix)[11].file }}
+          name: ''
+          version-type: release
+          game-versions: ${{ fromJSON(inputs.matrix)[11]['game-versions'] }}
+          loaders: ${{ fromJSON(inputs.matrix)[11].loader }}
+          environment: client
+          java: ${{ fromJSON(inputs.matrix)[11].java }}
+          changelog-file: changelogs/changelog-en.md
+
+      - name: Aggregate results
+        env:
+          MATRIX: ${{ inputs.matrix }}
+          LEG_RESULTS: ${{ steps.leg-0.outcome }},${{ steps.leg-1.outcome }},${{ steps.leg-2.outcome }},${{ steps.leg-3.outcome }},${{ steps.leg-4.outcome }},${{ steps.leg-5.outcome }},${{ steps.leg-6.outcome }},${{ steps.leg-7.outcome }},${{ steps.leg-8.outcome }},${{ steps.leg-9.outcome }},${{ steps.leg-10.outcome }},${{ steps.leg-11.outcome }}
+        run: |
+          set -euo pipefail
+          IFS=',' read -r -a outcomes <<< "$LEG_RESULTS"
+          failed=0
+          for i in "${!outcomes[@]}"; do
+            row="$(jq -c ".[$i]" <<< "$MATRIX")"
+            mc="$(jq -r '.mc' <<< "$row")"
+            loader="$(jq -r '.loader' <<< "$row")"
+            if [ "${outcomes[$i]}" = success ]; then
+              echo "::notice::CurseForge ${mc} ${loader} 成功"
+            else
+              echo "::error::CurseForge ${mc} ${loader} 发布失败（${outcomes[$i]}）"
+              failed=$((failed + 1))
+            fi
+          done
+          echo "::notice::CurseForge 完成：$(( ${#outcomes[@]} - failed )) 成功，${failed} 失败"
+          (( failed == 0 ))
