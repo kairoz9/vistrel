@@ -37,6 +37,7 @@ public class GlfwInputAdapter extends InputAdapter {
 //? } else {
 /*import static org.lwjgl.glfw.GLFW.*;
 
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import kairo.vistrel.Constants;
 import org.lwjgl.glfw.GLFW;
 import org.lwjgl.glfw.GLFWCharCallback;
@@ -55,6 +56,19 @@ import org.lwjgl.glfw.GLFWScrollCallback;
 // 与 glfwPollEvents 同线程顺序执行，取回与还原之间不存在轮询交错窗口。
 // 每次注入成对取回/还原（两次 JNI 调用）。
 public class GlfwInputAdapter extends InputAdapter {
+    // 补齐直接查 glfwGetKey 的路径（回调复调用不更新 GLFW 按键表）；
+    // UNTOUCHED 穿透真实状态，reset 时全表归位并解绑窗口
+    private enum VirtualKeyState {
+        UNTOUCHED,
+        PRESSED,
+        RELEASED
+    }
+
+    private static final Object VIRTUAL_KEY_LOCK = new Object();
+    private static final AtomicReferenceArray<VirtualKeyState> VIRTUAL_KEY_STATES =
+            new AtomicReferenceArray<>(GLFW_KEY_LAST + 1);
+    // 0L 表示无活跃绑定且全表已为 UNTOUCHED
+    private static volatile long virtualWindowHandle = 0L;
     // 上下文为空时句柄为 0，vanilla 的窗口比对会丢弃全部注入；只提示一次
     private static boolean reportedEmptyContext;
 
@@ -94,6 +108,61 @@ public class GlfwInputAdapter extends InputAdapter {
     }
 
     @Override
+    protected void onReset() {
+        clearVirtualKeys();
+    }
+
+    static void recordVirtualKey(long windowHandle, int glfwKey, int rawAction) {
+        if (windowHandle == 0L || glfwKey < 0 || glfwKey >= VIRTUAL_KEY_STATES.length()) {
+            return;
+        }
+        if (rawAction != ACTION_PRESS && rawAction != ACTION_RELEASE) {
+            // REPEAT 保持既有状态；未接管的键不因孤立 REPEAT 进入 RELEASED
+            return;
+        }
+        VirtualKeyState next = rawAction == ACTION_PRESS ? VirtualKeyState.PRESSED : VirtualKeyState.RELEASED;
+        synchronized (VIRTUAL_KEY_LOCK) {
+            if (virtualWindowHandle != 0L && windowHandle != virtualWindowHandle) {
+                clearVirtualKeySlotsLocked();
+            }
+            VIRTUAL_KEY_STATES.setRelease(glfwKey, next);
+            virtualWindowHandle = windowHandle;
+        }
+    }
+
+    static void clearVirtualKeys() {
+        synchronized (VIRTUAL_KEY_LOCK) {
+            clearVirtualKeySlotsLocked();
+        }
+    }
+
+    private static void clearVirtualKeySlotsLocked() {
+        virtualWindowHandle = 0L;
+        for (int i = 0; i < VIRTUAL_KEY_STATES.length(); i++) {
+            VIRTUAL_KEY_STATES.setRelease(i, VirtualKeyState.UNTOUCHED);
+        }
+    }
+
+    // @param window  被查询的 GLFW 窗口句柄（0 或不匹配绑定窗口时穿透真实状态）
+    // @param glfwKey GLFW 键码
+    // @return GLFW_PRESS / GLFW_RELEASE；未接管或窗口不匹配时返回 null 穿透真实状态
+    // 注：本分支位于 Stonecutter 块注释壳内，Javadoc 只能用行注释表达
+    public static Integer virtualKeyState(long window, int glfwKey) {
+        long boundWindow = virtualWindowHandle;
+        if (boundWindow == 0L || window != boundWindow) {
+            return null;
+        }
+        if (glfwKey < 0 || glfwKey >= VIRTUAL_KEY_STATES.length()) {
+            return null;
+        }
+        return switch (VIRTUAL_KEY_STATES.getAcquire(glfwKey)) {
+            case UNTOUCHED -> null;
+            case PRESSED -> GLFW_PRESS;
+            case RELEASED -> GLFW_RELEASE;
+        };
+    }
+
+    @Override
     protected void doInjectMouseButton(Minecraft mc, long windowHandle, int jsBtn, int action) {
         int glfwBtn = switch (jsBtn) {
             case 0 -> GLFW_MOUSE_BUTTON_LEFT;
@@ -128,6 +197,9 @@ public class GlfwInputAdapter extends InputAdapter {
     private static final int[] HID_TO_GLFW = new int[256];
 
     static {
+        for (int i = 0; i < VIRTUAL_KEY_STATES.length(); i++) {
+            VIRTUAL_KEY_STATES.set(i, VirtualKeyState.UNTOUCHED);
+        }
         // A..Z (4..29 -> GLFW_KEY_A..Z)
         for (int i = 0; i < 26; i++) HID_TO_GLFW[4 + i] = GLFW_KEY_A + i;
         // 1..9 (30..38 -> GLFW_KEY_1..9), 0 (39 -> GLFW_KEY_0)
@@ -195,9 +267,14 @@ public class GlfwInputAdapter extends InputAdapter {
     // 取回 → 立即还原 → 复调用；还原先行使分离窗口缩到两次连续 JNI 调用，
     // 复调用发生在回调链完整还原之后。回调缺失（未注册）时静默跳过。
     private void invokeKey(long win, int key, int action) {
+        if (win == 0L) {
+            return;
+        }
         GLFWKeyCallback cb = GLFW.glfwSetKeyCallback(win, null);
         GLFW.glfwSetKeyCallback(win, cb);
         if (cb != null) {
+            // 早于回调写入，使回调内同步查询 glfwGetKey 读到最新状态
+            recordVirtualKey(win, key, action);
             cb.invoke(win, key, 0, action, currentModifiers);
         }
     }

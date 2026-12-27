@@ -49,6 +49,9 @@ public class VistrelMixinPlugin implements IMixinConfigPlugin {
         //? } else {
         /*mixins.add("MixinRenderSystem");*/
         //? }
+        //? if <26.3 {
+        /*mixins.add("MixinGlfw");*/
+        //? }
         //? if renderpearl_era {
         mixins.addAll(List.of(
                 "MixinVulkanFeatureSets",
