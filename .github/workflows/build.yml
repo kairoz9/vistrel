@@ -31,6 +31,10 @@ on:
         description: 归拢并上传 distributable-jars artifact（发布用）
         type: boolean
         default: false
+      skip_checks:
+        description: 跳过 cargo fmt / clippy / test，仅构建原生库（发布路径用）
+        type: boolean
+        default: false
 
 # 同分支只留最新一次运行；-build 后缀避免 workflow_call 下与 release 主运行同组
 concurrency:
@@ -57,16 +61,19 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
+        if: ${{ !inputs.skip_checks }}
         run: cargo fmt --all -- --check
         working-directory: rust-native
 
       - name: Lint
+        if: ${{ !inputs.skip_checks }}
         run: |
           cargo clippy --all-targets --target x86_64-unknown-linux-gnu \
             -- -D clippy::all
         working-directory: rust-native
 
       - name: Test
+        if: ${{ !inputs.skip_checks }}
         # 需 GPU 的用例均带 #[ignore]；无 Vulkan/CUDA 的用例自行跳过
         run: cargo test --all-targets --target x86_64-unknown-linux-gnu
         working-directory: rust-native
@@ -100,10 +107,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
+        if: ${{ !inputs.skip_checks }}
         run: cargo fmt --all -- --check
         working-directory: rust-native
 
       - name: Lint
+        if: ${{ !inputs.skip_checks }}
         # Windows 默认 shell 是 pwsh，显式走 Git Bash
         shell: bash
         run: |
@@ -112,6 +121,7 @@ jobs:
         working-directory: rust-native
 
       - name: Test
+        if: ${{ !inputs.skip_checks }}
         # 只跑 lib 单测：需 GPU 的用例均带 #[ignore]，无 CUDA 的用例自行跳过
         run: cargo test --lib --target x86_64-pc-windows-msvc
         working-directory: rust-native

@@ -1,8 +1,8 @@
 name: Publish to Modrinth
 
 # 由 release.yml 以 workflow_call 调用，matrix 来自 .github/release-matrix.json。
-#
 # 重跑前先查重：Modrinth 不按版本号去重，整组重跑会产生重复 version。
+# 发布逻辑统一在 .github/scripts/publish-matrix.sh。
 on:
   workflow_call:
     inputs:
@@ -20,36 +20,45 @@ permissions:
 
 jobs:
   publish:
-    name: ${{ matrix.loader }} ${{ matrix.mc }}
+    name: Modrinth (${{ inputs.version }})
     runs-on: ubuntu-latest
-    environment: release-approval
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(inputs.matrix) }}
+    environment: publish-secrets
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Prepare artifacts and changelog
-        id: prepare
-        uses: ./.github/actions/prepare-publish
+      - name: Checkout pinned mc-publish
+        uses: actions/checkout@v7
         with:
-          mc: ${{ matrix.mc }}
-          loader: ${{ matrix.loader }}
-          language: en
+          repository: Kira-NT/mc-publish
+          ref: c23376546a97f5ba7984e94445da359459b14419 # v3.3.2
+          path: .mc-publish
+          persist-credentials: false
 
-      - name: Publish to Modrinth
-        uses: Kira-NT/mc-publish@c23376546a97f5ba7984e94445da359459b14419 # v3.3.2
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
         with:
-          modrinth-id: ${{ vars.MODRINTH_PROJECT_ID }}
-          modrinth-token: ${{ secrets.MODRINTH_TOKEN }}
-          files: dist/${{ matrix.file }}
-          name: 'Vistrel ${{ inputs.version }} (${{ matrix.loader }} ${{ matrix.mc }})'
-          version: ${{ inputs.version }}
-          version-type: release
-          game-versions: ${{ matrix.game-versions }}
-          loaders: ${{ matrix.loader }}
-          environment: client
-          changelog-file: ${{ steps.prepare.outputs.changelog }}
-          modrinth-featured: false
+          node-version: 24
+
+      - name: Download distributable jars
+        uses: actions/download-artifact@v8
+        with:
+          name: distributable-jars
+          path: dist
+
+      - name: Download bilingual changelogs
+        uses: actions/download-artifact@v8
+        with:
+          name: publish-changelogs
+          path: changelogs
+
+      - name: Publish all combinations
+        env:
+          PLATFORM: modrinth
+          MATRIX: ${{ inputs.matrix }}
+          VERSION: ${{ inputs.version }}
+          MODRINTH_PROJECT_ID: ${{ vars.MODRINTH_PROJECT_ID }}
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+          MC_PUBLISH_DIR: .mc-publish
+          PARALLEL: 4
+        run: bash .github/scripts/publish-matrix.sh

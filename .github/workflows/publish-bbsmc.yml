@@ -1,7 +1,6 @@
 name: Publish to BBSMC
 
 # 由 release.yml 以 workflow_call 调用，matrix 来自 .github/release-matrix.json。
-#
 # 无 mc-publish 支持，上传逻辑在 .github/scripts/publish-bbsmc.mjs，可用 --dry-run 本地验证。
 on:
   workflow_call:
@@ -20,13 +19,9 @@ permissions:
 
 jobs:
   publish:
-    name: ${{ matrix.loader }} ${{ matrix.mc }}
+    name: BBSMC (${{ inputs.version }})
     runs-on: ubuntu-latest
-    environment: release-approval
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(inputs.matrix) }}
+    environment: publish-secrets
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -36,23 +31,24 @@ jobs:
         with:
           node-version: 24
 
-      - name: Prepare artifacts and changelog
-        id: prepare
-        uses: ./.github/actions/prepare-publish
+      - name: Download distributable jars
+        uses: actions/download-artifact@v8
         with:
-          mc: ${{ matrix.mc }}
-          loader: ${{ matrix.loader }}
-          language: zh
+          name: distributable-jars
+          path: dist
 
-      - name: Publish to BBSMC
+      - name: Download bilingual changelogs
+        uses: actions/download-artifact@v8
+        with:
+          name: publish-changelogs
+          path: changelogs
+
+      - name: Publish all combinations
         env:
-          BBSMC_TOKEN: ${{ secrets.BBSMC_TOKEN }}
+          PLATFORM: bbsmc
+          MATRIX: ${{ inputs.matrix }}
+          VERSION: ${{ inputs.version }}
           BBSMC_PROJECT_ID: ${{ vars.BBSMC_PROJECT_ID }}
-        run: |
-          node .github/scripts/publish-bbsmc.mjs \
-            --version "${{ inputs.version }}" \
-            --mc "${{ matrix.mc }}" \
-            --loader "${{ matrix.loader }}" \
-            --pattern "${{ matrix.file }}" \
-            --game-versions '${{ matrix.game-versions }}' \
-            --changelog "${{ steps.prepare.outputs.changelog }}"
+          BBSMC_TOKEN: ${{ secrets.BBSMC_TOKEN }}
+          PARALLEL: 4
+        run: bash .github/scripts/publish-matrix.sh
