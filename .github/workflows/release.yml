@@ -1,7 +1,7 @@
 name: Release
 
 on:
-  # 推 tag 默认只构建；真实发布需 RELEASE_PUBLISH_ENABLED=true
+  # 推 tag 构建完成后等待 release-approval 环境审批；dry_run 只构建
   push:
     tags: [ 'v*' ]
   workflow_dispatch:
@@ -11,7 +11,7 @@ on:
         type: string
         required: false
       dry_run:
-        description: 只构建并生成 SHA256SUMS，不创建 Release、不上传各平台
+        description: 只构建，不创建 Release、不上传各平台
         type: boolean
         required: false
         default: false
@@ -35,20 +35,16 @@ jobs:
     steps:
       - name: Resolve publish gate
         id: gate
-        # 非 dry_run 且 RELEASE_PUBLISH_ENABLED=true 才发布；push 事件下 inputs.dry_run 为空
+        # 非 dry_run 即进入发布路径，由 release-approval 环境审批门控住全部对外动作
         env:
           DRY_RUN: ${{ inputs.dry_run }}
-          ENABLED: ${{ vars.RELEASE_PUBLISH_ENABLED }}
         run: |
           if [ "$DRY_RUN" = "true" ]; then
             echo "publish=false" >> "$GITHUB_OUTPUT"
             echo "::notice::dry_run=true，只构建不发布"
-          elif [ "$ENABLED" != "true" ]; then
-            echo "publish=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::RELEASE_PUBLISH_ENABLED 未设为 true，只构建不发布"
           else
             echo "publish=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::发布已启用，将创建 Release 并同步到已配置的平台（CurseForge / Modrinth / BBSMC）"
+            echo "::notice::构建完成后将等待 release-approval 环境审批，批准后才创建 Release 并同步到已配置的平台"
           fi
 
       - name: Resolve and validate tag
@@ -116,10 +112,110 @@ jobs:
     with:
       upload_jars: true
 
+  matrix:
+    name: Resolve Publish Matrix
+    needs: guard
+    if: needs.guard.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      curseforge: ${{ steps.gen.outputs.curseforge }}
+      modrinth: ${{ steps.gen.outputs.modrinth }}
+      bbsmc: ${{ steps.gen.outputs.bbsmc }}
+      publish: ${{ steps.gen.outputs.publish }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Derive platform matrices
+        id: gen
+        # 单一数据源 release-matrix.json；set -e 防 jq 失败写出空输出
+        # publish 为三平台共用的 (mc, loader, file) 组合，用于预打包
+        run: |
+          set -euo pipefail
+          for platform in curseforge modrinth bbsmc; do
+            value="$(bash .github/scripts/release-matrix.sh "$platform")"
+            echo "$platform=$value" >> "$GITHUB_OUTPUT"
+            if [ "$platform" = curseforge ]; then
+              echo "publish=$(jq -c 'map({mc, loader, file})' <<< "$value")" >> "$GITHUB_OUTPUT"
+            fi
+          done
+
+  prepare-changelogs:
+    name: Prepare Bilingual Changelogs
+    # 只依赖 guard 的 release-meta，与 build 并行
+    needs: guard
+    if: needs.guard.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository at tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.guard.outputs.tag }}
+
+      - name: Download release metadata
+        uses: actions/download-artifact@v8
+        with:
+          name: release-meta
+          path: meta
+
+      - name: Compose en and zh changelogs
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          bash .github/scripts/compose-changelog.sh "$VERSION" meta/release-body.md changelog-en.md en
+          bash .github/scripts/compose-changelog.sh "$VERSION" meta/release-body.md changelog-zh.md zh
+
+      - name: Upload bilingual changelogs
+        uses: actions/upload-artifact@v7
+        with:
+          name: publish-changelogs
+          path: |
+            changelog-en.md
+            changelog-zh.md
+          if-no-files-found: error
+
+  stage-publish:
+    name: Stage ${{ matrix.mc }} ${{ matrix.loader }}
+    needs: [guard, build, matrix, prepare-changelogs]
+    if: needs.guard.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.matrix.outputs.publish) }}
+    steps:
+      - name: Download distributable jars
+        uses: actions/download-artifact@v8
+        with:
+          name: distributable-jars
+          path: dist
+
+      - name: Download bilingual changelogs
+        uses: actions/download-artifact@v8
+        with:
+          name: publish-changelogs
+          path: changelogs
+
+      - name: Stage single jar with changelogs
+        run: |
+          set -euo pipefail
+          mkdir -p pkg/dist
+          cp dist/${{ matrix.file }} pkg/dist/
+          cp changelogs/changelog-en.md changelogs/changelog-zh.md pkg/
+
+      - name: Upload staged publish payload
+        uses: actions/upload-artifact@v7
+        with:
+          name: publish-${{ matrix.mc }}-${{ matrix.loader }}
+          path: pkg
+          if-no-files-found: error
+
   release:
     name: Create GitHub Release
-    needs: [guard, build]
+    needs: [guard, build, stage-publish]
+    if: needs.guard.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    environment: release-approval
     permissions:
       contents: write
     steps:
@@ -143,7 +239,6 @@ jobs:
           sha256sum -c SHA256SUMS
 
       - name: Create GitHub Release
-        if: needs.guard.outputs.publish == 'true'
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: ${{ needs.guard.outputs.tag }}
@@ -152,59 +247,34 @@ jobs:
           files: dist/*
           fail_on_unmatched_files: true
 
-  matrix:
-    name: Resolve Publish Matrix
-    needs: guard
-    if: needs.guard.outputs.publish == 'true'
-    runs-on: ubuntu-latest
-    outputs:
-      curseforge: ${{ steps.gen.outputs.curseforge }}
-      modrinth: ${{ steps.gen.outputs.modrinth }}
-      bbsmc: ${{ steps.gen.outputs.bbsmc }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Derive platform matrices
-        id: gen
-        # 单一数据源 release-matrix.json；set -e 防 jq 失败写出空输出
-        run: |
-          set -euo pipefail
-          for platform in curseforge modrinth bbsmc; do
-            value="$(bash .github/scripts/release-matrix.sh "$platform")"
-            echo "$platform=$value" >> "$GITHUB_OUTPUT"
-          done
-
   # 三个平台各自独立，失败互不牵连；仓库变量缺失时整组跳过
   publish-cf:
     name: CurseForge
-    needs: [guard, build, matrix]
+    needs: [guard, build, matrix, stage-publish]
     if: vars.CURSEFORGE_PROJECT_ID != '' && needs.guard.outputs.publish == 'true'
     uses: ./.github/workflows/publish-curseforge.yml
-    secrets:
-      CURSEFORGE_TOKEN: ${{ secrets.CURSEFORGE_TOKEN }}
+    # 解除 reusable workflow 的 secrets 隔离，使内部 publish job 可读取环境 secrets
+    secrets: inherit
     with:
       version: ${{ needs.guard.outputs.version }}
       matrix: ${{ needs.matrix.outputs.curseforge }}
 
   publish-modrinth:
     name: Modrinth
-    needs: [guard, build, matrix]
+    needs: [guard, build, matrix, stage-publish]
     if: vars.MODRINTH_PROJECT_ID != '' && needs.guard.outputs.publish == 'true'
     uses: ./.github/workflows/publish-modrinth.yml
-    secrets:
-      MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+    secrets: inherit
     with:
       version: ${{ needs.guard.outputs.version }}
       matrix: ${{ needs.matrix.outputs.modrinth }}
 
   publish-bbsmc:
     name: BBSMC
-    needs: [guard, build, matrix]
+    needs: [guard, build, matrix, stage-publish]
     if: vars.BBSMC_PROJECT_ID != '' && needs.guard.outputs.publish == 'true'
     uses: ./.github/workflows/publish-bbsmc.yml
-    secrets:
-      BBSMC_TOKEN: ${{ secrets.BBSMC_TOKEN }}
+    secrets: inherit
     with:
       version: ${{ needs.guard.outputs.version }}
       matrix: ${{ needs.matrix.outputs.bbsmc }}

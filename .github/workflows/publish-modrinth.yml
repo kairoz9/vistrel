@@ -14,11 +14,6 @@ on:
         description: 该平台的 matrix.include（JSON 数组）
         type: string
         required: true
-    # 只接收本平台令牌
-    secrets:
-      MODRINTH_TOKEN:
-        description: Modrinth 上传令牌
-        required: true
 
 permissions:
   contents: read
@@ -27,6 +22,7 @@ jobs:
   publish:
     name: ${{ matrix.loader }} ${{ matrix.mc }}
     runs-on: ubuntu-latest
+    environment: release-approval
     strategy:
       fail-fast: false
       matrix:
@@ -39,7 +35,6 @@ jobs:
         id: prepare
         uses: ./.github/actions/prepare-publish
         with:
-          version: ${{ inputs.version }}
           mc: ${{ matrix.mc }}
           loader: ${{ matrix.loader }}
           language: en

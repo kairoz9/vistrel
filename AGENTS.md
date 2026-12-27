@@ -152,12 +152,9 @@ git tag -a v0.1.0 --cleanup=whitespace -m "## Vistrel 0.1.0
 " && git push origin v0.1.0
 ```
 
-**发布闸门**：默认只构建不发布，需仓库变量 `RELEASE_PUBLISH_ENABLED=true`；`dry_run` 优先级高于变量。
+**发布闸门**：推 tag 后构建并预打包，经 `release-approval` 环境审批才创建 Release 并上传平台；须预先配置 Required reviewers。`dry_run=true` 只构建。
 
 ```bash
-gh variable set RELEASE_PUBLISH_ENABLED --body true   # 开启真实发布
-gh variable delete RELEASE_PUBLISH_ENABLED            # 回到只构建
-
 gh workflow run release.yml -f tag=v0.1.0 -f dry_run=true
 gh run download <run-id> -n distributable-jars -D /tmp/test   # 检查 jar、Forge refmap、原生库
 ```
