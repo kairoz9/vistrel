@@ -143,7 +143,10 @@ public class GlfwInputAdapter extends InputAdapter {
         }
     }
 
-    // 未绑定、窗口不匹配或键未接管时返回 null 穿透真实状态
+    // @param window  被查询的 GLFW 窗口句柄（0 或不匹配绑定窗口时穿透真实状态）
+    // @param glfwKey GLFW 键码
+    // @return GLFW_PRESS / GLFW_RELEASE；未接管或窗口不匹配时返回 null 穿透真实状态
+    // 注：本分支位于 Stonecutter 块注释壳内，Javadoc 只能用行注释表达
     public static Integer virtualKeyState(long window, int glfwKey) {
         long boundWindow = virtualWindowHandle;
         if (boundWindow == 0L || window != boundWindow) {

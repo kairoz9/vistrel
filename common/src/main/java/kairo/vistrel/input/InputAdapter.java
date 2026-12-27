@@ -126,18 +126,18 @@ public abstract class InputAdapter {
     public final void reset(Minecraft mc, long windowHandle) {
         // 先清修饰键，避免合成释放携带旧掩码
         currentModifiers = 0;
-
-        for (int key = pressedKeys.nextSetBit(0); key >= 0; key = pressedKeys.nextSetBit(key + 1)) {
-            doInjectKey(mc, windowHandle, key, ACTION_RELEASE);
+        try {
+            for (int key = pressedKeys.nextSetBit(0); key >= 0; key = pressedKeys.nextSetBit(key + 1)) {
+                doInjectKey(mc, windowHandle, key, ACTION_RELEASE);
+            }
+            for (int btn = pressedMouseButtons.nextSetBit(0); btn >= 0; btn = pressedMouseButtons.nextSetBit(btn + 1)) {
+                doInjectMouseButton(mc, windowHandle, btn, ACTION_RELEASE);
+            }
+        } finally {
+            pressedKeys.clear();
+            pressedMouseButtons.clear();
+            onReset();
         }
-        pressedKeys.clear();
-
-        for (int btn = pressedMouseButtons.nextSetBit(0); btn >= 0; btn = pressedMouseButtons.nextSetBit(btn + 1)) {
-            doInjectMouseButton(mc, windowHandle, btn, ACTION_RELEASE);
-        }
-        pressedMouseButtons.clear();
-
-        onReset();
     }
 
     /**

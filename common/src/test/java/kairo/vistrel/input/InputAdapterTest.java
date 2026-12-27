@@ -91,6 +91,32 @@ public class InputAdapterTest {
         Assertions.assertTrue(adapter.injectedMouseLog.contains("Mouse:0:0"));
         Assertions.assertTrue(adapter.injectedMouseLog.contains("Mouse:2:0"));
     }
+
+    @Test
+    void testResetClearsStateAndRunsOnResetWhenCallbackThrows() {
+        boolean[] onResetCalled = {false};
+        InputAdapter throwingAdapter = new TestAdapter() {
+            @Override
+            protected void doInjectKey(Minecraft mc, long windowHandle, int code, int rawAction) {
+                if (rawAction == ACTION_RELEASE) {
+                    throw new IllegalStateException("boom");
+                }
+            }
+
+            @Override
+            protected void onReset() {
+                onResetCalled[0] = true;
+            }
+        };
+        throwingAdapter.injectKey(null, 0, 65, InputAdapter.ACTION_PRESS);
+        throwingAdapter.injectMouseButton(null, 0, 0, InputAdapter.ACTION_PRESS);
+
+        Assertions.assertThrows(IllegalStateException.class, () -> throwingAdapter.reset(null, 0));
+        Assertions.assertTrue(onResetCalled[0]);
+        Assertions.assertEquals(0, throwingAdapter.getPressedKeyCount());
+        Assertions.assertEquals(0, throwingAdapter.getPressedMouseButtonCount());
+        Assertions.assertEquals(0, throwingAdapter.getCurrentModifiers());
+    }
     //? if <26.3 {
     /*@Test
     void testGlfwHidScancodeTranslation() {
