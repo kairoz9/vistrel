@@ -164,22 +164,12 @@ fn validate_library(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("白名单校验失败 ({path:?}): {e:?}"))
 }
 
-/// 进程内常驻的 OpenH264 动态库句柄；静态槽位不参与 Drop，
-/// 任何编码器析构都不会把 .so 从进程地址空间卸载（OpenH264 的 C++ 工作线程
-/// 可能仍在执行库内代码）。首次初始化时完成 SHA-256 白名单校验。
+/// 常驻动态库句柄，避免编码器析构时卸载仍被工作线程使用的镜像
 static OPENH264_API: OnceLock<Result<OpenH264API, String>> = OnceLock::new();
 
-/// OpenH264 C++ 进程级全局状态锁：`CWelsTaskManageBase::Init` 中 `SetThreadNum` 与
-/// `AddReference` 分两次获取内部锁，`Uninit` 的 `RemoveInstance` 在引用计数归零时
-/// 销毁线程池；并行加载 / 创建 / 首次初始化 / 反初始化 / 销毁编码器会跨这些临界区竞争。
-/// 仅覆盖这些全局状态转换，不锁编码热路径，也不影响非 OpenH264 用例。
+/// 串行化 `CWelsThreadPool` 单例的全局状态转换
 static OPENH264_GLOBAL_LOCK: Mutex<()> = Mutex::new(());
 
-/// 取得构造编码器所需的 OpenH264 API 句柄。
-///
-/// 首次调用通过 `from_blob_path` 校验 SHA-256 白名单并把动态库常驻到进程结束；
-/// 之后按值返回独立句柄（[`openh264::encoder::Encoder::with_api_config`] 按值接收），
-/// 其析构只递减动态库引用计数，常驻句柄保证镜像永不被卸载。
 fn load_api() -> Result<OpenH264API, String> {
     let path = library_path(VideoCodec::H264)
         .ok_or_else(|| "OpenH264 库未注入：natives 目录中没有可用的库文件".to_string())?;
@@ -191,16 +181,14 @@ fn load_api() -> Result<OpenH264API, String> {
         })
         .as_ref()
         .map_err(Clone::clone)?;
-    // SAFETY: 常驻句柄已通过 `from_blob_path` 对同一路径完成 SHA-256 白名单校验，
-    // 且该句柄在进程生命周期内不 Drop，动态库镜像不会被卸载。Linux dlopen /
-    // Windows LoadLibrary 的引用计数语义一致：此处按值句柄析构不会使镜像失活。
+    // SAFETY: 常驻句柄已对同一路径完成 SHA-256 白名单校验且不 Drop，
+    // 镜像在进程生命周期内有效，按值句柄析构不会卸载它。
     unsafe { OpenH264API::from_blob_path_unchecked(path) }
         .map_err(|e| format!("加载 openh264 库失败 ({path:?}): {e:?}"))
 }
 
 /// OpenH264 软编码后端（系统默认底座）；实现体被编码线程独占，终生不跨线程
 pub struct SoftwareBackend {
-    /// 仅在本类型析构时短暂置 `None`，其余生命周期恒为 `Some`
     encoder: Option<Encoder>,
     width: usize,
     height: usize,
@@ -424,9 +412,7 @@ impl SoftwareBackend {
 
         #[cfg(test)]
         let encode_start = std::time::Instant::now();
-        // 首帧才触发惰性 InitializeExt（SetThreadNum + AddReference）；
-        // 后续帧运行在已持有的线程池上，引用计数保证其不会被其它编码器销毁
-        // 字段级拆分借用：`source` 借 `u_plane`/`v_plane`，与 `encoder` 互不重叠
+        // 首帧 InitializeExt 触及全局线程池单例
         let encoder = self.encoder.as_mut().expect("编码器在析构前应始终存在");
         let (nalu, is_keyframe) = if self.initialized {
             encode_i420(encoder, &source)?
@@ -446,7 +432,6 @@ impl SoftwareBackend {
         Ok((nalu, is_keyframe))
     }
 
-    /// 取得底层编码器；`None` 只存在于 [`Drop`] 取走所有权的瞬间
     fn encoder_mut(&mut self) -> &mut Encoder {
         self.encoder.as_mut().expect("编码器在析构前应始终存在")
     }
@@ -454,8 +439,7 @@ impl SoftwareBackend {
 
 impl Drop for SoftwareBackend {
     fn drop(&mut self) {
-        // Uninitialize 与 WelsDestroySVCEncoder 会触发全局线程池 RemoveInstance，
-        // 必须与其它编码器的创建 / 首次 InitializeExt 互斥
+        // Uninitialize / 销毁触及全局线程池单例
         if let Some(encoder) = self.encoder.take() {
             let _guard = OPENH264_GLOBAL_LOCK.lock();
             drop(encoder);
@@ -864,9 +848,7 @@ mod tests {
         }
     }
 
-    /// 多线程并发创建、首帧初始化、编码与析构：OpenH264 的进程级线程池单例
-    /// （`SetThreadNum` + `AddReference` / `RemoveInstance`）在并发生命周期下的非原子切换
-    /// 会引发 SIGSEGV，且每编码器独立 dlopen/dlclose 会在析构时卸载仍被工作线程使用的 .so。
+    /// 并发构造、首帧初始化、编码与析构，覆盖全局线程池与动态库生命周期竞态
     #[test]
     fn test_concurrent_encoder_lifecycle() {
         if !init_api_for_tests() {
@@ -892,14 +874,12 @@ mod tests {
                         let mut enc =
                             SoftwareBackend::new(profile, crate::encode::VideoCodec::H264)
                                 .expect("并发构建编码器应成功");
-                        // 首帧触发 InitializeExt（线程池 AddReference），后续帧走编码热路径
                         let (first, is_key) = enc.encode_nv12(&nv12).expect("并发首帧编码应成功");
                         assert!(!first.is_empty() && is_key, "首帧必须是非空 IDR");
                         for _ in 0..3 {
                             let (nalu, _) = enc.encode_nv12(&nv12).expect("并发编码应成功");
                             assert!(!nalu.is_empty(), "编码产物不应为空");
                         }
-                        // 离开作用域触发 Uninitialize 与销毁（线程池 RemoveInstance）
                         drop(enc);
                     }
                 })
