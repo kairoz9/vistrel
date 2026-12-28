@@ -1,7 +1,7 @@
 package kairo.vistrel.streaming.signaling;
 
-import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandler;
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.SimpleChannelInboundHandler;
@@ -17,7 +17,6 @@ import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolConfig;
 import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolHandler;
-import io.netty.util.AttributeKey;
 import io.netty.util.ReferenceCountUtil;
 import java.util.LinkedHashMap;
 import java.util.Locale;
@@ -25,13 +24,17 @@ import java.util.Map;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import kairo.vistrel.Constants;
+import kairo.vistrel.util.Addresses;
 import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
+import kairo.vistrel.streaming.http.endpoints.AccessTokens;
 import kairo.vistrel.streaming.signaling.SignalingMessages.Candidate;
 import kairo.vistrel.streaming.signaling.SignalingMessages.Inbound;
 import kairo.vistrel.streaming.signaling.SignalingMessages.Offer;
@@ -40,15 +43,13 @@ import kairo.vistrel.streaming.signaling.SignalingMessages.TextInput;
 import kairo.vistrel.streaming.signaling.SignalingMessages.Viewport;
 
 /**
- * 单连接 pipeline 装配：Netty HTTP/WS 编解码 + 认证节流、同源校验与信令消息处理
+ * 单连接 pipeline 装配：Netty HTTP/WS 编解码、同源校验与信令消息处理
  */
 final class SignalingChannelHandler {
     private static final int MAX_HTTP_HEADER_BYTES = 16 * 1024;
     private static final int MAX_HTTP_BODY_BYTES = 8 * 1024 * 1024;
     private static final int MAX_WS_FRAME_PAYLOAD = 10 * 1024 * 1024;
     private static final long HTTP_BODY_TIMEOUT_SECONDS = 15;
-    private static final AttributeKey<AuthThrottle.Attempt> AUTH_ATTEMPT =
-            AttributeKey.valueOf(SignalingChannelHandler.class, "authAttempt");
 
     private SignalingChannelHandler() {
     }
@@ -64,11 +65,12 @@ final class SignalingChannelHandler {
                 HttpResponse.sendError(ctx, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE);
             }
         },
-                new UpgradeGuard(server),
+                new UpgradeAuthGuard(server),
                 new WebSocketServerProtocolHandler(WebSocketServerProtocolConfig
             .newBuilder()
             .websocketPath("/ws")
             .checkStartsWith(false)
+            .subprotocols(SignalingMessages.SUBPROTOCOL)
             .dropPongFrames(true)
             .maxFramePayloadLength(MAX_WS_FRAME_PAYLOAD)
             // 普通 HTTP 响应关闭连接时不得附带 WebSocket Close 帧
@@ -87,11 +89,6 @@ final class SignalingChannelHandler {
 
     private static Viewport validViewport(Viewport viewport) {
         return viewport != null && viewport.valid() ? viewport : null;
-    }
-
-    private static void reject(FullHttpRequest req, ChannelHandlerContext ctx, HttpResponseStatus status) {
-        req.release();
-        HttpResponse.sendError(ctx, status);
     }
 
     /**
@@ -185,13 +182,12 @@ final class SignalingChannelHandler {
     }
 
     /**
-     * WS 升级与路径穿越前置闸门：先于 {@link WebSocketServerProtocolHandler} 决定 403/429，
-     * 放行时把认证槽位挂到 Channel 属性，由 WebSocket 消息处理器按认证结果释放
+     * WS 升级前置闸门：先于 WebSocketServerProtocolHandler 完成路径穿越、同源与令牌准入
      */
-    private static final class UpgradeGuard extends ChannelInboundHandlerAdapter {
+    private static final class UpgradeAuthGuard extends ChannelInboundHandlerAdapter {
         private final SignalingServer server;
 
-        UpgradeGuard(SignalingServer server) {
+        UpgradeAuthGuard(SignalingServer server) {
             this.server = server;
         }
 
@@ -216,20 +212,45 @@ final class SignalingChannelHandler {
                     reject(req, ctx, HttpResponseStatus.FORBIDDEN);
                     return;
                 }
-                AuthThrottle.Attempt attempt = server.beginAuthAttempt(ctx.channel());
-                if (attempt == null) {
-                    reject(req, ctx, HttpResponseStatus.TOO_MANY_REQUESTS);
+                String sessionId = subprotocolSessionId(req.headers().get(HttpHeaderNames.SEC_WEBSOCKET_PROTOCOL));
+                if (sessionId == null) {
+                    reject(req, ctx, HttpResponseStatus.UNAUTHORIZED);
                     return;
                 }
-                ctx.channel().attr(AUTH_ATTEMPT).set(attempt);
+                server.activateSession(ctx.channel(), sessionId);
             }
             ctx.fireChannelRead(req);
+        }
+
+        private String subprotocolSessionId(String header) {
+            if (header == null) {
+                return null;
+            }
+            String sessionId = null;
+            for (String part : header.split(",")) {
+                String value = part.trim();
+                if (value.isEmpty() || SignalingMessages.SUBPROTOCOL.equals(value)) {
+                    continue;
+                }
+                if (sessionId != null) {
+                    return null;
+                }
+                sessionId = AccessTokens.verify(value);
+                if (sessionId == null) {
+                    return null;
+                }
+            }
+            return sessionId;
+        }
+
+        private void reject(FullHttpRequest req, ChannelHandlerContext ctx, HttpResponseStatus status) {
+            req.release();
+            HttpResponse.sendError(ctx, status);
         }
     }
 
     private static final class WebSocketMessageHandler extends SimpleChannelInboundHandler<TextWebSocketFrame> {
         private final SignalingServer server;
-        private boolean authenticated = false;
 
         WebSocketMessageHandler(SignalingServer server) {
             this.server = server;
@@ -238,13 +259,6 @@ final class SignalingChannelHandler {
         @Override
         protected void channelRead0(ChannelHandlerContext ctx, TextWebSocketFrame frame) {
             onWsMessage(ctx, frame.text());
-        }
-
-        private void releaseAuthSlot(Channel channel) {
-            AuthThrottle.Attempt attempt = channel.attr(AUTH_ATTEMPT).getAndSet(null);
-            if (attempt != null) {
-                attempt.close();
-            }
         }
 
         private void onWsMessage(ChannelHandlerContext ctx, String text) {
@@ -257,13 +271,11 @@ final class SignalingChannelHandler {
                 if (msg instanceof Offer offer) {
                     handleOffer(ctx, offer);
                 } else if (msg instanceof Candidate candidate) {
-                    if (authenticated && candidate.candidate() != null) {
+                    if (candidate.candidate() != null) {
                         server.onIceCandidate(candidate.candidate().toString());
                     }
                 } else if (msg instanceof TextInput textInput) {
-                    if (authenticated) {
-                        server.acceptTextInput(textInput.text());
-                    }
+                    server.acceptTextInput(textInput.text());
                 } else if (msg instanceof Settings settings) {
                     handleSettings(settings);
                 }
@@ -273,26 +285,6 @@ final class SignalingChannelHandler {
         }
 
         private void handleOffer(ChannelHandlerContext ctx, Offer msg) {
-            String candidatePassword = msg.password() != null ? msg.password() : "";
-            boolean newlyAuthenticated = !authenticated;
-            if (newlyAuthenticated) {
-                if (!server.verifyPassword(candidatePassword)) {
-                    server.onAuthFailure(ctx.channel());
-                    releaseAuthSlot(ctx.channel());
-                    ctx.writeAndFlush(new TextWebSocketFrame(SignalingMessages.authFailedText("密码错误，请重新输入")));
-                    // 防爆破回退：auth_failed 立即回帧，断连延迟 200ms 拖慢重试节奏
-                    ctx.executor().schedule((Runnable) ctx::close, 200, TimeUnit.MILLISECONDS);
-                    return;
-                }
-                server.onAuthSuccess(ctx.channel());
-                releaseAuthSlot(ctx.channel());
-                authenticated = true;
-            }
-            server.activateSession(ctx.channel());
-            if (newlyAuthenticated) {
-                String token = server.issueAccessToken(ctx.channel());
-                ctx.writeAndFlush(new TextWebSocketFrame(SignalingMessages.authOkText(token)));
-            }
             Viewport viewportMsg = validViewport(msg.viewport());
             int viewportWidth = viewportMsg != null ? viewportMsg.width() : server.viewportWidth();
             int viewportHeight = viewportMsg != null ? viewportMsg.height() : server.viewportHeight();
@@ -330,9 +322,6 @@ final class SignalingChannelHandler {
         }
 
         private void handleSettings(Settings msg) {
-            if (!authenticated) {
-                return;
-            }
             Viewport viewportMsg = validViewport(msg.viewport());
             Integer width = viewportMsg != null ? viewportMsg.width() : null;
             Integer height = viewportMsg != null ? viewportMsg.height() : null;
@@ -341,8 +330,6 @@ final class SignalingChannelHandler {
 
         @Override
         public void channelInactive(ChannelHandlerContext ctx) throws Exception {
-            releaseAuthSlot(ctx.channel());
-            server.revokeAccessToken(ctx.channel());
             server.deactivateSession(ctx.channel());
             super.channelInactive(ctx);
         }
@@ -396,7 +383,19 @@ final class SignalingChannelHandler {
             if (body.length > 0) {
                 req.content().readBytes(body);
             }
-            handleRoute(ctx, route, new HttpRequest(method, path, headers, body, server.activeSession()));
+            handleRoute(
+                    ctx,
+                    route,
+                    new HttpRequest(method, path, headers, body, server.activeSession(), clientIp(ctx.channel()))
+            );
+        }
+
+        private static String clientIp(Channel channel) {
+            SocketAddress address = channel.remoteAddress();
+            if (address instanceof InetSocketAddress inet && inet.getAddress() != null) {
+                return Addresses.host(inet.getAddress());
+            }
+            return "unknown";
         }
 
         private void handleRoute(ChannelHandlerContext ctx, HttpRoute route, HttpRequest request) {

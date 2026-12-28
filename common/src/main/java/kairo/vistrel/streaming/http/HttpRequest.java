@@ -6,7 +6,7 @@ import java.util.Objects;
 import java.util.function.Function;
 
 /**
- * HTTP 路由请求视图：方法、路径、请求头、请求体与活跃会话身份
+ * HTTP 路由请求视图：方法、路径、请求头、请求体、活跃会话身份与对端地址
  *
  * <p>{@code method} 为大写方法名；{@code path} 为去掉查询串的请求路径；
  * {@code headers} 的键为小写头名；{@code body} 仅在 POST 等有正文的方法上非空，
@@ -18,13 +18,34 @@ import java.util.function.Function;
  * @param body          请求体字节（构造期复制）
  * @param activeSession 当次请求命中的活跃信令会话不透明身份；无活跃会话或会话已不活跃时为 {@code null}。
  *                      仅供功能端口做会话归属比对，不得持有或跨请求缓存
+ * @param clientIp      对端 IP，用于准入节流；无对端地址时为 {@code null}
  */
-public record HttpRequest(String method, String path, Map<String, String> headers, byte[] body, Object activeSession) {
+public record HttpRequest(
+        String method,
+        String path,
+        Map<String, String> headers,
+        byte[] body,
+        Object activeSession,
+        String clientIp
+) {
     public HttpRequest {
         Objects.requireNonNull(method, "method");
         Objects.requireNonNull(path, "path");
         headers = Map.copyOf(Objects.requireNonNull(headers, "headers"));
         body = Objects.requireNonNull(body, "body").clone();
+    }
+
+    /**
+     * 不含对端地址的构造入口，供不依赖 IP 的调用方使用
+     *
+     * @param method        HTTP 方法（大写）
+     * @param path          去掉查询串后的请求路径
+     * @param headers       小写头名到值的不可变映射
+     * @param body          请求体字节
+     * @param activeSession 活跃信令会话不透明身份
+     */
+    public HttpRequest(String method, String path, Map<String, String> headers, byte[] body, Object activeSession) {
+        this(method, path, headers, body, activeSession, null);
     }
 
     /**

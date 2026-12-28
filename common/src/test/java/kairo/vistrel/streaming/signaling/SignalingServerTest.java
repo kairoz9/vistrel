@@ -6,6 +6,10 @@ import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.SessionServer;
+import kairo.vistrel.streaming.http.endpoints.AccessTokens;
+import kairo.vistrel.streaming.http.endpoints.AuthHttpEndpoint;
+import kairo.vistrel.streaming.http.endpoints.AuthMiddleware;
+import kairo.vistrel.streaming.http.endpoints.AuthThrottle;
 import kairo.vistrel.streaming.http.endpoints.DownloadHttpEndpoint;
 import kairo.vistrel.streaming.http.endpoints.HttpEndpoints;
 import kairo.vistrel.streaming.http.HttpRequest;
@@ -143,8 +147,13 @@ class SignalingServerTest {
         }
     }
 
-    private final AccessTokens accessTokens = new AccessTokens();
-    private final AtomicReference<String> password = new AtomicReference<>();
+    private final AtomicReference<String> password = new AtomicReference<>("");
+    private final AuthHttpEndpoint auth = new AuthHttpEndpoint(password::get);
+
+    private void setPassword(String newPassword) {
+        password.set(newPassword.trim());
+        AccessTokens.rotateKey();
+    }
 
     /**
      * 测试用信令服务：空协调器（未喂内容快照时按回退档位规划）与空文本出口
@@ -162,8 +171,10 @@ class SignalingServerTest {
             ProfileCoordinator worker,
             java.util.function.Consumer<String> textInput
     ) {
-        HttpRouteTable routeTable = HttpEndpoints.assemble(password, accessTokens, List.of(() -> tempDir));
-        return new SignalingServer(delegate, worker, textInput, routeTable, List.of(), accessTokens, password);
+        HttpRouteTable routeTable = HttpEndpoints.assemble(auth, List.of(() -> tempDir));
+        SignalingServer server = new SignalingServer(delegate, worker, textInput, List.of());
+        server.configure(routeTable);
+        return server;
     }
 
     /**
@@ -189,99 +200,71 @@ class SignalingServerTest {
     /**
      * 经 EmbeddedChannel 完成 WebSocket 升级握手，返回已就绪的通道
      */
-    private static EmbeddedChannel openWebSocket(SignalingServer server) {
+    private EmbeddedChannel openWebSocket(SignalingServer server) {
+        return openWebSocket(server, auth.issueToken());
+    }
+
+    private static EmbeddedChannel openWebSocket(SignalingServer server, String token) {
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
-        String handshake =
-                "GET /ws HTTP/1.1\r\n"
+        String handshake = "GET /ws HTTP/1.1\r\n"
                 + "Host: embedded\r\n"
                 + "Upgrade: websocket\r\n"
                 + "Connection: Upgrade\r\n"
                 + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                + "Sec-WebSocket-Version: 13\r\n\r\n";
+                + "Sec-WebSocket-Version: 13\r\n"
+                + "Sec-WebSocket-Protocol: vistrel, "
+                + token
+                + "\r\n\r\n";
         ch.writeInbound(Unpooled.wrappedBuffer(handshake.getBytes(StandardCharsets.ISO_8859_1)));
         ByteBuf resp = ch.readOutbound();
         Assertions.assertNotNull(resp, "握手必须产生 101 响应");
-        Assertions.assertTrue(resp
-            .toString(StandardCharsets.ISO_8859_1)
-            .startsWith("HTTP/1.1 101 Switching Protocols"));
+        String response = resp.toString(StandardCharsets.ISO_8859_1);
+        Assertions.assertTrue(response.startsWith("HTTP/1.1 101 Switching Protocols"), response);
+        Assertions.assertTrue(hasHeader(response, "sec-websocket-protocol: vistrel"), response);
         resp.release();
         return ch;
     }
 
-    /**
-     * 读取并消费认证成功帧，返回其中的访问令牌
-     */
-    private static String readAuthOk(EmbeddedChannel ch) {
-        ByteBuf frame = ch.readOutbound();
-        Assertions.assertNotNull(frame, "认证成功应收到 auth_ok 帧");
-        // 服务端下行帧无掩码：跳过 opcode 与长度字段再取载荷
-        Assertions.assertEquals(0x81, frame.readUnsignedByte(), "应为文本帧");
-        int length = frame.readUnsignedByte();
-        if (length == 126) {
-            length = frame.readUnsignedShort();
-        } else if (length == 127) {
-            length = (int) frame.readLong();
-        }
-        String json = frame.readCharSequence(length, StandardCharsets.UTF_8).toString();
-        frame.release();
-        JsonObject obj = JsonParser.parseString(json).getAsJsonObject();
-        Assertions.assertEquals("auth_ok", obj.get("type").getAsString(), "认证成功帧类型必须是 auth_ok");
-        String token = obj.get("token").getAsString();
-        Assertions.assertFalse(token.isEmpty(), "auth_ok 必须携带令牌");
-        return token;
+    private static void sendOffer(EmbeddedChannel ch) {
+        sendOffer(ch, null);
     }
 
-    private static void sendOffer(EmbeddedChannel ch, String password) {
-        sendOffer(ch, password, null);
-    }
-
-    private static void sendOffer(EmbeddedChannel ch, String password, String backend) {
-        String offer = "{\"type\":\"offer\",\"password\":\""
-                + password
-                + "\",\"bpp\":0.15,\"sdp\":{}"
+    private static void sendOffer(EmbeddedChannel ch, String backend) {
+        String offer = "{\"type\":\"offer\",\"bpp\":0.15,\"sdp\":{}"
                 + (backend != null ? ",\"backend\":\"" + backend + "\"" : "")
                 + "}";
         ch.writeInbound(Unpooled.wrappedBuffer(maskedTextFrame(offer)));
     }
 
     @Test
-    void testWrongPasswordGetsAuthFailedThenDelayedClose() throws Exception {
+    void testWrongPasswordExchangeReturns401AndThrottles() {
         SignalingServer server = newTestServer(new RecordingDelegate());
-        server.setPassword("pass123");
-
-        EmbeddedChannel ch = openWebSocket(server);
-        sendOffer(ch, "WRONG");
-
-        ByteBuf frame = ch.readOutbound();
-        Assertions.assertNotNull(frame, "错密码应收到 auth_failed 文本帧");
-        Assertions.assertTrue(frame.toString(StandardCharsets.UTF_8).contains("auth_failed"), "应回 auth_failed 而非静默断连");
-        frame.release();
-
-        Assertions.assertTrue(ch.isActive(), "防爆破回退：auth_failed 后 200ms 内连接应保持");
-        // 轮询泵送嵌入式事件循环直到 200ms 延迟关闭生效（上限 2 秒）
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-        while (ch.isActive() && System.nanoTime() < deadline) {
-            ch.runPendingTasks();
-            Thread.sleep(20);
+        setPassword("pass123");
+        String request =
+                "POST /api/auth HTTP/1.1\r\nHost: embedded\r\nOrigin: http://embedded\r\n"
+                + "Content-Length: 20\r\n\r\n{\"password\":\"WRONG\"}";
+        for (int i = 0; i < AuthThrottle.FAILURES_BEFORE_BAN; i++) {
+            String response = httpRaw(server, request);
+            Assertions.assertTrue(response.startsWith("HTTP/1.1 401"), "错密码必须 401: " + response);
+            Assertions.assertTrue(response.contains("\"code\":\"unauthorized\""), response);
         }
-        Assertions.assertFalse(ch.isActive(), "200ms 回退到期后应断连");
+        String banned = httpRaw(server, request);
+        Assertions.assertTrue(banned.startsWith("HTTP/1.1 429"), "连续失败后必须进入冷却: " + banned);
     }
 
     @Test
     void testSecondAuthenticatedOfferPreemptsFirstSessionWith4001() {
         SignalingServer server = newTestServer(new RecordingDelegate());
-        server.setPassword("pass123");
+        setPassword("pass123");
 
         EmbeddedChannel first = openWebSocket(server);
-        sendOffer(first, "pass123");
-        readAuthOk(first);
+        sendOffer(first);
         ByteBuf answer = first.readOutbound();
         Assertions.assertNotNull(answer, "首会话合法 offer 应收到 answer");
         answer.release();
 
         EmbeddedChannel second = openWebSocket(server);
-        sendOffer(second, "pass123");
-        readAuthOk(second);
+        sendOffer(second);
         ByteBuf secondAnswer = second.readOutbound();
         Assertions.assertNotNull(secondAnswer, "第二会话同样应协商成功");
         secondAnswer.release();
@@ -299,7 +282,7 @@ class SignalingServerTest {
     /**
      * 以自定义 Host / Origin 头做一次握手，返回响应首行文本
      */
-    private static String handshakeWith(SignalingServer server, String hostHeader, String originHeader) {
+    private String handshakeWith(SignalingServer server, String hostHeader, String originHeader) {
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
         String handshake = "GET /ws HTTP/1.1\r\n"
                 + "Host: "
@@ -309,7 +292,10 @@ class SignalingServerTest {
                 + "Upgrade: websocket\r\n"
                 + "Connection: Upgrade\r\n"
                 + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                + "Sec-WebSocket-Version: 13\r\n\r\n";
+                + "Sec-WebSocket-Version: 13\r\n"
+                + "Sec-WebSocket-Protocol: vistrel, "
+                + auth.issueToken()
+                + "\r\n\r\n";
         ch.writeInbound(Unpooled.wrappedBuffer(handshake.getBytes(StandardCharsets.ISO_8859_1)));
         ByteBuf resp = ch.readOutbound();
         Assertions.assertNotNull(resp, "握手必须产生响应");
@@ -350,16 +336,33 @@ class SignalingServerTest {
     }
 
     @Test
-    void testAuthEndpointReflectsPasswordRequirement() {
+    void testAuthEndpointPasswordExchange() {
         SignalingServer server = newTestServer(new RecordingDelegate());
-        server.setPassword("pass123");
-        String enabled = httpGet(server, "/api/auth");
-        Assertions.assertTrue(enabled.startsWith("HTTP/1.1 200"), "认证查询必须 200: " + enabled);
-        Assertions.assertTrue(enabled.contains("\"passwordRequired\":true"), "启用口令时应报告需要认证: " + enabled);
-        // 空口令 = 免认证模式，页面据此跳过密码框
-        server.setPassword("   ");
-        String disabled = httpGet(server, "/api/auth");
-        Assertions.assertTrue(disabled.contains("\"passwordRequired\":false"), "空口令即免认证: " + disabled);
+        setPassword("pass123");
+        String denied = httpRaw(
+                server,
+                "POST /api/auth HTTP/1.1\r\nHost: embedded\r\nOrigin: http://embedded\r\n"
+                + "Content-Length: 15\r\n\r\n{\"password\":\"\"}"
+        );
+        Assertions.assertTrue(denied.startsWith("HTTP/1.1 401"), "启用口令时空口令须 401: " + denied);
+
+        String exchange = httpRaw(
+                server,
+                "POST /api/auth HTTP/1.1\r\nHost: embedded\r\nOrigin: http://embedded\r\n"
+                + "Content-Length: 22\r\n\r\n{\"password\":\"pass123\"}"
+        );
+        Assertions.assertTrue(exchange.startsWith("HTTP/1.1 200"), "正确口令应换得令牌: " + exchange);
+        Assertions.assertTrue(exchange.contains("\"ok\":true"), exchange);
+        Assertions.assertTrue(exchange.contains("\"token\":\""), exchange);
+
+        setPassword("   ");
+        String open = httpRaw(
+                server,
+                "POST /api/auth HTTP/1.1\r\nHost: embedded\r\nOrigin: http://embedded\r\n"
+                + "Content-Length: 15\r\n\r\n{\"password\":\"\"}"
+        );
+        Assertions.assertTrue(open.startsWith("HTTP/1.1 200"), "空口令即免认证: " + open);
+        Assertions.assertTrue(open.contains("\"token\":\""), open);
     }
 
     /**
@@ -367,14 +370,14 @@ class SignalingServerTest {
      */
     private record AuthSession(EmbeddedChannel channel, String token) {}
 
-    private static EmbeddedChannel authenticatedWebSocket(SignalingServer server) {
+    private EmbeddedChannel authenticatedWebSocket(SignalingServer server) {
         return authenticatedSession(server).channel();
     }
 
-    private static AuthSession authenticatedSession(SignalingServer server) {
-        EmbeddedChannel ch = openWebSocket(server);
-        sendOffer(ch, "pass123");
-        String token = readAuthOk(ch);
+    private AuthSession authenticatedSession(SignalingServer server) {
+        String token = auth.issueToken();
+        EmbeddedChannel ch = openWebSocket(server, token);
+        sendOffer(ch);
         ByteBuf answer = ch.readOutbound();
         Assertions.assertNotNull(answer);
         answer.release();
@@ -385,7 +388,7 @@ class SignalingServerTest {
     void testTextInputForwardsToRegisteredSinkWhenAuthenticated() {
         List<String> received = new CopyOnWriteArrayList<>();
         SignalingServer server = newTestServer(new RecordingDelegate(), received::add);
-        server.setPassword("pass123");
+        setPassword("pass123");
 
         EmbeddedChannel ch = authenticatedWebSocket(server);
         String payload = "{\"type\":\"text_input\",\"text\":\"你好\"}";
@@ -395,23 +398,29 @@ class SignalingServerTest {
     }
 
     @Test
-    void testTextInputDroppedWithoutAuthentication() {
+    void testInvalidTokenRejectedOnWebSocketUpgrade() {
         List<String> received = new CopyOnWriteArrayList<>();
         SignalingServer server = newTestServer(new RecordingDelegate(), received::add);
-        server.setPassword("pass123");
+        setPassword("pass123");
 
-        EmbeddedChannel ch = openWebSocket(server);
-        String payload = "{\"type\":\"text_input\",\"text\":\"越权\"}";
-        ch.writeInbound(Unpooled.wrappedBuffer(maskedTextFrame(payload)));
+        String handshake =
+                "GET /ws HTTP/1.1\r\n"
+                + "Host: embedded\r\n"
+                + "Upgrade: websocket\r\n"
+                + "Connection: Upgrade\r\n"
+                + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                + "Sec-WebSocket-Version: 13\r\n"
+                + "Sec-WebSocket-Protocol: vistrel, wrong-token\r\n\r\n";
+        String response = httpRaw(server, handshake);
+        Assertions.assertTrue(response.startsWith("HTTP/1.1 401"), "无效令牌的升级必须 401: " + response);
         Assertions.assertTrue(received.isEmpty(), "未认证会话的输入文本必须丢弃");
-        ch.finishAndReleaseAll();
     }
 
     @Test
     void testTextInputDroppedAfterStopAccepting() {
         List<String> received = new CopyOnWriteArrayList<>();
         SignalingServer server = newTestServer(new RecordingDelegate(), received::add);
-        server.setPassword("pass123");
+        setPassword("pass123");
 
         EmbeddedChannel ch = authenticatedWebSocket(server);
         server.stopAccepting();
@@ -438,11 +447,10 @@ class SignalingServerTest {
         });
         worker.start();
         SignalingServer server = newTestServer(new RecordingDelegate(), worker, text -> {});
-        server.setPassword("pass123");
+        setPassword("pass123");
 
         EmbeddedChannel ch = openWebSocket(server);
-        sendOffer(ch, "pass123");
-        readAuthOk(ch);
+        sendOffer(ch);
         ByteBuf answer = ch.readOutbound();
         Assertions.assertNotNull(answer, "合法 offer 应收到 answer");
         answer.release();
@@ -488,7 +496,7 @@ class SignalingServerTest {
     void testTextInputTruncatedToTransportLimit() {
         List<String> received = new CopyOnWriteArrayList<>();
         SignalingServer server = newTestServer(new RecordingDelegate(), received::add);
-        server.setPassword("pass123");
+        setPassword("pass123");
 
         EmbeddedChannel ch = authenticatedWebSocket(server);
         // 反向剪贴板：常规粘贴长度（300 字符，低于 8192 上限）必须原样送达
@@ -507,11 +515,7 @@ class SignalingServerTest {
     @Test
     void testUnresolvableBindAddressFailsClosed() {
         SignalingServer server = newTestServer(new RecordingDelegate());
-        Assertions.assertThrows(
-                Exception.class,
-                () -> server.start("no-such-host.invalid", 0, "pass123"),
-                "无法解析的地址必须拒绝启动"
-        );
+        Assertions.assertThrows(Exception.class, () -> server.start("no-such-host.invalid", 0), "无法解析的地址必须拒绝启动");
         Assertions.assertFalse(server.isRunning(), "绑定失败后不得处于运行态");
     }
 
@@ -519,7 +523,7 @@ class SignalingServerTest {
     void testLoopbackBindAddressIsHonored() throws Exception {
         SignalingServer server = newTestServer(new RecordingDelegate());
         try {
-            server.start("127.0.0.1", 0, "pass123");
+            server.start("127.0.0.1", 0);
             Assertions.assertTrue(server.boundPort() > 0, "监听端口必须可用");
             try (Socket socket = new Socket("127.0.0.1", server.boundPort())) {
                 Assertions.assertTrue(socket.isConnected(), "回环地址必须可连");
@@ -533,7 +537,7 @@ class SignalingServerTest {
     void testStopAcceptingReleasesPortButKeepsEngineRunning() throws Exception {
         SignalingServer server = newTestServer(new RecordingDelegate());
         try {
-            server.start("127.0.0.1", 0, "pass123");
+            server.start("127.0.0.1", 0);
             int port = server.boundPort();
             try (Socket socket = new Socket("127.0.0.1", port)) {
                 Assertions.assertTrue(socket.isConnected(), "关入口前必须可连");
@@ -643,7 +647,7 @@ class SignalingServerTest {
         SignalingServer server =
                 newTestServer(rec, newWorker(null, null, SignalingServerTest::nullApplier), text -> {});
         // 用 0 让系统分配空闲端口：并行的测试任务（多版本）不会互相抢端口
-        server.start("0.0.0.0", 0, "pass123");
+        server.start("0.0.0.0", 0);
         int port = server.boundPort();
 
         try (Socket socket = new Socket("127.0.0.1", port)) {
@@ -658,7 +662,10 @@ class SignalingServerTest {
                     + "Upgrade: websocket\r\n"
                     + "Connection: Upgrade\r\n"
                     + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                    + "Sec-WebSocket-Version: 13\r\n\r\n";
+                    + "Sec-WebSocket-Version: 13\r\n"
+                    + "Sec-WebSocket-Protocol: vistrel, "
+                    + auth.issueToken()
+                    + "\r\n\r\n";
             out.write(handshake.getBytes(StandardCharsets.ISO_8859_1));
             out.flush();
 
@@ -720,12 +727,11 @@ class SignalingServerTest {
         ProfileCoordinator.ContentSnapshot snapshot = new ProfileCoordinator.ContentSnapshot(1920, 1080, 60, true, 60);
         SignalingServer server =
                 newTestServer(rec, newWorker(snapshot, listener, SignalingServerTest::nullApplier), text -> {});
-        server.setPassword("pass123");
+        setPassword("pass123");
         rec.rejectNextOffer = true;
 
         EmbeddedChannel ch = openWebSocket(server);
-        sendOffer(ch, "pass123");
-        readAuthOk(ch);
+        sendOffer(ch);
         ByteBuf frame = ch.readOutbound();
         Assertions.assertNotNull(frame, "拒绝必须回结构化错误帧");
         String json = frame.toString(StandardCharsets.UTF_8);
@@ -773,14 +779,13 @@ class SignalingServerTest {
         ProfileCoordinator.ContentSnapshot snapshot = new ProfileCoordinator.ContentSnapshot(2560, 1440, 260, true, 165);
         SignalingServer server =
                 newTestServer(rec, newWorker(snapshot, listener, SignalingServerTest::nullApplier), text -> {});
-        server.setPassword("pass123");
+        setPassword("pass123");
 
         EmbeddedChannel ch = openWebSocket(server);
         String offer =
                 "{\"type\":\"offer\",\"password\":\"pass123\",\"bpp\":0.15,"
                 + "\"viewport\":{\"width\":2560,\"height\":1440},\"codec\":\"av1\",\"backend\":\"vulkan_video\",\"sdp\":{}}";
         ch.writeInbound(Unpooled.wrappedBuffer(maskedTextFrame(offer)));
-        readAuthOk(ch);
         ByteBuf answer = ch.readOutbound();
         Assertions.assertNotNull(answer, "合法 offer 应收到 answer");
         answer.release();
@@ -814,7 +819,7 @@ class SignalingServerTest {
                 new RecordingWorkerListener(),
                 SignalingServerTest::nullApplier
         ), text -> {});
-        server.setPassword("pass123");
+        setPassword("pass123");
 
         EmbeddedChannel ch = authenticatedWebSocket(server);
         // 预拆分拼接：长字符串携带转义引号时格式化器再拆分会破坏转义，故手动拆成两段字面量
@@ -848,7 +853,7 @@ class SignalingServerTest {
         });
         worker.start();
         SignalingServer server = newTestServer(rec, worker, text -> {});
-        server.setPassword("pass123");
+        setPassword("pass123");
 
         EmbeddedChannel ch = authenticatedWebSocket(server);
         ch.writeInbound(Unpooled.wrappedBuffer(maskedTextFrame("{\"type\":\"settings\",\"bpp\":0.25}")));
@@ -873,14 +878,13 @@ class SignalingServerTest {
             return null;
         });
         SignalingServer server = newTestServer(rec, worker, text -> {});
-        server.setPassword("pass123");
+        setPassword("pass123");
 
         EmbeddedChannel ch = openWebSocket(server);
         // 认证随 offer 完成：先发一次注定失败的 offer（认证已过、协商未成）
         ch.writeInbound(Unpooled.wrappedBuffer(
                 maskedTextFrame("{\"type\":\"offer\",\"password\":\"pass123\",\"sdp\":{}}")
         ));
-        readAuthOk(ch);
         ByteBuf failed = ch.readOutbound();
         Assertions.assertNotNull(failed, "协商失败应回错误帧");
         failed.release();
@@ -906,7 +910,7 @@ class SignalingServerTest {
     void testChannelCloseNotifiesDelegateOnce() {
         RecordingDelegate rec = new RecordingDelegate();
         SignalingServer server = newTestServer(rec);
-        server.setPassword("pass123");
+        setPassword("pass123");
 
         EmbeddedChannel ch = authenticatedWebSocket(server);
         ch.finishAndReleaseAll();
@@ -981,8 +985,8 @@ class SignalingServerTest {
     @Test
     void testDownloadEventPushesRelativeUrlAndStreamsFileWithBearer() throws Exception {
         SignalingServer server = newTestServer(new RecordingDelegate());
-        server.setPassword("pass123");
-        server.start("127.0.0.1", 0, "pass123");
+        setPassword("pass123");
+        server.start("127.0.0.1", 0);
         EmbeddedChannel ws = null;
         try {
             AuthSession session = authenticatedSession(server);
@@ -1044,14 +1048,14 @@ class SignalingServerTest {
     @Test
     void testDownloadRevokedOnPasswordChange() throws Exception {
         SignalingServer server = newTestServer(new RecordingDelegate());
-        server.setPassword("pass123");
+        setPassword("pass123");
         AuthSession session = authenticatedSession(server);
         try {
             Path file = tempDir.resolve("shot.png");
             Files.write(file, new byte[] {1, 2, 3});
             String url = publishAndReadDownloadEvent(server, session.channel(), file).get("url").getAsString();
             Assertions.assertTrue(bearerGet(server, url, session.token()).startsWith("HTTP/1.1 200 OK"), "有效令牌应能下载");
-            server.setPassword("changed");
+            setPassword("changed");
             String after = bearerGet(server, url, session.token());
             Assertions.assertTrue(after.startsWith("HTTP/1.1 401"), "改密后旧令牌必须 401: " + after);
         } finally {
@@ -1062,7 +1066,7 @@ class SignalingServerTest {
     @Test
     void testDownloadRevokedOnCloseAndPreemption() throws Exception {
         SignalingServer server = newTestServer(new RecordingDelegate());
-        server.setPassword("pass123");
+        setPassword("pass123");
         AuthSession first = authenticatedSession(server);
         Path file = tempDir.resolve("preempt.png");
         Files.write(file, new byte[] {9, 8, 7});
@@ -1084,7 +1088,7 @@ class SignalingServerTest {
     @Test
     void testDownloadRejectsMissingAndUnsafeNames() throws Exception {
         SignalingServer server = newTestServer(new RecordingDelegate());
-        server.setPassword("pass123");
+        setPassword("pass123");
         AuthSession session = authenticatedSession(server);
         try {
             String token = session.token();
@@ -1121,25 +1125,20 @@ class SignalingServerTest {
      * 自定义路由服务：内置路由 + 被测路由，无会话监听器
      */
     private SignalingServer newRouteServer(List<HttpRoute> routes) {
-        return newRouteServer(routes, accessTokens, List.of());
+        return newRouteServer(routes, auth, List.of());
     }
 
     private SignalingServer newRouteServer(
             List<HttpRoute> routes,
-            AccessTokens tokens,
+            AuthHttpEndpoint auth,
             List<SignalingServer.SignalingSessionListener> listeners
     ) {
-        List<HttpRoute> all = new ArrayList<>(HttpEndpoints.builtinRoutes(password));
+        List<HttpRoute> all = new ArrayList<>(HttpEndpoints.builtinRoutes(auth));
         all.addAll(routes);
-        return new SignalingServer(
-                new RecordingDelegate(),
-                new ProfileCoordinator(null),
-                    text -> {},
-                new HttpRouteTable(all),
-                listeners,
-                tokens,
-                password
-        );
+        SignalingServer server =
+                new SignalingServer(new RecordingDelegate(), new ProfileCoordinator(null), text -> {}, listeners);
+        server.configure(new HttpRouteTable(all));
+        return server;
     }
 
     /**
@@ -1216,13 +1215,9 @@ class SignalingServerTest {
 
         Assertions.assertTrue(httpGet(server, "/api/download/special").endsWith("exact"), "精确路由必须优先于前缀路由");
         Assertions.assertTrue(httpGet(server, "/api/download/other").endsWith("prefix"), "未命中精确路由时回落到前缀路由");
-        String auth = httpGet(server, "/api/auth");
-        Assertions.assertTrue(auth.contains("\"passwordRequired\":false"), "内置认证查询必须照常响应: " + auth);
-        String authWithQuery = httpGet(server, "/api/auth?probe=1");
-        Assertions.assertTrue(authWithQuery.contains("\"passwordRequired\":false"), "内置认证路由必须剥离查询串: " + authWithQuery);
         Assertions.assertThrows(
                 IllegalArgumentException.class,
-                () -> newRouteServer(List.of(HttpRoute.get("/api/auth", request -> new HttpResponse.Bytes(
+                () -> newRouteServer(List.of(HttpRoute.post("/api/auth", request -> new HttpResponse.Bytes(
                         HttpResponseStatus.OK,
                         "text/plain; charset=utf-8",
                         "hijacked".getBytes(StandardCharsets.UTF_8)
@@ -1338,12 +1333,11 @@ class SignalingServerTest {
                 "text/plain; charset=utf-8",
                 (request.activeSession() != null ? "active" : "none").getBytes(StandardCharsets.UTF_8)
         ))));
-        server.setPassword("pass123");
+        setPassword("pass123");
         Assertions.assertTrue(httpGet(server, "/api/session").endsWith("none"), "无会话时请求视图不得带活跃会话");
 
         EmbeddedChannel ws = openWebSocket(server);
-        sendOffer(ws, "pass123");
-        readAuthOk(ws);
+        sendOffer(ws);
         ByteBuf answer = ws.readOutbound();
         Assertions.assertNotNull(answer, "合法 offer 应收到 Answer");
         answer.release();
@@ -1390,8 +1384,8 @@ class SignalingServerTest {
                 events.add("cleared");
             }
         };
-        SignalingServer server = newRouteServer(List.of(), accessTokens, List.of(failing, recording));
-        server.start("127.0.0.1", 0, "pass123");
+        SignalingServer server = newRouteServer(List.of(), auth, List.of(failing, recording));
+        server.start("127.0.0.1", 0);
         try {
             EmbeddedChannel first = authenticatedWebSocket(server);
             Assertions.assertEquals(List.of("activated"), events, "认证成功应通知活跃会话激活，前序监听器异常不得中断后续");
@@ -1419,38 +1413,41 @@ class SignalingServerTest {
      */
     @Test
     void testSessionTokenIssuedOnAuthAndRevokedOnPreemptAndClose() {
-        AccessTokens tokens = new AccessTokens();
-        SignalingServer server = newRouteServer(List.of(HttpRoute.get("/api/token", request -> {
-            String header = request.header("authorization");
-            String token = header != null && header.startsWith("Bearer ") ? header.substring(7) : null;
-            return new HttpResponse.Bytes(
-                    HttpResponseStatus.OK,
-                    "text/plain; charset=utf-8",
-                    (tokens.isValid(token) ? "valid" : "invalid").getBytes(StandardCharsets.UTF_8)
-            );
-        })), tokens, List.of());
-        server.setPassword("pass123");
+        AuthHttpEndpoint auth = new AuthHttpEndpoint(() -> "");
+        SignalingServer server = newRouteServer(
+                List.of(HttpRoute
+                    .get("/api/token", request -> new HttpResponse.Bytes(
+                            HttpResponseStatus.OK,
+                            "text/plain; charset=utf-8",
+                            "valid".getBytes(StandardCharsets.UTF_8)
+                    ))
+                    .with(new AuthMiddleware())
+                ),
+                auth,
+                List.of()
+        );
+        setPassword("pass123");
 
-        EmbeddedChannel first = openWebSocket(server);
-        sendOffer(first, "pass123");
-        String firstToken = readAuthOk(first);
+        String firstToken = auth.issueToken();
+        EmbeddedChannel first = openWebSocket(server, firstToken);
+        sendOffer(first);
         ByteBuf firstAnswer = first.readOutbound();
         firstAnswer.release();
         Assertions.assertTrue(httpGetWithToken(server, firstToken).endsWith("valid"), "认证成功后的令牌应可调用受保护接口");
-        Assertions.assertTrue(httpGetWithToken(server, "wrong").endsWith("invalid"), "错误令牌不得通过");
+        Assertions.assertTrue(httpGetWithToken(server, "wrong").startsWith("HTTP/1.1 401"), "错误令牌不得通过");
 
-        EmbeddedChannel second = openWebSocket(server);
-        sendOffer(second, "pass123");
-        String secondToken = readAuthOk(second);
+        String secondToken = auth.issueToken();
+        EmbeddedChannel second = openWebSocket(server, secondToken);
+        sendOffer(second);
         ByteBuf secondAnswer = second.readOutbound();
         secondAnswer.release();
         Assertions.assertNotEquals(firstToken, secondToken, "每次认证应签发新令牌");
-        Assertions.assertTrue(httpGetWithToken(server, firstToken).endsWith("invalid"), "抢占后旧会话令牌必须失效");
+        Assertions.assertTrue(httpGetWithToken(server, firstToken).startsWith("HTTP/1.1 401"), "抢占后旧会话令牌必须失效");
         Assertions.assertTrue(httpGetWithToken(server, secondToken).endsWith("valid"));
 
         second.close();
         second.runPendingTasks();
-        Assertions.assertTrue(httpGetWithToken(server, secondToken).endsWith("invalid"), "连接断开后令牌必须失效");
+        Assertions.assertTrue(httpGetWithToken(server, secondToken).startsWith("HTTP/1.1 401"), "连接断开后令牌必须失效");
         first.finishAndReleaseAll();
         second.finishAndReleaseAll();
     }
@@ -1686,7 +1683,7 @@ class SignalingServerTest {
         ch.finishAndReleaseAll();
 
         EmbeddedChannel get = new EmbeddedChannel(server.newChannelHandler());
-        get.writeInbound(Unpooled.wrappedBuffer("GET /api/auth HTTP/1.1\r\nHost: embedded\r\n\r\n"
+        get.writeInbound(Unpooled.wrappedBuffer("GET / HTTP/1.1\r\nHost: embedded\r\n\r\n"
             .getBytes(StandardCharsets.ISO_8859_1)
         ));
         readHttpResponse(get);
@@ -1749,28 +1746,24 @@ class SignalingServerTest {
     }
 
     /**
-     * T4：畸形 WS 握手（不支持的版本）经过 UpgradeGuard 占用认证槽后必须释放，不得耗尽 pending 配额
+     * T4：畸形 WS 握手（不支持的版本）返回 426，不影响后续正常握手
      */
     @Test
-    void testMalformedWebSocketHandshakeReleasesAuthAttempt() {
+    void testMalformedWebSocketHandshakeDoesNotBlockNextUpgrade() {
         SignalingServer server = newTestServer(new RecordingDelegate());
-        String malformed =
-                "GET /ws HTTP/1.1\r\n"
+        String malformed = "GET /ws HTTP/1.1\r\n"
                 + "Host: embedded\r\n"
                 + "Upgrade: websocket\r\n"
                 + "Connection: Upgrade\r\n"
                 + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                + "Sec-WebSocket-Version: 9\r\n\r\n";
-        for (int i = 0; i < AuthThrottle.MAX_PENDING; i++) {
-            String response = httpRaw(server, malformed);
-            Assertions.assertTrue(response.startsWith("HTTP/1.1 426 Upgrade Required"), "不支持的 WS 版本必须 426: "
-                    + response);
-            Assertions.assertTrue(hasHeader(response, "sec-websocket-version: 13"), response);
-        }
-        Assertions.assertTrue(
-                handshakeWith(server, "embedded", null).startsWith("HTTP/1.1 101"),
-                "畸形握手不得泄漏 AUTH_ATTEMPT 槽位"
-        );
+                + "Sec-WebSocket-Version: 9\r\n"
+                + "Sec-WebSocket-Protocol: vistrel, "
+                + auth.issueToken()
+                + "\r\n\r\n";
+        String response = httpRaw(server, malformed);
+        Assertions.assertTrue(response.startsWith("HTTP/1.1 426 Upgrade Required"), "不支持的 WS 版本必须 426: " + response);
+        Assertions.assertTrue(hasHeader(response, "sec-websocket-version: 13"), response);
+        Assertions.assertTrue(handshakeWith(server, "embedded", null).startsWith("HTTP/1.1 101"), "畸形握手不得影响后续正常升级");
     }
 
     /**
@@ -1818,9 +1811,13 @@ class SignalingServerTest {
      */
     @Test
     void testPlainHttpResponseHasNoWebSocketCloseFrame() {
-        SignalingServer server = newTestServer(new RecordingDelegate());
+        SignalingServer server = newRouteServer(List.of(HttpRoute.get("/api/plain", request -> new HttpResponse.Bytes(
+                HttpResponseStatus.OK,
+                "text/plain; charset=utf-8",
+                "ok".getBytes(StandardCharsets.UTF_8)
+        ))));
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
-        ch.writeInbound(Unpooled.wrappedBuffer("GET /api/auth HTTP/1.1\r\nHost: embedded\r\n\r\n"
+        ch.writeInbound(Unpooled.wrappedBuffer("GET /api/plain HTTP/1.1\r\nHost: embedded\r\n\r\n"
             .getBytes(StandardCharsets.ISO_8859_1)
         ));
         String response = readHttpResponse(ch);
@@ -1848,20 +1845,20 @@ class SignalingServerTest {
     @Test
     void testWebSocketAcceptHeaderAndControlFrames() {
         SignalingServer server = newTestServer(new RecordingDelegate());
-        EmbeddedChannel ch = openWebSocket(server);
-        // 复用同一握手响应无法再读，另开通道核对 Sec-WebSocket-Accept
-        EmbeddedChannel handshake = new EmbeddedChannel(server.newChannelHandler());
-        handshake.writeInbound(Unpooled.wrappedBuffer(("GET /ws HTTP/1.1\r\nHost: embedded\r\n"
+        EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
+        ch.writeInbound(Unpooled.wrappedBuffer(("GET /ws HTTP/1.1\r\nHost: embedded\r\n"
                 + "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+                + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+                + "Sec-WebSocket-Protocol: vistrel, "
+                + auth.issueToken()
+                + "\r\n\r\n")
             .getBytes(StandardCharsets.ISO_8859_1)
         ));
-        String accept = readHttpResponse(handshake);
+        String accept = readHttpResponse(ch);
         Assertions.assertTrue(
                 hasHeader(accept, "sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
                 "Sec-WebSocket-Accept 必须符合 RFC 6455: " + accept
         );
-        handshake.finishAndReleaseAll();
 
         byte[] ping = new byte[] {
                 (byte) 0x89,

@@ -12,30 +12,25 @@ import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.http.HttpWire;
-import kairo.vistrel.streaming.signaling.AccessTokens;
 
 /**
  * 受会话访问令牌保护的通用下载端点：按文件名在一组受控根目录内定位并返回
  *
  * <p>路径形如 {@code /api/downloads/<URL 编码的文件名>}；客户端只能给出文件名，
  * 目录由注册期固定，配合文件名白名单与目录归属校验防止任意文件读取。
- * 鉴权与 {@link OpenH264HttpEndpoint} 共用 {@link AccessTokens}。
  */
 public final class DownloadHttpEndpoint {
     /**
      * 下载路由前缀
      */
     public static final String PATH_PREFIX = "/api/downloads/";
-    private final AccessTokens tokens;
     private final List<Supplier<Path>> directories;
 
     /**
-     * @param tokens      与信令服务共享的会话访问令牌登记表，不得为 {@code null}
      * @param directories 受控根目录供应者列表，不得为空；无可用目录时供应者返回 {@code null}
      * @throws IllegalArgumentException 目录列表为空时抛出
      */
-    public DownloadHttpEndpoint(AccessTokens tokens, List<Supplier<Path>> directories) {
-        this.tokens = Objects.requireNonNull(tokens, "tokens");
+    public DownloadHttpEndpoint(List<Supplier<Path>> directories) {
         Objects.requireNonNull(directories, "directories");
         if (directories.isEmpty()) {
             throw new IllegalArgumentException("下载根目录列表不能为空");
@@ -44,7 +39,7 @@ public final class DownloadHttpEndpoint {
     }
 
     /**
-     * 下载路由定义：Bearer 鉴权的 GET 前缀路由
+     * 下载路由定义：GET 前缀路由
      *
      * @return 路由定义
      */
@@ -53,9 +48,6 @@ public final class DownloadHttpEndpoint {
     }
 
     private HttpResponse handle(HttpRequest request) {
-        if (!tokens.isValidBearer(request.header("authorization"))) {
-            return new HttpResponse.Error(HttpResponseStatus.UNAUTHORIZED);
-        }
         String name;
         try {
             name = URLDecoder.decode(request.path().substring(PATH_PREFIX.length()), StandardCharsets.UTF_8);

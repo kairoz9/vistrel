@@ -21,9 +21,9 @@ import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.SessionServerFactory;
 import kairo.vistrel.streaming.http.HttpRouteTable;
+import kairo.vistrel.streaming.http.endpoints.AuthHttpEndpoint;
 import kairo.vistrel.streaming.http.endpoints.DownloadHttpEndpoint;
 import kairo.vistrel.streaming.http.endpoints.HttpEndpoints;
-import kairo.vistrel.streaming.signaling.AccessTokens;
 import kairo.vistrel.util.Addresses;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -37,7 +37,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import net.minecraft.client.Minecraft;
@@ -126,21 +125,11 @@ public final class VistrelService {
      * 标准启动入口：以全局配置视图 ({@code VistrelConfig::current}) 与默认 Native 实例启动
      */
     public static synchronized void start() {
-        // 访问口令与会话令牌在信令服务与 HTTP 端点之间共享同一实例
-        AtomicReference<String> password = new AtomicReference<>();
-        AccessTokens accessTokens = new AccessTokens();
-        HttpRouteTable routeTable =
-                HttpEndpoints.assemble(password, accessTokens, List.of(VistrelService::screenshotsDirectory));
+        AuthHttpEndpoint auth = new AuthHttpEndpoint(() -> VistrelConfig.current().password());
+        HttpRouteTable routeTable = HttpEndpoints.assemble(auth, List.of(VistrelService::screenshotsDirectory));
         NativeEncoderChannel dataPlane = new NativeEncoderChannel();
         SessionServerFactory serverFactory =
-                (profile, textInput) -> new NativeSessionServer(
-                        profile,
-                        textInput,
-                        routeTable,
-                        List.of(),
-                        accessTokens,
-                        password
-        );
+                (profile, textInput) -> new NativeSessionServer(profile, textInput, routeTable);
         start(VistrelConfig::current, serverFactory, dataPlane, dataPlane);
     }
 
@@ -214,7 +203,6 @@ public final class VistrelService {
             activeContext = new ServiceContext(config, serverFactory, server, encoder, inputEvents);
             activeProfileCoordinator = profileCoordinator;
             profileCoordinator.start();
-            server.setPassword(cfg.password());
             server.setAudioBitrate(cfg.audioBitrate());
             server.start(cfg.bindAddress(), cfg.port());
             if (!server.isRunning()) {

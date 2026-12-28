@@ -15,14 +15,11 @@ import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.natives.OpenH264Loader;
-import kairo.vistrel.streaming.signaling.AccessTokens;
 
 /**
  * OpenH264 软件编码库的管理 HTTP 端点：状态查询与文件导入安装
  *
  * <p>
- * 与 WS 认证共用一套鉴权：两个端点都要求 {@code Authorization: Bearer <token>}，
- * 令牌来自同源 WS 认证成功后的 {@code auth_ok} 帧；校验失败统一 401。
  * 上传文件只经 {@link OpenH264Loader} 的 SHA-256 白名单校验后原子落盘，端点不发起任何网络请求。
  */
 public final class OpenH264HttpEndpoint {
@@ -54,17 +51,14 @@ public final class OpenH264HttpEndpoint {
         thread.setDaemon(true);
         return thread;
     });
-    private final AccessTokens tokens;
     private final Library library;
     private final Executor executor;
 
     /**
      * 以系统 OpenH264 安装器构造端点
-     *
-     * @param tokens 与信令服务共享的会话访问令牌登记表，不得为 {@code null}
      */
-    public OpenH264HttpEndpoint(AccessTokens tokens) {
-        this(tokens, new Library() {
+    public OpenH264HttpEndpoint() {
+        this(new Library() {
             @Override
             public OpenH264Loader.Status status() {
                 return OpenH264Loader.status();
@@ -77,12 +71,11 @@ public final class OpenH264HttpEndpoint {
         }, WORKER);
     }
 
-    OpenH264HttpEndpoint(AccessTokens tokens, Library library) {
-        this(tokens, library, Runnable::run);
+    OpenH264HttpEndpoint(Library library) {
+        this(library, Runnable::run);
     }
 
-    OpenH264HttpEndpoint(AccessTokens tokens, Library library, Executor executor) {
-        this.tokens = Objects.requireNonNull(tokens, "tokens");
+    OpenH264HttpEndpoint(Library library, Executor executor) {
         this.library = Objects.requireNonNull(library, "library");
         this.executor = Objects.requireNonNull(executor, "executor");
     }
@@ -100,9 +93,6 @@ public final class OpenH264HttpEndpoint {
     }
 
     private CompletionStage<HttpResponse> handleStatus(HttpRequest request) {
-        if (!authorized(request)) {
-            return completed(unauthorized());
-        }
         return CompletableFuture.supplyAsync(() -> statusResponse(library.status()), executor);
     }
 
@@ -120,9 +110,6 @@ public final class OpenH264HttpEndpoint {
     }
 
     private CompletionStage<HttpResponse> handleInstall(HttpRequest request) {
-        if (!authorized(request)) {
-            return completed(unauthorized());
-        }
         // 作用域内借用请求体：哈希与落盘是阻塞 I/O，整体挪到 worker 执行器
         return CompletableFuture.supplyAsync(() -> request.withBody(data -> {
             if (data.length == 0) {
@@ -149,18 +136,6 @@ public final class OpenH264HttpEndpoint {
             );
             case IO_ERROR -> error(HttpResponseStatus.INTERNAL_SERVER_ERROR, "io_error", result.message());
         };
-    }
-
-    private static CompletionStage<HttpResponse> completed(HttpResponse response) {
-        return CompletableFuture.completedFuture(response);
-    }
-
-    private boolean authorized(HttpRequest request) {
-        return tokens.isValidBearer(request.header("authorization"));
-    }
-
-    private static HttpResponse unauthorized() {
-        return error(HttpResponseStatus.UNAUTHORIZED, "unauthorized", "认证失效，请重新连接");
     }
 
     private static HttpResponse error(HttpResponseStatus status, String code, String message) {

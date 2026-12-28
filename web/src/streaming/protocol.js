@@ -28,15 +28,14 @@ export const WS_OUT = {
 };
 
 // 信令下行词汇表——Java 侧对端：SignalingServer 的 TextSignal 帧（candidate /
-// auth_failed / error 由其直接下发）；answer 帧负载是 NativeBridge.negotiateOffer
+// error 由其直接下发）；answer 帧负载是 NativeBridge.negotiateOffer
 // 的应答 JSON，字段形状 width/height/fps/bpp/bitrate/codec/backend/backends/sdp，
 // 其中 backends 是编码能力清单 [{kind, codecs}]（硬编按服务端优先级序，软件编码收尾）；
-// answer 的 width/height 是显示几何初值，变化经 display_geometry 推送
+// answer 的 width/height 是显示几何初值，变化经 display_geometry 推送。
+// 认证在 POST /api/auth 与 WS 升级阶段完成，不在下行信令帧内
 export const WS_IN = {
     ANSWER: "answer",
     CANDIDATE: "candidate",
-    AUTH_OK: "auth_ok",
-    AUTH_FAILED: "auth_failed",
     ERROR: "error",
     // 显示几何更新（ClientEvent.DisplayGeometry）：宽高是画面可见区域，不含编码对齐补齐边；
     // 初值随 Answer 下发，服务端只在几何变化时推送

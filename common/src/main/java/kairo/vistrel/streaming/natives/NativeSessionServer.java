@@ -1,5 +1,8 @@
 package kairo.vistrel.streaming.natives;
 
+import java.util.List;
+import java.util.Objects;
+import java.util.function.Consumer;
 import kairo.vistrel.Constants;
 import kairo.vistrel.config.VistrelConfig;
 import kairo.vistrel.streaming.ClientEvent;
@@ -7,85 +10,60 @@ import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.ProfileCoordinatorPort;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.http.HttpRouteTable;
-import kairo.vistrel.streaming.signaling.AccessTokens;
+import kairo.vistrel.streaming.http.endpoints.AccessTokens;
 import kairo.vistrel.streaming.signaling.SignalingDelegate;
 import kairo.vistrel.streaming.signaling.SignalingServer;
 import kairo.vistrel.util.Addresses;
-import java.util.List;
-import java.util.Objects;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Consumer;
 
 /**
  * 基于底层 JNI NativeBridge 的 WebRTC 网络与信令服务实现
  */
 public final class NativeSessionServer implements SessionServer {
     private final SignalingServer signalingServer;
-    private volatile String currentPassword = null;
     private volatile boolean running = false;
 
     /**
-     * @param profile          档位协调端口
-     * @param textInput        浏览器文本输入出口
-     * @param routeTable       HTTP 路由表
-     * @param sessionListeners 活跃会话生命周期监听器
-     * @param accessTokens     会话访问令牌登记表，与受保护 HTTP 接口共享同一实例
-     * @param password         与 HTTP 端点共享的访问口令引用
+     * @param profile    档位协调端口
+     * @param textInput  浏览器文本输入出口
+     * @param routeTable HTTP 路由表
      */
-    public NativeSessionServer(
-            ProfileCoordinatorPort profile,
-            Consumer<String> textInput,
-            HttpRouteTable routeTable,
-            List<SignalingServer.SignalingSessionListener> sessionListeners,
-            AccessTokens accessTokens,
-            AtomicReference<String> password
-    ) {
+    public NativeSessionServer(ProfileCoordinatorPort profile, Consumer<String> textInput, HttpRouteTable routeTable) {
         Objects.requireNonNull(profile, "profile 不能为空");
         Objects.requireNonNull(textInput, "textInput 不能为空");
         Objects.requireNonNull(routeTable, "routeTable 不能为空");
-        Objects.requireNonNull(sessionListeners, "sessionListeners 不能为空");
-        Objects.requireNonNull(accessTokens, "accessTokens 不能为空");
-        Objects.requireNonNull(password, "password 不能为空");
-        this.signalingServer = new SignalingServer(
-                new SignalingDelegate() {
-                    @Override
-                    public NativeResult onOffer(
-                            String offerSdpJson,
-                            int width,
-                            int height,
-                            int fps,
-                            double bpp,
-                            String codec,
-                            String backend
-                    ) {
-                        return NativeResult.parse(NativeBridge.negotiateOffer(
-                                offerSdpJson,
-                                width,
-                                height,
-                                fps,
-                                (float) bpp,
-                                codec,
-                                backend
-                        ));
-                    }
+        this.signalingServer = new SignalingServer(new SignalingDelegate() {
+            @Override
+            public NativeResult onOffer(
+                    String offerSdpJson,
+                    int width,
+                    int height,
+                    int fps,
+                    double bpp,
+                    String codec,
+                    String backend
+            ) {
+                return NativeResult.parse(NativeBridge.negotiateOffer(
+                        offerSdpJson,
+                        width,
+                        height,
+                        fps,
+                        (float) bpp,
+                        codec,
+                        backend
+                ));
+            }
 
-                    @Override
-                    public void onIceCandidate(String candidateJson) {
-                        NativeBridge.addIceCandidate(candidateJson);
-                    }
+            @Override
+            public void onIceCandidate(String candidateJson) {
+                NativeBridge.addIceCandidate(candidateJson);
+            }
 
-                    @Override
-                    public void onSessionClosed() {
-                        NativeBridge.closeSession();
-                    }
-                },
-                profile,
-                textInput,
-                routeTable,
-                sessionListeners,
-                accessTokens,
-                password
-        );
+            @Override
+            public void onSessionClosed() {
+                NativeBridge.closeSession();
+            }
+        }, profile, textInput, List.of());
+        signalingServer.configure(routeTable);
     }
 
     @Override
@@ -107,7 +85,7 @@ public final class NativeSessionServer implements SessionServer {
                     mediaBindAddress(address, port),
                     VistrelConfig.current().softwareEncoder()
             );
-            signalingServer.start(address, port, currentPassword);
+            signalingServer.start(address, port);
             running = true;
         } catch (Throwable t) {
             Constants.LOG.error("启动 NativeSessionServer 失败: {}", t.getMessage(), t);
@@ -125,6 +103,7 @@ public final class NativeSessionServer implements SessionServer {
             return;
         }
         try {
+            AccessTokens.rotateKey();
             signalingServer.stop();
             NativeBridge.stopEngine();
         } catch (Throwable t) {
@@ -164,12 +143,6 @@ public final class NativeSessionServer implements SessionServer {
             throw new IllegalArgumentException("媒体面绑定地址无法解析: " + address, e);
         }
         return Addresses.socketAddress(resolved, port);
-    }
-
-    @Override
-    public void setPassword(String password) {
-        this.currentPassword = password;
-        signalingServer.setPassword(password);
     }
 
     @Override

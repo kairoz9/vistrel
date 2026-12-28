@@ -5,6 +5,7 @@ import kairo.vistrel.config.VistrelConfig;
 import kairo.vistrel.streaming.EncoderCaps;
 import kairo.vistrel.streaming.EncoderChannel;
 import kairo.vistrel.streaming.SessionServer;
+import kairo.vistrel.streaming.http.endpoints.AccessTokens;
 import com.mojang.brigadier.Command;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
@@ -111,17 +112,14 @@ public final class VistrelCommands {
     }
 
     /**
-     * 应用密码变更：写入配置并即时生效；服务停止时只改配置，下次启动生效。
+     * 应用密码变更：写入配置并吊销既有令牌。
      * 前提：{@code raw} 已通过 {@link #validatePassword} 校验，trim 只在这里做一次。
      * 返回成功文案
      */
     static String applyPasswordChange(String raw) {
         String newPassword = raw.trim();
         VistrelConfig.update(VistrelConfig.current().withPassword(newPassword));
-        SessionServer server = VistrelService.getServer();
-        if (server != null) {
-            server.setPassword(newPassword);
-        }
+        AccessTokens.rotateKey();
         return "§a密码已更新: §b" + newPassword;
     }
 

@@ -8,8 +8,9 @@ class FakeWebSocket {
     static CLOSED = 3;
     static instances = [];
 
-    constructor(url) {
+    constructor(url, protocols) {
         this.url = url;
+        this.protocols = protocols;
         this.readyState = 0;
         this.sent = [];
         this.closeCalls = 0;
@@ -72,9 +73,28 @@ function makeStats(reports) {
     return { forEach: (callback) => reports.forEach(callback), get: (id) => byId.get(id) };
 }
 
+let authHandler = null;
+
+function setAuthHandler(handler) {
+    authHandler = handler;
+}
+
 function installStubs() {
     FakeWebSocket.instances = [];
     FakeRTCPeerConnection.instances = [];
+    let tokenSeq = 0;
+    authHandler = async () => ({ ok: true, token: `tok-${++tokenSeq}` });
+    vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url, init) => {
+            if (url === "/api/auth" && init?.method === "POST") {
+                const { password } = JSON.parse(init.body);
+                const result = await authHandler(password || "");
+                return { ok: result.ok !== false, json: async () => result };
+            }
+            return { ok: true, json: async () => ({}) };
+        }),
+    );
     vi.stubGlobal("WebSocket", FakeWebSocket);
     vi.stubGlobal("RTCPeerConnection", FakeRTCPeerConnection);
     vi.stubGlobal("MediaStream", FakeMediaStream);
@@ -105,7 +125,7 @@ function makeSession({ preferences, getViewport } = {}) {
 /** 走完整启动路径到 offer 发出：返回会话与其信令通道 */
 async function startSession(sessionOptions = {}) {
     const { session, video, audio } = makeSession(sessionOptions);
-    session.start("");
+    await session.start("");
     const ws = session.ws;
     ws.readyState = FakeWebSocket.OPEN;
     ws.onopen();
@@ -136,13 +156,15 @@ afterEach(() => {
 // ---------- 会话启动与 offer 上行 ----------
 
 describe("会话启动", () => {
-    it("start 建立 CONNECTING 状态并按 location 推导信令地址", () => {
+    it("start 建立 CONNECTING 状态并按 location 推导信令地址", async () => {
         const { session } = makeSession();
         const statuses = [];
         session.on("status", (status) => statuses.push(status));
-        session.start("");
+        await session.start("");
         expect(statuses).toEqual([ConnectStatus.CONNECTING]);
         expect(session.ws.url).toMatch(/^ws:\/\/[^/]+\/ws$/);
+        expect(session.ws.protocols).toEqual(["vistrel", "tok-1"]);
+        expect(session.getAuthToken()).toBe("tok-1");
     });
 
     it("WS 就绪后建 PC、开输入通道并发出 offer", async () => {
@@ -156,7 +178,6 @@ describe("会话启动", () => {
         const offer = JSON.parse(ws.sent[0]);
         expect(offer).toEqual({
             type: "offer",
-            password: "",
             bpp: 0.2,
             viewport: { width: 1920, height: 1080 },
             sdp: { type: "offer", sdp: "v=0" },
@@ -287,22 +308,19 @@ describe("信令下行分流", () => {
         expect(session.pc.addIceCandidate).toHaveBeenCalledWith(late);
     });
 
-    it("auth_failed 清凭据、断开资源并停住重连闭环", async () => {
+    it("登录失败清凭据、停住重连闭环且不建立 WS", async () => {
+        setAuthHandler(async () => ({ ok: false, code: "unauthorized", message: "密码错误，请重新输入" }));
         const { session } = makeSession();
-        session.start("pw");
-        const ws = session.ws;
         const authEvents = [];
         const tornDown = [];
         session.on("auth", (result) => authEvents.push(result));
         session.on("torn-down", () => tornDown.push(1));
-        await session.handleSignalingMessage(JSON.stringify({ type: "auth_failed" }));
+        await session.start("pw");
         expect(authEvents).toEqual([{ ok: false, message: "密码错误，请重新输入" }]);
-        expect(tornDown).toHaveLength(1);
-        expect(ws.closeCalls).toBe(1);
-        // 通道随后关闭也不触发重连
-        ws.onclose({ code: 1006 });
+        expect(tornDown).toHaveLength(2);
+        expect(FakeWebSocket.instances).toHaveLength(0);
         await vi.advanceTimersByTimeAsync(5000);
-        expect(FakeWebSocket.instances).toHaveLength(1);
+        expect(FakeWebSocket.instances).toHaveLength(0);
     });
 
     it("信令 error 视为可恢复：拒绝原因上事件、转 DISCONNECTED 并关闭信令连接", async () => {
@@ -312,7 +330,7 @@ describe("信令下行分流", () => {
         const errors = [];
         session.on("status", (status) => statuses.push(status));
         session.on("error", (message) => errors.push(message));
-        session.start("");
+        await session.start("");
         const ws = session.ws;
         ws.readyState = FakeWebSocket.OPEN;
         await session.handleSignalingMessage(JSON.stringify({ type: "error", message: "指定的 codec 不可行" }));
@@ -327,7 +345,7 @@ describe("信令下行分流", () => {
         const errors = [];
         session.on("status", (status) => statuses.push(status));
         session.on("error", (message) => errors.push(message));
-        session.start("");
+        await session.start("");
         const ws = session.ws;
         ws.readyState = FakeWebSocket.OPEN;
         await session.handleSignalingMessage(
@@ -347,7 +365,7 @@ describe("信令下行分流", () => {
         expect(FakeWebSocket.instances).toHaveLength(1);
 
         // 用户改偏好后手动重连：fatal 标志复位
-        session.start("");
+        await session.start("");
         expect(session.isFatal).toBe(false);
         expect(FakeWebSocket.instances).toHaveLength(2);
     });
@@ -366,10 +384,9 @@ describe("信令下行分流", () => {
             // 与 main.js 的自动恢复一致：在事件回调内直接用新偏好发起连接
             session.start("pw");
         });
-        session.start("");
+        await session.start("");
         const ws = session.ws;
         ws.readyState = FakeWebSocket.OPEN;
-        await session.handleSignalingMessage(JSON.stringify({ type: "auth_ok", token: "tok-1" }));
         await session.handleSignalingMessage(
             JSON.stringify({
                 type: "error",
@@ -387,6 +404,7 @@ describe("信令下行分流", () => {
             },
         ]);
         // 认证通道只在订阅方显式重连时才被替换
+        await flushMicrotasks();
         expect(ws.closeCalls).toBe(1);
         expect(FakeWebSocket.instances).toHaveLength(2);
         expect(session.isFatal).toBe(false);
@@ -396,16 +414,15 @@ describe("信令下行分流", () => {
         vi.useFakeTimers();
         try {
             const { session } = makeSession();
-            session.start("");
+            await session.start("");
             const ws = session.ws;
             ws.readyState = FakeWebSocket.OPEN;
-            await session.handleSignalingMessage(JSON.stringify({ type: "auth_ok", token: "tok-keep" }));
             await session.handleSignalingMessage(
                 JSON.stringify({ type: "error", message: "无可用编码器", retryable: false }),
             );
 
             expect(session.ws).toBe(ws);
-            expect(session.getAuthToken()).toBe("tok-keep");
+            expect(session.getAuthToken()).toBe("tok-1");
             expect(ws.closeCalls).toBe(0);
             expect(session.reconnectTimer).toBeNull();
 
@@ -422,10 +439,9 @@ describe("信令下行分流", () => {
         const statuses = [];
         session.on("status", (status) => statuses.push(status));
         session.on("rejected", () => session.start("pw"));
-        session.start("");
+        await session.start("");
         const oldWs = session.ws;
         oldWs.readyState = FakeWebSocket.OPEN;
-        await session.handleSignalingMessage(JSON.stringify({ type: "auth_ok", token: "tok-old" }));
         await session.handleSignalingMessage(
             JSON.stringify({
                 type: "error",
@@ -433,10 +449,10 @@ describe("信令下行分流", () => {
                 retryable: false,
             }),
         );
+        await flushMicrotasks();
         const newWs = session.ws;
         expect(FakeWebSocket.instances).toHaveLength(2);
         expect(newWs).not.toBe(oldWs);
-        await session.handleSignalingMessage(JSON.stringify({ type: "auth_ok", token: "tok-new" }));
 
         // 旧连接关闭事件在重试连接建立后送达（含 FakeWebSocket.close 的微任务投递）
         oldWs.onclose({ code: 1006 });
@@ -445,7 +461,7 @@ describe("信令下行分流", () => {
 
         expect(FakeWebSocket.instances).toHaveLength(2);
         expect(session.ws).toBe(newWs);
-        expect(session.getAuthToken()).toBe("tok-new");
+        expect(session.getAuthToken()).toBe("tok-2");
         expect(newWs.closeCalls).toBe(0);
         expect(statuses.at(-1)).toBe(ConnectStatus.CONNECTING);
     });
@@ -575,7 +591,7 @@ describe("重连闭环", () => {
         const { session } = makeSession();
         const statuses = [];
         session.on("status", (status) => statuses.push(status));
-        session.start("pw");
+        await session.start("pw");
         session.ws.onclose({ code: 1006 });
         expect(statuses).toEqual([ConnectStatus.CONNECTING, ConnectStatus.CLOSED]);
         await vi.advanceTimersByTimeAsync(3000);
@@ -587,7 +603,7 @@ describe("重连闭环", () => {
         const { session } = makeSession();
         const kicked = [];
         session.on("kicked", () => kicked.push(1));
-        session.start("pw");
+        await session.start("pw");
         session.ws.onclose({ code: 4001 });
         expect(kicked).toHaveLength(1);
         expect(session.isKicked).toBe(true);
@@ -595,14 +611,12 @@ describe("重连闭环", () => {
         expect(FakeWebSocket.instances).toHaveLength(1);
     });
 
-    it("认证失败后断开不重连", async () => {
+    it("登录失败后断开不重连", async () => {
+        setAuthHandler(async () => ({ ok: false, message: "密码错误，请重新输入" }));
         const { session } = makeSession();
-        session.start("pw");
-        await session.handleSignalingMessage(JSON.stringify({ type: "auth_failed" }));
-        session.ws = FakeWebSocket.instances[0];
-        session.ws.onclose({ code: 1006 });
+        await session.start("pw");
         await vi.advanceTimersByTimeAsync(5000);
-        expect(FakeWebSocket.instances).toHaveLength(1);
+        expect(FakeWebSocket.instances).toHaveLength(0);
     });
 });
 
@@ -783,34 +797,34 @@ describe("统计轮询", () => {
 // ---------- 会话访问令牌 ----------
 
 describe("会话访问令牌", () => {
-    it("auth_ok 帧保存令牌，认证失败时清空", async () => {
+    it("口令换得的令牌随 Sec-WebSocket-Protocol 建立连接，登录失败清空令牌", async () => {
         const { session } = makeSession();
-        session.start("pw");
-        const ws = session.ws;
         expect(session.getAuthToken()).toBeNull();
-        await session.handleSignalingMessage(JSON.stringify({ type: "auth_ok", token: "tok-1" }));
+        await session.start("pw");
         expect(session.getAuthToken()).toBe("tok-1");
-        await session.handleSignalingMessage(JSON.stringify({ type: "auth_ok", token: "" }));
-        expect(session.getAuthToken()).toBe("tok-1");
-        await session.handleSignalingMessage(JSON.stringify({ type: "auth_failed" }));
+        expect(session.ws.protocols).toEqual(["vistrel", "tok-1"]);
+
+        setAuthHandler(async () => ({ ok: false, message: "密码错误，请重新输入" }));
+        await session.start("pw");
         expect(session.getAuthToken()).toBeNull();
-        expect(ws.closeCalls).toBe(1);
+        expect(FakeWebSocket.instances).toHaveLength(1);
     });
 
     it("连接关闭与重新启动都会清空旧令牌", async () => {
         const { session } = makeSession();
-        session.start("pw");
+        await session.start("pw");
         const first = session.ws;
-        await session.handleSignalingMessage(JSON.stringify({ type: "auth_ok", token: "tok-1" }));
+        expect(session.getAuthToken()).toBe("tok-1");
         first.onclose({ code: 1006 });
         expect(session.getAuthToken()).toBeNull();
 
-        session.start("pw");
+        await session.start("pw");
         const second = session.ws;
-        await session.handleSignalingMessage(JSON.stringify({ type: "auth_ok", token: "tok-2" }));
         expect(session.getAuthToken()).toBe("tok-2");
-        session.start("pw");
-        expect(session.getAuthToken()).toBeNull();
+        expect(second.protocols).toEqual(["vistrel", "tok-2"]);
+        await session.start("pw");
+        expect(session.getAuthToken()).toBe("tok-3");
+        expect(session.ws.protocols).toEqual(["vistrel", "tok-3"]);
         expect(second.closeCalls).toBe(1);
     });
 });

@@ -211,23 +211,6 @@ window.addEventListener("DOMContentLoaded", () => {
         session.start(currentPassword);
     });
 
-    // 启动初始连接或展示密码弹窗：先向主机确认是否启用了密码认证，免认证时直接进会话
-    const startWithStoredPassword = () => {
-        if (currentPassword) {
-            session.start(currentPassword);
-        } else {
-            ui.showPasswordModal();
-        }
-    };
-    fetch("/api/auth")
-        .then((r) => r.json())
-        .then((info) => {
-            if (info && info.passwordRequired === false) {
-                currentPassword = "";
-                session.start("");
-                return;
-            }
-            startWithStoredPassword();
-        })
-        .catch(startWithStoredPassword);
+    // 直接以已存口令（无则空口令）尝试换令牌；主机启用口令时认证失败会弹出密码框
+    session.start(currentPassword || "");
 });

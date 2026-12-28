@@ -51,6 +51,23 @@ public final class HttpRouteTable {
     }
 
     /**
+     * 路由中间件：在命中路由的处理器之前执行准入检查，可短路返回响应或把请求交给下游
+     *
+     * <p>在信令通道事件循环上同步调用；拒绝路径必须立即返回，不得阻塞。
+     */
+    @FunctionalInterface
+    public interface HttpRouteMiddleware {
+        /**
+         * 对一次路由命中执行前置处理
+         *
+         * @param request 已规范化的请求视图
+         * @param next    下游路由处理器
+         * @return 非 {@code null}、最终给出非 {@code null} 响应的 future
+         */
+        CompletionStage<HttpResponse> handle(HttpRequest request, AsyncHttpRouteHandler next);
+    }
+
+    /**
      * HTTP 路由定义：方法 + 精确路径、GET 前缀或 GET 兜底
      *
      * <p>路径为去掉查询串后的请求路径；前缀路由必须以 {@code /} 结尾，避免误匹配同名前缀。
@@ -178,6 +195,17 @@ public final class HttpRouteTable {
          */
         public static HttpRoute fallback(HttpRouteHandler handler) {
             return new HttpRoute("GET", Kind.FALLBACK, "", completed(handler));
+        }
+
+        /**
+         * 为当前路由套用中间件，返回保留匹配方式与方法路径的新路由
+         *
+         * @param middleware 路由中间件，不得为 {@code null}
+         * @return 套用中间件后的路由定义
+         */
+        public HttpRoute with(HttpRouteMiddleware middleware) {
+            Objects.requireNonNull(middleware, "middleware");
+            return new HttpRoute(method, kind, path, request -> middleware.handle(request, handler));
         }
 
         private static AsyncHttpRouteHandler completed(HttpRouteHandler handler) {

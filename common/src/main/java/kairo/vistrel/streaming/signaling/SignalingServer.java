@@ -8,13 +8,11 @@ import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.handler.codec.http.websocketx.CloseWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
+import io.netty.util.AttributeKey;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.net.SocketAddress;
 import java.net.UnknownHostException;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -29,7 +27,6 @@ import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.ProfileCoordinatorPort;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.http.HttpRouteTable;
-import kairo.vistrel.util.Addresses;
 
 /**
  * 基于 Minecraft 原生 Netty 构建的轻量嵌入式 HTTP 与 WebSocket 信令服务
@@ -43,9 +40,9 @@ public final class SignalingServer {
      */
     public interface SignalingSessionListener {
         /**
-         * 新连接成为活跃会话（首次认证通过或同连接重协商）
+         * 新连接认证通过并成为活跃会话
          *
-         * @param owner 不透明会话身份，与 {@link AccessTokens} 的 owner 口径一致
+         * @param owner 不透明会话身份（活跃连接）
          */
         void onSessionActivated(Object owner);
 
@@ -63,6 +60,7 @@ public final class SignalingServer {
     }
 
     private static final Gson GSON = new Gson();
+    private static final AttributeKey<String> SESSION_ID = AttributeKey.valueOf(SignalingServer.class, "sessionId");
     // 单条输入文本的传输上限：与正向剪贴板转发的 8192 对称，容纳反向粘贴
     private static final int MAX_TEXT_INPUT_LENGTH = 8192;
     // 粗粒度资源闸：只限制单实例同时存在的 TCP 连接数
@@ -79,16 +77,11 @@ public final class SignalingServer {
     private final Consumer<String> textInput;
     // 文本输入通道是否开放：关入口即关闭，不放行僵尸连接的迟到文本
     private volatile boolean textInputOpen = true;
-    private final AtomicReference<String> password;
     private final AtomicReference<Channel> activeChannel = new AtomicReference<>(null);
-    // 装配期固化的路由表：由 HttpEndpoints 统一装配
-    private final HttpRouteTable routeTable;
+    // 装配期一次性注入的路由表（start() 后固化）
+    private HttpRouteTable routeTable;
     // 活跃会话生命周期监听器：构造期固定，回调在事件循环上按序执行
     private final List<SignalingSessionListener> sessionListeners;
-    // 认证节流器
-    private final AuthThrottle throttle = new AuthThrottle();
-    // 会话访问令牌：受保护的 HTTP 接口只认这里签发的令牌，不重复校验密码
-    private final AccessTokens accessTokens;
     private final AtomicInteger connectionCount = new AtomicInteger();
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
@@ -100,47 +93,49 @@ public final class SignalingServer {
      * @param delegate         信令委托
      * @param profile          档位协调端口：offer 规划 / Answer 落账 / 偏好同步 / 关闭复位经它直达
      * @param textInput        浏览器文本输入出口，非 {@code null}
-     * @param routeTable       HTTP 路由表，由 {@link kairo.vistrel.streaming.http.endpoints.HttpEndpoints} 装配
      * @param sessionListeners 活跃会话生命周期监听器，非 {@code null} 列表
-     * @param accessTokens     会话访问令牌登记表，与受保护 HTTP 接口共享同一实例
-     * @param password         与 HTTP 端点共享的访问口令引用
      */
     public SignalingServer(
             SignalingDelegate delegate,
             ProfileCoordinatorPort profile,
             Consumer<String> textInput,
-            HttpRouteTable routeTable,
-            List<SignalingSessionListener> sessionListeners,
-            AccessTokens accessTokens,
-            AtomicReference<String> password
+            List<SignalingSessionListener> sessionListeners
     ) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.profile = Objects.requireNonNull(profile, "profile");
         this.textInput = Objects.requireNonNull(textInput, "textInput");
-        this.routeTable = Objects.requireNonNull(routeTable, "routeTable");
         this.sessionListeners = List.copyOf(Objects.requireNonNull(sessionListeners, "sessionListeners"));
-        this.accessTokens = Objects.requireNonNull(accessTokens, "accessTokens");
-        this.password = Objects.requireNonNull(password, "password");
         // 显示几何变化唤醒推给浏览器（Answer 已带初值，等值不重发）
         profile.addListener(this::onSessionStateChanged);
     }
 
     /**
+     * 装配期一次性注入 HTTP 路由表；须在 {@link #start} 前调用
+     *
+     * @param routeTable HTTP 路由表
+     */
+    public synchronized void configure(HttpRouteTable routeTable) {
+        if (running) {
+            throw new IllegalStateException("SignalingServer 已启动，不得再装配");
+        }
+        this.routeTable = Objects.requireNonNull(routeTable, "routeTable");
+    }
+
+    /**
      * 启动信令与静态页面服务（幂等：已运行时直接返回）
      *
-     * @param bindAddress     绑定地址（主机名或 IP 字面量）；解析不出或归属不为本机时
-     *                        直接报错，不静默回退
-     * @param port            监听端口
-     * @param initialPassword 访问口令（空串 = 免认证）
+     * @param bindAddress 绑定地址（主机名或 IP 字面量）；解析不出或归属不为本机时
+     *                    直接报错，不静默回退
+     * @param port        监听端口
      * @throws java.io.IOException bindAddress 无法解析时抛出；端口绑定等其余启动异常在
      *                            实现内部记日志吞掉，调用方须以 {@link #isRunning()} 判定成败
      */
-    public synchronized void start(String bindAddress, int port, String initialPassword) throws Exception {
+    public synchronized void start(String bindAddress, int port) throws Exception {
         if (running) {
             return;
         }
+        Objects.requireNonNull(routeTable, "routeTable 尚未装配");
         textInputOpen = true;
-        setPassword(initialPassword);
         // 主机名走本机 DNS 解析：解析不出或解析出的地址不归属本机时由 bind 直接报错，不静默回退
         InetAddress bindTo;
         try {
@@ -180,17 +175,16 @@ public final class SignalingServer {
     }
 
     /**
-     * 停止接客：关监听端口与当前连接并清空会话访问令牌，引擎与 Netty 线程组保持存活供
+     * 停止接客：关监听端口与当前连接并通知监听器清理会话态，引擎与 Netty 线程组保持存活供
      * {@link #stop()} 收尾；幂等
      */
     public synchronized void stopAccepting() {
         textInputOpen = false;
-        accessTokens.clear();
+        notifyListeners("onSessionsCleared", SignalingSessionListener::onSessionsCleared);
         if (!accepting) {
             return;
         }
         accepting = false;
-        notifyListeners("onSessionsCleared", SignalingSessionListener::onSessionsCleared);
 
         Channel cur = activeChannel.getAndSet(null);
         if (cur != null && cur.isActive()) {
@@ -230,19 +224,6 @@ public final class SignalingServer {
     private static void shutdownGroup(EventLoopGroup group) {
         // quietPeriod=0：无在途任务即完成，不引入默认 2s 安静期；await 兜底防悬挂
         group.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly(2, TimeUnit.SECONDS);
-    }
-
-    /**
-     * 设置访问密码；null 或空串表示禁用密码认证，任何连接免密直连。
-     * 改密即吊销既有会话访问令牌：令牌只在 WS 认证成功时一次性下发，旧连接必须重新连接并认证
-     * 才能再次获得，不能在同一连接上补发
-     *
-     * @param newPassword 新访问口令（先 trim 后生效）
-     */
-    public void setPassword(String newPassword) {
-        String trimmed = newPassword == null ? "" : newPassword.trim();
-        password.set(trimmed.isEmpty() ? null : trimmed);
-        accessTokens.clear();
     }
 
     public boolean isRunning() {
@@ -330,35 +311,6 @@ public final class SignalingServer {
     }
 
     /**
-     * 取对端 IP；嵌入式通道没有 InetSocketAddress，统一归入同一桶
-     */
-    private static String clientIp(Channel channel) {
-        SocketAddress address = channel.remoteAddress();
-        if (address instanceof InetSocketAddress inet && inet.getAddress() != null) {
-            return Addresses.host(inet.getAddress());
-        }
-        return "unknown";
-    }
-
-    /**
-     * 密码未启用时放行所有连接（免认证模式）；启用后常量时间比对 trim 后的候选值，
-     * 短路比较会泄露前缀匹配进度
-     */
-    boolean verifyPassword(String candidate) {
-        String expected = password.get();
-        if (expected == null || expected.isEmpty()) {
-            return true;
-        }
-        if (candidate == null) {
-            return false;
-        }
-        return MessageDigest.isEqual(
-                expected.getBytes(StandardCharsets.UTF_8),
-                candidate.trim().getBytes(StandardCharsets.UTF_8)
-        );
-    }
-
-    /**
      * 构造单连接 pipeline（测试经 EmbeddedChannel 直驱时同用此入口）
      */
     ChannelHandler[] newChannelHandler() {
@@ -380,45 +332,28 @@ public final class SignalingServer {
         connectionCount.decrementAndGet();
     }
 
-    /**
-     * 申请未认证连接槽位；被节流拒绝时返回 {@code null}
-     */
-    AuthThrottle.Attempt beginAuthAttempt(Channel channel) {
-        String ip = clientIp(channel);
-        AuthThrottle.Attempt attempt = throttle.tryBegin(ip);
-        if (attempt == null) {
-            Constants.LOG.warn("认证请求被节流拒绝: {}", ip);
-        }
-        return attempt;
-    }
-
-    void onAuthFailure(Channel channel) {
-        throttle.onFailure(clientIp(channel));
-    }
-
-    void onAuthSuccess(Channel channel) {
-        throttle.onSuccess(clientIp(channel));
-    }
-
     HttpRouteTable routeTable() {
         return routeTable;
     }
 
     /**
-     * 当次 HTTP 请求可用的活跃会话不透明身份；无活跃连接或连接已不活跃时为 {@code null}
+     * 当次 HTTP 请求可用的活跃会话 ID；无活跃连接或连接已不活跃时为 {@code null}
      */
     Object activeSession() {
         Channel active = activeChannel.get();
-        return active != null && active.isActive() ? active : null;
+        return active != null && active.isActive() ? active.attr(SESSION_ID).get() : null;
     }
 
     /**
-     * 新连接成为活跃会话：抢占旧连接、通知会话监听器并关闭旧连接
+     * 新连接成为活跃会话：绑定会话 ID、抢占旧连接、通知会话监听器并关闭旧连接
+     *
+     * @param channel   新活跃连接
+     * @param sessionId 令牌携带的会话 ID
      */
-    void activateSession(Channel channel) {
+    public void activateSession(Channel channel, String sessionId) {
+        channel.attr(SESSION_ID).set(Objects.requireNonNull(sessionId, "sessionId"));
         Channel prev = activeChannel.getAndSet(channel);
         if (prev != null && prev != channel) {
-            accessTokens.revokeOwner(prev);
             notifyListeners("onSessionClosed", listener -> listener.onSessionClosed(prev));
         }
         notifyListeners("onSessionActivated", listener -> listener.onSessionActivated(channel));
@@ -432,33 +367,13 @@ public final class SignalingServer {
     /**
      * 活跃连接断开：仅当前活跃会话触发清理与关闭通知
      */
-    void deactivateSession(Channel channel) {
+    public void deactivateSession(Channel channel) {
         if (activeChannel.compareAndSet(channel, null)) {
-            accessTokens.revokeOwner(channel);
             notifyListeners("onSessionClosed", listener -> listener.onSessionClosed(channel));
             delegate.onSessionClosed();
             // 会话状态只有一个生产者：关闭事件由观察者（本层）直接投给协调器
             profile.onSessionClosed();
         }
-    }
-
-    /**
-     * 为已认证且成为活跃会话的连接签发会话令牌
-     *
-     * @param channel 当前活跃连接
-     * @return 令牌明文，仅下发到该连接
-     */
-    String issueAccessToken(Channel channel) {
-        return accessTokens.issue(channel);
-    }
-
-    /**
-     * 连接关闭时吊销其令牌（仅归属匹配时生效）
-     *
-     * @param channel 已关闭的连接
-     */
-    void revokeAccessToken(Channel channel) {
-        accessTokens.revokeOwner(channel);
     }
 
     boolean isActiveSession(Channel channel) {

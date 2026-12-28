@@ -120,6 +120,7 @@ export class StreamingSession {
 
         this.currentPassword = "";
         this.authToken = null;
+        this.startId = 0;
         this.isKicked = false;
         this.isAuthFailed = false;
         this.isFatal = false;
@@ -180,8 +181,8 @@ export class StreamingSession {
     }
 
     /**
-     * 会话访问令牌：同源 WS 认证成功后的 auth_ok 帧下发，HTTP 受保护接口以 Bearer 携带；
-     * 重连 / 断线 / 认证失败即清空
+     * 会话访问令牌：同源 POST /api/auth 以口令换取，WS 升级与 HTTP 受保护接口分别以
+     * Sec-WebSocket-Protocol 与 Bearer 携带；重连 / 断线 / 认证失败即清空
      *
      * @returns {string|null} 当前令牌明文；未认证时为 null
      */
@@ -198,8 +199,9 @@ export class StreamingSession {
         return this.inboundBitrateBps;
     }
 
-    start(password) {
+    async start(password) {
         if (this.isKicked) return;
+        const startId = ++this.startId;
         this.isAuthFailed = false;
         this.isFatal = false;
         this.auth = "pending";
@@ -216,16 +218,34 @@ export class StreamingSession {
 
         this.setStatus(ConnectStatus.CONNECTING);
 
+        let token;
+        try {
+            const response = await fetch("/api/auth", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ password: password || "" }),
+            });
+            const data = await response.json();
+            if (!response.ok || !data || typeof data.token !== "string" || !data.token) {
+                this.failAuth(data && data.message ? data.message : "认证失败，请重新输入");
+                return;
+            }
+            token = data.token;
+        } catch {
+            this.failAuth("无法连接主机，请稍后重试");
+            return;
+        }
+        if (startId !== this.startId) return;
+        this.authToken = token;
+
         const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
-        const ws = new WebSocket(`${wsProtocol}//${location.host}/ws`);
+        const ws = new WebSocket(`${wsProtocol}//${location.host}/ws`, ["vistrel", token]);
         this.ws = ws;
 
         // 事件归属守卫：每次 start 都换新 socket，旧 socket 迟到的 onopen/onmessage/onclose
         // 不得触碰新会话（否则会拆掉新连接、清掉新令牌并重新排入 3 秒重连）
         ws.onopen = () => {
             if (this.ws !== ws) return;
-            // 此刻尚未认证（认证随 offer 完成），settings 会被服务端忽略——
-            // bpp 与视口由 offer 原样携带，连接建立即生效，无需单独同步
             this.createPeerConnection();
         };
 
@@ -262,6 +282,18 @@ export class StreamingSession {
         };
     }
 
+    failAuth(message) {
+        this.isAuthFailed = true;
+        this.currentPassword = "";
+        this.authToken = null;
+        this.clearReconnectTimer();
+        this.cleanupPeer();
+        const ws = this.ws;
+        this.ws = null;
+        closeQuietly(ws);
+        this.setAuth({ ok: false, message });
+    }
+
     trySendOffer() {
         if (this.offerSent) return;
         // 顺序结构下 WS 必已开启，此判断仅防御 onopen 后连接瞬断的窗口
@@ -272,7 +304,6 @@ export class StreamingSession {
             const { bpp, encoder, codec } = this.readPreferences();
             const payload = {
                 type: WS_OUT.OFFER,
-                password: this.currentPassword,
                 bpp,
                 viewport: this.getViewport(),
                 sdp: this.pc.localDescription,
@@ -312,11 +343,7 @@ export class StreamingSession {
     async handleSignalingMessage(rawData) {
         try {
             const msg = JSON.parse(rawData);
-            if (msg.type === WS_IN.AUTH_OK) {
-                if (typeof msg.token === "string" && msg.token) {
-                    this.authToken = msg.token;
-                }
-            } else if (msg.type === WS_IN.ANSWER) {
+            if (msg.type === WS_IN.ANSWER) {
                 const rawSdp = msg.sdp && msg.sdp.sdp ? msg.sdp.sdp : typeof msg.sdp === "string" ? msg.sdp : "";
                 const ackCodec = parseCodecToken(rawSdp);
                 const desc = msg.sdp && msg.sdp.sdp ? msg.sdp : { type: "answer", sdp: msg.sdp || msg };
@@ -343,16 +370,6 @@ export class StreamingSession {
                     // 远端描述未就位时 addIceCandidate 会抛 InvalidStateError，先存后喂
                     this.pendingIceCandidates.push(msg.candidate);
                 }
-            } else if (msg.type === WS_IN.AUTH_FAILED) {
-                this.isAuthFailed = true;
-                this.currentPassword = "";
-                this.authToken = null;
-                this.clearReconnectTimer();
-                this.cleanupPeer();
-                const ws = this.ws;
-                this.ws = null;
-                closeQuietly(ws);
-                this.setAuth({ ok: false, message: msg.message || "密码错误，请重新输入" });
             } else if (msg.type === WS_IN.ERROR) {
                 const message = msg.message || "unknown";
                 console.error("Vistrel: Signaling error from server:", message);
