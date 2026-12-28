@@ -45,7 +45,6 @@ public final class OpenH264HttpEndpoint {
     }
 
     private static final Gson GSON = new Gson();
-    private static final String BEARER_PREFIX = "Bearer ";
     /**
      * 库操作的串行执行器：哈希与落盘是阻塞 I/O，绝不占用信令事件循环；
      * 单线程让状态查询与安装互不交错，守护线程不阻止 JVM 退出
@@ -157,13 +156,7 @@ public final class OpenH264HttpEndpoint {
     }
 
     private boolean authorized(HttpRequest request) {
-        String header = request.header("authorization");
-        if (header == null
-                || header.length() <= BEARER_PREFIX.length()
-                || !header.regionMatches(true, 0, BEARER_PREFIX, 0, BEARER_PREFIX.length())) {
-            return false;
-        }
-        return tokens.isValid(header.substring(BEARER_PREFIX.length()).trim());
+        return tokens.isValidBearer(request.header("authorization"));
     }
 
     private static HttpResponse unauthorized() {

@@ -14,6 +14,7 @@ import java.util.Base64;
  * 生命周期由 {@link SignalingServer} 驱动：断开 / 抢占 / 改密 / 停机即失效。
  */
 public final class AccessTokens {
+    private static final String BEARER_PREFIX = "Bearer ";
     private static final int TOKEN_BYTES = 32;
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final Base64.Encoder ENCODER = Base64.getUrlEncoder().withoutPadding();
@@ -71,6 +72,19 @@ public final class AccessTokens {
                 active.getBytes(StandardCharsets.UTF_8),
                 candidate.getBytes(StandardCharsets.UTF_8)
         );
+    }
+
+    /**
+     * 校验 {@code Authorization} 头是否为当前有效的 Bearer 令牌
+     *
+     * @param header 请求头原值，前缀按大小写不敏感匹配
+     * @return 有效时为 {@code true}
+     */
+    public boolean isValidBearer(String header) {
+        return header != null
+                && header.length() > BEARER_PREFIX.length()
+                && header.regionMatches(true, 0, BEARER_PREFIX, 0, BEARER_PREFIX.length())
+                && isValid(header.substring(BEARER_PREFIX.length()).trim());
     }
 
     private static byte[] randomBytes() {

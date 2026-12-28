@@ -3,12 +3,9 @@ package kairo.vistrel.streaming.signaling;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import kairo.vistrel.streaming.ClientEvent;
-import kairo.vistrel.streaming.DownloadHttpEndpoint;
-import kairo.vistrel.streaming.DownloadTicketGate;
-import kairo.vistrel.streaming.DownloadRegistry;
-import kairo.vistrel.streaming.DownloadTicketIssuer;
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.NativeResult;
+import kairo.vistrel.streaming.DownloadHttpEndpoint;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
@@ -30,6 +27,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -144,39 +142,26 @@ class SignalingServerTest {
         }
     }
 
+    private final AccessTokens accessTokens = new AccessTokens();
+
     /**
      * 测试用信令服务：空协调器（未喂内容快照时按回退档位规划）与空文本出口
      */
-    private static SignalingServer newTestServer(SignalingDelegate delegate) {
-        return newTestServer(delegate, new DownloadRegistry());
+    private SignalingServer newTestServer(SignalingDelegate delegate) {
+        return newTestServer(delegate, new ProfileCoordinator(null), text -> {});
     }
 
-    private static SignalingServer newTestServer(SignalingDelegate delegate, DownloadTicketGate downloads) {
-        return newTestServer(delegate, downloads, new ProfileCoordinator(null), text -> {});
+    private SignalingServer newTestServer(SignalingDelegate delegate, java.util.function.Consumer<String> textInput) {
+        return newTestServer(delegate, new ProfileCoordinator(null), textInput);
     }
 
-    private static SignalingServer newTestServer(
+    private SignalingServer newTestServer(
             SignalingDelegate delegate,
-            java.util.function.Consumer<String> textInput
-    ) {
-        return newTestServer(delegate, new DownloadRegistry(), new ProfileCoordinator(null), textInput);
-    }
-
-    private static SignalingServer newTestServer(
-            SignalingDelegate delegate,
-            DownloadTicketGate downloads,
             ProfileCoordinator worker,
             java.util.function.Consumer<String> textInput
     ) {
-        DownloadHttpEndpoint endpoint = new DownloadHttpEndpoint(downloads);
-        return new SignalingServer(
-                delegate,
-                worker,
-                textInput,
-                List.of(endpoint.route()),
-                List.of(endpoint),
-                new AccessTokens()
-        );
+        DownloadHttpEndpoint endpoint = new DownloadHttpEndpoint(accessTokens, List.of(() -> tempDir));
+        return new SignalingServer(delegate, worker, textInput, List.of(endpoint.route()), List.of(), accessTokens);
     }
 
     /**
@@ -378,14 +363,20 @@ class SignalingServerTest {
     /**
      * 开好 WebSocket 并完成认证，返回已就绪的通道（Answer 已消费）
      */
+    private record AuthSession(EmbeddedChannel channel, String token) {}
+
     private static EmbeddedChannel authenticatedWebSocket(SignalingServer server) {
+        return authenticatedSession(server).channel();
+    }
+
+    private static AuthSession authenticatedSession(SignalingServer server) {
         EmbeddedChannel ch = openWebSocket(server);
         sendOffer(ch, "pass123");
-        readAuthOk(ch);
+        String token = readAuthOk(ch);
         ByteBuf answer = ch.readOutbound();
         Assertions.assertNotNull(answer);
         answer.release();
-        return ch;
+        return new AuthSession(ch, token);
     }
 
     @Test
@@ -444,7 +435,7 @@ class SignalingServerTest {
             return "{\"width\":1280,\"height\":720,\"fps\":60,\"bpp\":0.1,\"bitrate\":2000000}";
         });
         worker.start();
-        SignalingServer server = newTestServer(new RecordingDelegate(), new DownloadRegistry(), worker, text -> {});
+        SignalingServer server = newTestServer(new RecordingDelegate(), worker, text -> {});
         server.setPassword("pass123");
 
         EmbeddedChannel ch = openWebSocket(server);
@@ -647,11 +638,8 @@ class SignalingServerTest {
     @Test
     void testWebSocketFragmentationAndDefensiveJson() throws Exception {
         RecordingDelegate rec = new RecordingDelegate();
-        SignalingServer server = newTestServer(rec, new DownloadRegistry(), newWorker(
-                null,
-                null,
-                SignalingServerTest::nullApplier
-        ), text -> {});
+        SignalingServer server =
+                newTestServer(rec, newWorker(null, null, SignalingServerTest::nullApplier), text -> {});
         // 用 0 让系统分配空闲端口：并行的测试任务（多版本）不会互相抢端口
         server.start("0.0.0.0", 0, "pass123");
         int port = server.boundPort();
@@ -728,11 +716,8 @@ class SignalingServerTest {
         RecordingDelegate rec = new RecordingDelegate();
         RecordingWorkerListener listener = new RecordingWorkerListener();
         ProfileCoordinator.ContentSnapshot snapshot = new ProfileCoordinator.ContentSnapshot(1920, 1080, 60, true, 60);
-        SignalingServer server = newTestServer(rec, new DownloadRegistry(), newWorker(
-                snapshot,
-                listener,
-                SignalingServerTest::nullApplier
-        ), text -> {});
+        SignalingServer server =
+                newTestServer(rec, newWorker(snapshot, listener, SignalingServerTest::nullApplier), text -> {});
         server.setPassword("pass123");
         rec.rejectNextOffer = true;
 
@@ -784,11 +769,8 @@ class SignalingServerTest {
         RecordingDelegate rec = new RecordingDelegate();
         RecordingWorkerListener listener = new RecordingWorkerListener();
         ProfileCoordinator.ContentSnapshot snapshot = new ProfileCoordinator.ContentSnapshot(2560, 1440, 260, true, 165);
-        SignalingServer server = newTestServer(rec, new DownloadRegistry(), newWorker(
-                snapshot,
-                listener,
-                SignalingServerTest::nullApplier
-        ), text -> {});
+        SignalingServer server =
+                newTestServer(rec, newWorker(snapshot, listener, SignalingServerTest::nullApplier), text -> {});
         server.setPassword("pass123");
 
         EmbeddedChannel ch = openWebSocket(server);
@@ -825,7 +807,7 @@ class SignalingServerTest {
     void testSettingsViewportForwardsWithoutReply() {
         RecordingDelegate rec = new RecordingDelegate();
         ProfileCoordinator.ContentSnapshot snapshot = new ProfileCoordinator.ContentSnapshot(3840, 2160, 60, false, 0);
-        SignalingServer server = newTestServer(rec, new DownloadRegistry(), newWorker(
+        SignalingServer server = newTestServer(rec, newWorker(
                 snapshot,
                 new RecordingWorkerListener(),
                 SignalingServerTest::nullApplier
@@ -863,7 +845,7 @@ class SignalingServerTest {
             return "{\"width\":1920,\"height\":1080,\"fps\":60,\"bpp\":0.25,\"bitrate\":4000000}";
         });
         worker.start();
-        SignalingServer server = newTestServer(rec, new DownloadRegistry(), worker, text -> {});
+        SignalingServer server = newTestServer(rec, worker, text -> {});
         server.setPassword("pass123");
 
         EmbeddedChannel ch = authenticatedWebSocket(server);
@@ -888,7 +870,7 @@ class SignalingServerTest {
             seenRequest.set(w + "x" + h + "@" + f + " bpp=" + b);
             return null;
         });
-        SignalingServer server = newTestServer(rec, new DownloadRegistry(), worker, text -> {});
+        SignalingServer server = newTestServer(rec, worker, text -> {});
         server.setPassword("pass123");
 
         EmbeddedChannel ch = openWebSocket(server);
@@ -930,18 +912,14 @@ class SignalingServerTest {
     }
 
     /**
-     * 按生产路径签发下载链接并经 pushEvent 下发，读回 screenshot 事件 JSON
+     * 按生产路径推送截图事件，读回 screenshot 事件 JSON
      */
-    private static JsonObject publishAndReadDownloadEvent(
-            SignalingServer server,
-            DownloadRegistry registry,
-            EmbeddedChannel ws,
-            Path file
-    ) throws Exception {
-        String downloadName = "vistrel-" + file.getFileName();
-        DownloadTicketIssuer.Ticket ticket = registry.issue(file, downloadName, "image/png");
-        Assertions.assertNotNull(ticket, "活跃会话应能签发下载链接");
-        server.pushEvent(ClientEvent.Screenshot.of(downloadName, ticket.url()));
+    private static JsonObject publishAndReadDownloadEvent(SignalingServer server, EmbeddedChannel ws, Path file)
+            throws Exception {
+        String fileName = file.getFileName().toString();
+        String downloadName = "vistrel-" + fileName;
+        String url = DownloadHttpEndpoint.PATH_PREFIX + URLEncoder.encode(fileName, StandardCharsets.UTF_8);
+        server.pushEvent(ClientEvent.Screenshot.of(downloadName, url));
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
         ByteBuf frame = null;
         while (frame == null && System.nanoTime() < deadline) {
@@ -970,12 +948,18 @@ class SignalingServerTest {
     /**
      * 原始 socket HTTP GET，读完整个响应
      */
-    private static byte[] rawHttpGet(int port, String uri) throws IOException {
+    private static byte[] rawHttpGet(int port, String uri, String token) throws IOException {
         try (Socket socket = new Socket("127.0.0.1", port)) {
             socket.setSoTimeout(3000);
             socket
                 .getOutputStream()
-                .write(("GET " + uri + " HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\nConnection: close\r\n\r\n")
+                .write(("GET "
+                        + uri
+                        + " HTTP/1.1\r\nHost: 127.0.0.1:"
+                        + port
+                        + "\r\nAuthorization: Bearer "
+                        + token
+                        + "\r\nConnection: close\r\n\r\n")
                     .getBytes(StandardCharsets.ISO_8859_1)
                 );
             socket.getOutputStream().flush();
@@ -993,28 +977,30 @@ class SignalingServerTest {
     }
 
     @Test
-    void testDownloadEventPushesRelativeUrlAndDownloadsOnce() throws Exception {
-        DownloadRegistry registry = new DownloadRegistry();
-        SignalingServer server = newTestServer(new RecordingDelegate(), registry);
+    void testDownloadEventPushesRelativeUrlAndStreamsFileWithBearer() throws Exception {
+        SignalingServer server = newTestServer(new RecordingDelegate());
         server.setPassword("pass123");
         server.start("127.0.0.1", 0, "pass123");
         EmbeddedChannel ws = null;
         try {
-            ws = authenticatedWebSocket(server);
+            AuthSession session = authenticatedSession(server);
+            ws = session.channel();
+            String token = session.token();
             Path file = tempDir.resolve("2026-12-16_12.34.56.png");
             byte[] png = new byte[] {(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 1, 2, 3, (byte) 0xff};
             Files.write(file, png);
 
-            JsonObject event = publishAndReadDownloadEvent(server, registry, ws, file);
+            JsonObject event = publishAndReadDownloadEvent(server, ws, file);
             Assertions.assertEquals("screenshot", event.get("type").getAsString());
             Assertions.assertEquals("vistrel-2026-12-16_12.34.56.png", event.get("name").getAsString());
             String url = event.get("url").getAsString();
+            String expectedPrefix = DownloadHttpEndpoint.PATH_PREFIX;
             Assertions.assertTrue(
-                    url.startsWith(DownloadTicketGate.PATH_PREFIX) && url.length() > DownloadTicketGate.PATH_PREFIX.length(),
-                    "URL 必须是带 token 的同源相对路径: " + url
+                    url.startsWith(expectedPrefix) && url.length() > expectedPrefix.length(),
+                    "URL 必须是同源相对截图路径: " + url
             );
 
-            byte[] raw = rawHttpGet(server.boundPort(), url);
+            byte[] raw = rawHttpGet(server.boundPort(), url, token);
             int end = headerEnd(raw);
             Assertions.assertTrue(end > 0, "响应必须包含完整 HTTP 头部");
             String head = new String(raw, 0, end, StandardCharsets.ISO_8859_1);
@@ -1022,8 +1008,8 @@ class SignalingServerTest {
             Assertions.assertTrue(hasHeader(head, "Content-Type: image/png"), "PNG 类型头缺失: " + head);
             Assertions.assertTrue(hasHeader(head, "Content-Length: " + png.length), "长度头缺失: " + head);
             Assertions.assertTrue(
-                    hasHeader(head, "Content-Disposition: attachment; filename=\"vistrel-2026-12-16_12.34.56.png\""),
-                    "附件名必须带 vistrel- 前缀: " + head
+                    hasHeader(head, "Content-Disposition: attachment; filename=\"2026-12-16_12.34.56.png\""),
+                    "附件名必须来自文件名: " + head
             );
             Assertions.assertTrue(hasHeader(head, "Cache-Control: no-store"), "禁止缓存头缺失: " + head);
             Assertions.assertTrue(hasHeader(head, "X-Content-Type-Options: nosniff"), "nosniff 头缺失: " + head);
@@ -1031,9 +1017,13 @@ class SignalingServerTest {
             byte[] body = Arrays.copyOfRange(raw, end + 4, raw.length);
             Assertions.assertArrayEquals(png, body, "响应体必须与文件字节一致");
 
-            byte[] second = rawHttpGet(server.boundPort(), url);
-            String secondHead = new String(second, StandardCharsets.ISO_8859_1);
-            Assertions.assertTrue(secondHead.startsWith("HTTP/1.1 404"), "一次性链接二次 GET 必须 404: " + secondHead);
+            String noAuth = httpGet(server, url);
+            Assertions.assertTrue(noAuth.startsWith("HTTP/1.1 401"), "缺少 Bearer 令牌必须 401: " + noAuth);
+            String wrongAuth =
+                    httpRaw(server, "GET "
+                    + url
+                    + " HTTP/1.1\r\nHost: embedded\r\nAuthorization: Bearer wrong\r\n\r\n");
+            Assertions.assertTrue(wrongAuth.startsWith("HTTP/1.1 401"), "错误 Bearer 令牌必须 401: " + wrongAuth);
         } finally {
             if (ws != null) {
                 ws.finishAndReleaseAll();
@@ -1042,104 +1032,91 @@ class SignalingServerTest {
         }
     }
 
-    @Test
-    void testDownloadServesRegisteredContentType() throws Exception {
-        DownloadRegistry registry = new DownloadRegistry();
-        SignalingServer server = newTestServer(new RecordingDelegate(), registry);
-        server.setPassword("pass123");
-        EmbeddedChannel ws = authenticatedWebSocket(server);
-        Path file = tempDir.resolve("archive.zip");
-        Files.write(file, new byte[] {1, 2, 3});
-
-        DownloadTicketIssuer.Ticket ticket = registry.issue(file, "vistrel-archive.zip", "application/zip");
-        Assertions.assertNotNull(ticket, "活跃会话应能签发下载链接");
-        String response = httpGet(server, ticket.url());
-        Assertions.assertTrue(response.startsWith("HTTP/1.1 200 OK"), "正常下载应 200: " + response);
-        Assertions.assertTrue(
-                hasHeader(response, "Content-Type: application/zip"),
-                "Content-Type 必须来自注册条目: " + response
+    private static String bearerGet(SignalingServer server, String uri, String token) {
+        return httpRaw(
+                server,
+                "GET " + uri + " HTTP/1.1\r\nHost: embedded\r\nAuthorization: Bearer " + token + "\r\n\r\n"
         );
-        ws.finishAndReleaseAll();
     }
 
     @Test
-    void testDownloadRejectsInvalidMissingDeletedAndInactiveCases() throws Exception {
-        DownloadRegistry registry = new DownloadRegistry();
-        SignalingServer server = newTestServer(new RecordingDelegate(), registry);
+    void testDownloadRevokedOnPasswordChange() throws Exception {
+        SignalingServer server = newTestServer(new RecordingDelegate());
         server.setPassword("pass123");
-        // 无活跃会话
-        String malformed = httpGet(server, DownloadTicketGate.PATH_PREFIX + "not-a-token");
-        Assertions.assertTrue(malformed.startsWith("HTTP/1.1 404"), "畸形 token 必须 404: " + malformed);
-        String unknown = httpGet(server, DownloadTicketGate.PATH_PREFIX + "A".repeat(22));
-        Assertions.assertTrue(unknown.startsWith("HTTP/1.1 404"), "未知 token 必须 404: " + unknown);
-
-        EmbeddedChannel ws = authenticatedWebSocket(server);
-        Path file = tempDir.resolve("shot.png");
-        Files.write(file, new byte[] {1, 2, 3});
-        JsonObject event = publishAndReadDownloadEvent(server, registry, ws, file);
-        String url = event.get("url").getAsString();
-        // 文件已删除
-        Files.delete(file);
-        String deleted = httpGet(server, url);
-        Assertions.assertTrue(deleted.startsWith("HTTP/1.1 404"), "文件已被移除必须 404: " + deleted);
-        // 会话关闭后旧 token 失效
-        Files.write(file, new byte[] {4, 5, 6});
-        JsonObject secondEvent = publishAndReadDownloadEvent(server, registry, ws, file);
-        String secondUrl = secondEvent.get("url").getAsString();
-        ws.finishAndReleaseAll();
-        String afterClose = httpGet(server, secondUrl);
-        Assertions.assertTrue(afterClose.startsWith("HTTP/1.1 404"), "会话关闭后旧 token 必须 404: " + afterClose);
+        AuthSession session = authenticatedSession(server);
+        try {
+            Path file = tempDir.resolve("shot.png");
+            Files.write(file, new byte[] {1, 2, 3});
+            String url = publishAndReadDownloadEvent(server, session.channel(), file).get("url").getAsString();
+            Assertions.assertTrue(bearerGet(server, url, session.token()).startsWith("HTTP/1.1 200 OK"), "有效令牌应能下载");
+            server.setPassword("changed");
+            String after = bearerGet(server, url, session.token());
+            Assertions.assertTrue(after.startsWith("HTTP/1.1 401"), "改密后旧令牌必须 401: " + after);
+        } finally {
+            session.channel().finishAndReleaseAll();
+        }
     }
 
     @Test
-    void testDownloadInvalidatedWhenPreemptedByNewOffer() throws Exception {
-        DownloadRegistry registry = new DownloadRegistry();
-        SignalingServer server = newTestServer(new RecordingDelegate(), registry);
+    void testDownloadRevokedOnCloseAndPreemption() throws Exception {
+        SignalingServer server = newTestServer(new RecordingDelegate());
         server.setPassword("pass123");
-
-        EmbeddedChannel first = authenticatedWebSocket(server);
+        AuthSession first = authenticatedSession(server);
         Path file = tempDir.resolve("preempt.png");
         Files.write(file, new byte[] {9, 8, 7});
-        JsonObject event = publishAndReadDownloadEvent(server, registry, first, file);
-        String url = event.get("url").getAsString();
+        String url = publishAndReadDownloadEvent(server, first.channel(), file).get("url").getAsString();
 
-        EmbeddedChannel second = authenticatedWebSocket(server);
-        String afterPreempt = httpGet(server, url);
-        Assertions.assertTrue(afterPreempt.startsWith("HTTP/1.1 404"), "被新 offer 抢占后旧 token 必须 404: " + afterPreempt);
-        first.finishAndReleaseAll();
-        second.finishAndReleaseAll();
+        AuthSession second = authenticatedSession(server);
+        try {
+            String afterPreempt = bearerGet(server, url, first.token());
+            Assertions.assertTrue(afterPreempt.startsWith("HTTP/1.1 401"), "被新 offer 抢占后旧令牌必须 401: " + afterPreempt);
+            Assertions.assertTrue(bearerGet(server, url, second.token()).startsWith("HTTP/1.1 200 OK"), "新会话令牌应能下载");
+        } finally {
+            first.channel().finishAndReleaseAll();
+            second.channel().finishAndReleaseAll();
+        }
+        String afterClose = bearerGet(server, url, second.token());
+        Assertions.assertTrue(afterClose.startsWith("HTTP/1.1 401"), "会话关闭后令牌必须 401: " + afterClose);
     }
 
     @Test
-    void testDownloadHeadersNotInjectedByFileName() throws Exception {
-        DownloadRegistry registry = new DownloadRegistry();
-        SignalingServer server = newTestServer(new RecordingDelegate(), registry);
+    void testDownloadRejectsMissingAndUnsafeNames() throws Exception {
+        SignalingServer server = newTestServer(new RecordingDelegate());
         server.setPassword("pass123");
-        EmbeddedChannel ws = authenticatedWebSocket(server);
-        Path file = tempDir.resolve("bad\"\r\nX-Injected: 1.png");
-        Files.write(file, new byte[] {1, 2, 3});
-
-        DownloadTicketIssuer.Ticket ticket = registry.issue(file, "vistrel-bad\"\r\nX-Injected: 1.png", "image/png");
-        Assertions.assertNotNull(ticket, "活跃会话应能签发下载链接");
-        String response = httpGet(server, ticket.url());
-        int end = response.indexOf("\r\n\r\n");
-        Assertions.assertTrue(response.startsWith("HTTP/1.1 200 OK"), "正常下载应 200: " + response);
-        Assertions.assertTrue(end > 0);
-        String headerBlock = response.substring(0, end);
-        String[] lines = headerBlock.split("\r\n");
-        Assertions.assertEquals(7, lines.length, "文件名中的换行不得产生额外响应头: " + headerBlock);
-        for (String line : lines) {
-            Assertions.assertFalse(line.startsWith("X-Injected"), "响应头不得被文件名注入: " + headerBlock);
+        AuthSession session = authenticatedSession(server);
+        try {
+            String token = session.token();
+            String prefix = DownloadHttpEndpoint.PATH_PREFIX;
+            Assertions.assertTrue(httpGet(server, prefix + "shot.png").startsWith("HTTP/1.1 401"), "缺少 Bearer 令牌必须 401");
+            Assertions.assertTrue(
+                    bearerGet(server, prefix + "missing.png", token).startsWith("HTTP/1.1 404"),
+                    "不存在的文件必须 404"
+            );
+            Assertions.assertTrue(
+                    bearerGet(server, prefix + "%ZZ.png", token).startsWith("HTTP/1.1 404"),
+                    "非法百分号编码必须 404"
+            );
+            Assertions.assertTrue(
+                    bearerGet(server, prefix + "%2e%2e%2fsecret.png", token).startsWith("HTTP/1.1 404"),
+                    "路径穿越必须 404"
+            );
+            Files.write(tempDir.resolve("archive.zip"), new byte[] {1, 2, 3});
+            String zip = bearerGet(server, prefix + "archive.zip", token);
+            Assertions.assertTrue(zip.startsWith("HTTP/1.1 200 OK"), "通用端点应支持其他文件类型: " + zip);
+            Assertions.assertTrue(
+                    hasHeader(zip, "Content-Type: application/octet-stream"),
+                    "未知扩展名应回落 octet-stream: " + zip
+            );
+            String injected = bearerGet(server, prefix + "bad%22%0d%0aX-Injected%3a%201.png", token);
+            Assertions.assertTrue(injected.startsWith("HTTP/1.1 404"), "含控制字符的文件名必须 404: " + injected);
+            Assertions.assertFalse(injected.contains("X-Injected"), "响应头不得被文件名注入: " + injected);
+        } finally {
+            session.channel().finishAndReleaseAll();
         }
-        Assertions.assertTrue(
-                hasHeader(headerBlock, "Content-Disposition: attachment; filename=\"vistrel-badX-Injected: 1.png\""),
-                "引号与控制字符必须被过滤: " + headerBlock
-        );
-        ws.finishAndReleaseAll();
     }
 
     /**
-     * 自定义路由服务：无下载票据、无会话监听器，仅装配被测路由表
+     * 自定义路由服务：无截图路由、无会话监听器，仅装配被测路由表
      */
     private static SignalingServer newRouteServer(List<HttpRoute> routes) {
         return new SignalingServer(

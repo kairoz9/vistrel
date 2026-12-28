@@ -75,15 +75,19 @@ function backendLabel(backend) {
 /**
  * 下载文件：fetch 一次性链接并以指定文件名保存
  *
- * @param {string} url 同源一次性下载路径
+ * @param {string} url 同源受保护下载路径
  * @param {string} name 下载文件名
+ * @param {string|null} token 会话访问令牌
  * @param {{fetchImpl?: typeof fetch, saveBlob?: (blob: Blob, filename: string) => void}} [deps]
  * @returns {Promise<boolean>} 成功为 true；HTTP 失败、网络异常或读取失败为 false
  */
-export async function downloadFile(url, name, deps) {
+export async function downloadFile(url, name, token, deps) {
     const { fetchImpl = fetch, saveBlob = downloadBlob } = deps || {};
     try {
-        const response = await fetchImpl(url, { cache: "no-store" });
+        const response = await fetchImpl(url, {
+            cache: "no-store",
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
         if (!response.ok) return false;
         const blob = await response.blob();
         saveBlob(blob, name);
@@ -975,7 +979,7 @@ export class UIManager {
      *
      * @param {string} title 通知卡片标题
      * @param {string} name 下载文件名
-     * @param {string} url 同源一次性下载路径
+     * @param {string} url 同源受保护下载路径
      */
     showDownloadNotice(title, name, url) {
         notice({
@@ -987,9 +991,9 @@ export class UIManager {
                     label: "下载",
                     onClick: async () => {
                         dismiss();
-                        const ok = await downloadFile(url, name);
+                        const ok = await downloadFile(url, name, this.currentAuthToken());
                         if (!ok) {
-                            this.showToast("下载失败：链接已失效或文件已被移除");
+                            this.showToast("下载失败：认证失效或文件已被移除");
                         }
                     },
                 },

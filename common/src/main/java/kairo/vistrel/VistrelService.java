@@ -19,8 +19,6 @@ import kairo.vistrel.streaming.EncoderCaps;
 import kairo.vistrel.streaming.EncoderChannel;
 import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.DownloadHttpEndpoint;
-import kairo.vistrel.streaming.DownloadRegistry;
-import kairo.vistrel.streaming.DownloadTicketIssuer;
 import kairo.vistrel.streaming.OpenH264HttpEndpoint;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.SessionServerFactory;
@@ -28,6 +26,8 @@ import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.signaling.AccessTokens;
 import kairo.vistrel.util.Addresses;
 import java.net.URI;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -126,25 +126,18 @@ public final class VistrelService {
      * 标准启动入口：以全局配置视图 ({@code VistrelConfig::current}) 与默认 Native 实例启动
      */
     public static synchronized void start() {
-        DownloadRegistry downloads = new DownloadRegistry();
-        // 组合根装配功能扩展：一次性下载路由与会话生命周期绑定共享同一注册表
-        DownloadHttpEndpoint downloadEndpoint = new DownloadHttpEndpoint(downloads);
         // 会话访问令牌在信令服务与受保护 HTTP 端点之间共享同一实例
         AccessTokens accessTokens = new AccessTokens();
+        DownloadHttpEndpoint downloadEndpoint =
+                new DownloadHttpEndpoint(accessTokens, List.of(VistrelService::screenshotsDirectory));
         OpenH264HttpEndpoint openH264Endpoint = new OpenH264HttpEndpoint(accessTokens);
         List<HttpRoute> httpRoutes = new ArrayList<>();
         httpRoutes.add(downloadEndpoint.route());
         httpRoutes.addAll(openH264Endpoint.routes());
         NativeEncoderChannel dataPlane = new NativeEncoderChannel();
         SessionServerFactory serverFactory =
-                (profile, textInput) -> new NativeSessionServer(
-                        profile,
-                        textInput,
-                        httpRoutes,
-                        List.of(downloadEndpoint),
-                        accessTokens
-        );
-        start(VistrelConfig::current, serverFactory, dataPlane, dataPlane, downloads);
+                (profile, textInput) -> new NativeSessionServer(profile, textInput, httpRoutes, List.of(), accessTokens);
+        start(VistrelConfig::current, serverFactory, dataPlane, dataPlane);
     }
 
     /**
@@ -161,25 +154,6 @@ public final class VistrelService {
             EncoderChannel encoder,
             InputEventSource inputEvents
     ) {
-        start(config, serverFactory, encoder, inputEvents, new DownloadRegistry());
-    }
-
-    /**
-     * 依赖注入启动入口：额外注入一次性下载票据签发端口
-     *
-     * @param config        配置视图
-     * @param serverFactory 控制面服务工厂；每次启动调用一次以端口装配新实例
-     * @param encoder       数据面编码通道实现
-     * @param inputEvents   输入事件源实现
-     * @param downloads     与信令服务共享的注册表实例
-     */
-    public static synchronized void start(
-            Supplier<VistrelConfig> config,
-            SessionServerFactory serverFactory,
-            EncoderChannel encoder,
-            InputEventSource inputEvents,
-            DownloadTicketIssuer downloads
-    ) {
         if (running) {
             Constants.LOG.warn("VistrelService 已处于运行状态，忽略重复启动请求");
             return;
@@ -188,9 +162,8 @@ public final class VistrelService {
         Objects.requireNonNull(serverFactory, "SessionServerFactory 不能为空");
         Objects.requireNonNull(encoder, "EncoderChannel 不能为空");
         Objects.requireNonNull(inputEvents, "InputEventSource 不能为空");
-        Objects.requireNonNull(downloads, "下载票据签发端口不能为空");
 
-        activeContext = new ServiceContext(config, serverFactory, null, encoder, inputEvents, downloads);
+        activeContext = new ServiceContext(config, serverFactory, null, encoder, inputEvents);
         joinNoticeSent = false;
 
         try {
@@ -234,7 +207,7 @@ public final class VistrelService {
                     serverFactory.create(profileCoordinator, injector::enqueueText),
                     "SessionServerFactory 返回 null"
             );
-            activeContext = new ServiceContext(config, serverFactory, server, encoder, inputEvents, downloads);
+            activeContext = new ServiceContext(config, serverFactory, server, encoder, inputEvents);
             activeProfileCoordinator = profileCoordinator;
             profileCoordinator.start();
             server.setPassword(cfg.password());
@@ -474,7 +447,7 @@ public final class VistrelService {
             return;
         }
         if (ctx != null) {
-            start(ctx.config(), ctx.serverFactory(), ctx.encoder(), ctx.inputEvents(), ctx.downloads());
+            start(ctx.config(), ctx.serverFactory(), ctx.encoder(), ctx.inputEvents());
         } else {
             start();
         }
@@ -639,11 +612,21 @@ public final class VistrelService {
         if (context == null) {
             return;
         }
-        DownloadTicketIssuer.Ticket ticket = context.downloads().issue(file, downloadName, "image/png");
-        if (ticket == null) {
+        Path fileName = file.getFileName();
+        if (fileName == null) {
             return;
         }
-        context.server().pushEvent(ClientEvent.Screenshot.of(downloadName, ticket.url()));
+        String url = DownloadHttpEndpoint.PATH_PREFIX
+                + URLEncoder.encode(fileName.toString(), StandardCharsets.UTF_8);
+        context.server().pushEvent(ClientEvent.Screenshot.of(downloadName, url));
+    }
+
+    private static Path screenshotsDirectory() {
+        Minecraft minecraft = Minecraft.getInstance();
+        if (minecraft == null || minecraft.gameDirectory == null) {
+            return null;
+        }
+        return minecraft.gameDirectory.toPath().toAbsolutePath().normalize().resolve("screenshots");
     }
 
     /**
@@ -723,8 +706,7 @@ public final class VistrelService {
             SessionServerFactory serverFactory,
             SessionServer server,
             EncoderChannel encoder,
-            InputEventSource inputEvents,
-            DownloadTicketIssuer downloads
+            InputEventSource inputEvents
     ) {}
 
     /**

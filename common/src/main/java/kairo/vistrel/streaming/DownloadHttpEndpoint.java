@@ -1,55 +1,102 @@
 package kairo.vistrel.streaming;
 
 import io.netty.handler.codec.http.HttpResponseStatus;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
 import java.util.Objects;
+import java.util.function.Supplier;
+import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
-import kairo.vistrel.streaming.signaling.SignalingServer;
+import kairo.vistrel.streaming.http.HttpWire;
+import kairo.vistrel.streaming.signaling.AccessTokens;
 
 /**
- * 一次性下载票据闸门的 HTTP 路由与会话生命周期绑定
+ * 受会话访问令牌保护的通用下载端点：按文件名在一组受控根目录内定位并返回
  *
- * <p>路由实体只做 token 消费与响应构造，文件存在性、零拷贝写出与响应头过滤由信令服务承担；
- * 会话生命周期回调把活跃连接身份同步给闸门，使 token 只在当前活跃会话内可消费。
+ * <p>路径形如 {@code /api/downloads/<URL 编码的文件名>}；客户端只能给出文件名，
+ * 目录由注册期固定，配合文件名白名单与目录归属校验防止任意文件读取。
+ * 鉴权与 {@link OpenH264HttpEndpoint} 共用 {@link AccessTokens}。
  */
-public final class DownloadHttpEndpoint implements SignalingServer.SignalingSessionListener {
-    private final DownloadTicketGate gate;
+public final class DownloadHttpEndpoint {
+    /**
+     * 下载路由前缀
+     */
+    public static final String PATH_PREFIX = "/api/downloads/";
+    private final AccessTokens tokens;
+    private final List<Supplier<Path>> directories;
 
     /**
-     * @param gate 一次性下载票据闸门，不得为 {@code null}
+     * @param tokens      与信令服务共享的会话访问令牌登记表，不得为 {@code null}
+     * @param directories 受控根目录供应者列表，不得为空；无可用目录时供应者返回 {@code null}
+     * @throws IllegalArgumentException 目录列表为空时抛出
      */
-    public DownloadHttpEndpoint(DownloadTicketGate gate) {
-        this.gate = Objects.requireNonNull(gate, "gate");
+    public DownloadHttpEndpoint(AccessTokens tokens, List<Supplier<Path>> directories) {
+        this.tokens = Objects.requireNonNull(tokens, "tokens");
+        Objects.requireNonNull(directories, "directories");
+        if (directories.isEmpty()) {
+            throw new IllegalArgumentException("下载根目录列表不能为空");
+        }
+        this.directories = List.copyOf(directories);
     }
 
     /**
-     * 一次性下载 GET 路由：前缀为 {@link DownloadTicketGate#PATH_PREFIX}
+     * 下载路由定义：Bearer 鉴权的 GET 前缀路由
      *
      * @return 路由定义
      */
     public HttpRoute route() {
-        return HttpRoute.getPrefix(DownloadTicketGate.PATH_PREFIX, request -> {
-            String token = request.path().substring(DownloadTicketGate.PATH_PREFIX.length());
-            DownloadTicketGate.Entry entry = gate.claim(token, request.activeSession());
-            if (entry == null) {
-                return new HttpResponse.Error(HttpResponseStatus.NOT_FOUND);
+        return HttpRoute.getPrefix(PATH_PREFIX, this::handle);
+    }
+
+    private HttpResponse handle(HttpRequest request) {
+        if (!tokens.isValidBearer(request.header("authorization"))) {
+            return new HttpResponse.Error(HttpResponseStatus.UNAUTHORIZED);
+        }
+        String name;
+        try {
+            name = URLDecoder.decode(request.path().substring(PATH_PREFIX.length()), StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            return new HttpResponse.Error(HttpResponseStatus.NOT_FOUND);
+        }
+        if (!isSafeFileName(name)) {
+            return new HttpResponse.Error(HttpResponseStatus.NOT_FOUND);
+        }
+        Path file = resolve(name);
+        if (file == null) {
+            return new HttpResponse.Error(HttpResponseStatus.NOT_FOUND);
+        }
+        return new HttpResponse.File(file, name, HttpWire.contentTypeForPath(name));
+    }
+
+    private Path resolve(String name) {
+        for (Supplier<Path> supplier : directories) {
+            Path dir = supplier.get();
+            if (dir == null) {
+                continue;
             }
-            return new HttpResponse.File(entry.path(), entry.downloadName(), entry.contentType());
-        });
+            Path root = dir.toAbsolutePath().normalize();
+            Path file = root.resolve(name).toAbsolutePath().normalize();
+            if (Objects.equals(root, file.getParent()) && Files.isRegularFile(file)) {
+                return file;
+            }
+        }
+        return null;
     }
 
-    @Override
-    public void onSessionActivated(Object owner) {
-        gate.activateSession(owner);
-    }
-
-    @Override
-    public void onSessionClosed(Object owner) {
-        gate.closeSession(owner);
-    }
-
-    @Override
-    public void onSessionsCleared() {
-        gate.clear();
+    private static boolean isSafeFileName(String name) {
+        if (name.isEmpty() || name.length() > 255 || name.contains("..")) {
+            return false;
+        }
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c < 0x20 || c == 0x7f || c == '"' || c == '\\' || c == '/') {
+                return false;
+            }
+        }
+        return true;
     }
 }

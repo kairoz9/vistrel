@@ -399,7 +399,7 @@ export class StreamingSession {
                 if (
                     typeof msg.name === "string" &&
                     typeof msg.url === "string" &&
-                    msg.url.startsWith("/api/download/")
+                    msg.url.startsWith("/api/downloads/")
                 ) {
                     this.emit(SESSION_EVENTS.ACTION, { type: "screenshot", name: msg.name, url: msg.url });
                 }

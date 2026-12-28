@@ -53,7 +53,7 @@ public final class SignalingServer {
         /**
          * 新连接成为活跃会话（首次认证通过或同连接重协商）
          *
-         * @param owner 不透明会话身份，与 {@link kairo.vistrel.streaming.DownloadTicketGate} 的 owner 口径一致
+         * @param owner 不透明会话身份，与 {@link AccessTokens} 的 owner 口径一致
          */
         void onSessionActivated(Object owner);
 

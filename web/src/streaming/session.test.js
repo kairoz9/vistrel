@@ -462,14 +462,14 @@ describe("信令下行分流", () => {
             JSON.stringify({
                 type: "screenshot",
                 name: "vistrel-2026-12-16_12.34.56.png",
-                url: "/api/download/abc",
+                url: "/api/downloads/abc",
             }),
         );
         expect(actions).toEqual([
             { type: "cursor", visible: true, x: 5, y: 6 },
             { type: "open-url", url: "https://example.com" },
             { type: "clipboard", text: "text" },
-            { type: "screenshot", name: "vistrel-2026-12-16_12.34.56.png", url: "/api/download/abc" },
+            { type: "screenshot", name: "vistrel-2026-12-16_12.34.56.png", url: "/api/downloads/abc" },
         ]);
     });
 
@@ -478,9 +478,9 @@ describe("信令下行分流", () => {
         const actions = [];
         session.on("action", (action) => actions.push(action));
         const badMessages = [
-            { type: "screenshot", name: 42, url: "/api/download/abc" },
+            { type: "screenshot", name: 42, url: "/api/downloads/abc" },
             { type: "screenshot", name: "vistrel-a.png", url: 42 },
-            { type: "screenshot", name: "vistrel-a.png", url: "https://evil.example/api/download/abc" },
+            { type: "screenshot", name: "vistrel-a.png", url: "https://evil.example/api/downloads/abc" },
             { type: "screenshot", name: "vistrel-a.png", url: "/other/abc" },
             { type: "screenshot", name: "vistrel-a.png" },
         ];

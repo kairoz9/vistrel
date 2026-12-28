@@ -77,16 +77,25 @@ describe("downloadFile", () => {
         const blob = { size: 3 };
         const fetchImpl = vi.fn(async () => ({ ok: true, blob: async () => blob }));
         const saveBlob = vi.fn();
-        const ok = await downloadFile("/api/download/abc", "vistrel-shot.png", { fetchImpl, saveBlob });
+        const ok = await downloadFile("/api/downloads/abc.png", "vistrel-shot.png", "tok-1", {
+            fetchImpl,
+            saveBlob,
+        });
         expect(ok).toBe(true);
-        expect(fetchImpl).toHaveBeenCalledWith("/api/download/abc", { cache: "no-store" });
+        expect(fetchImpl).toHaveBeenCalledWith("/api/downloads/abc.png", {
+            cache: "no-store",
+            headers: { Authorization: "Bearer tok-1" },
+        });
         expect(saveBlob).toHaveBeenCalledWith(blob, "vistrel-shot.png");
     });
 
     it("失败：非 2xx 不保存并返回 false", async () => {
         const fetchImpl = vi.fn(async () => ({ ok: false, status: 404, blob: async () => ({}) }));
         const saveBlob = vi.fn();
-        const ok = await downloadFile("/api/download/used", "vistrel-shot.png", { fetchImpl, saveBlob });
+        const ok = await downloadFile("/api/downloads/used.png", "vistrel-shot.png", "tok-1", {
+            fetchImpl,
+            saveBlob,
+        });
         expect(ok).toBe(false);
         expect(saveBlob).not.toHaveBeenCalled();
     });
@@ -97,7 +106,7 @@ describe("downloadFile", () => {
             throw new Error("network down");
         });
         expect(
-            await downloadFile("/api/download/x", "vistrel-shot.png", {
+            await downloadFile("/api/downloads/x.png", "vistrel-shot.png", "tok-1", {
                 fetchImpl: rejectedFetch,
                 saveBlob,
             }),
@@ -109,7 +118,7 @@ describe("downloadFile", () => {
             },
         }));
         expect(
-            await downloadFile("/api/download/x", "vistrel-shot.png", {
+            await downloadFile("/api/downloads/x.png", "vistrel-shot.png", "tok-1", {
                 fetchImpl: brokenBody,
                 saveBlob,
             }),
