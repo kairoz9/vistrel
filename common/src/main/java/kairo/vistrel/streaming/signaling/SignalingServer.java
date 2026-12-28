@@ -1,26 +1,16 @@
 package kairo.vistrel.streaming.signaling;
 
 import com.google.gson.Gson;
-import io.netty.bootstrap.ServerBootstrap;
-import io.netty.channel.*;
-import io.netty.channel.nio.NioEventLoopGroup;
-import io.netty.channel.socket.SocketChannel;
-import io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.handler.codec.http.websocketx.CloseWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
 import io.netty.util.AttributeKey;
-import java.io.IOException;
-import java.net.InetAddress;
-import java.net.InetSocketAddress;
-import java.net.UnknownHostException;
 import java.util.List;
 import java.util.Objects;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
-import java.util.function.Function;
 import kairo.vistrel.Constants;
 import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.NativeResult;
@@ -30,7 +20,7 @@ import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.http.endpoints.AccessTokens;
 
 /**
- * 基于 Minecraft 原生 Netty 构建的轻量嵌入式 HTTP 与 WebSocket 信令服务
+ * 信令会话协调：活跃会话抢占、生命周期监听与显示几何推送
  */
 public final class SignalingServer {
     /**
@@ -64,8 +54,6 @@ public final class SignalingServer {
     private static final AttributeKey<String> SESSION_ID = AttributeKey.valueOf(SignalingServer.class, "sessionId");
     // 单条输入文本的传输上限：与正向剪贴板转发的 8192 对称，容纳反向粘贴
     private static final int MAX_TEXT_INPUT_LENGTH = 8192;
-    // 粗粒度资源闸：只限制单实例同时存在的 TCP 连接数
-    private static final int MAX_CONNECTIONS = 64;
     // 显示几何推送去重键的未下发值
     private static final long GEOMETRY_UNSENT = -1L;
     // 信令委托
@@ -79,146 +67,47 @@ public final class SignalingServer {
     // 文本输入通道是否开放：关入口即关闭，不放行僵尸连接的迟到文本
     private volatile boolean textInputOpen = true;
     private final AtomicReference<Channel> activeChannel = new AtomicReference<>(null);
-    // 单连接 pipeline 工厂：构造期固定，每条连接新建一次
-    private final Function<SignalingServer, ChannelHandler[]> pipelineFactory;
     // 活跃会话生命周期监听器：构造期固定，回调在事件循环上按序执行
     private final List<SignalingSessionListener> sessionListeners;
-    private final AtomicInteger connectionCount = new AtomicInteger();
-    private EventLoopGroup bossGroup;
-    private EventLoopGroup workerGroup;
-    private Channel serverChannel;
-    private volatile boolean running = false;
-    private volatile boolean accepting = false;
 
     /**
      * @param delegate         信令委托
      * @param profile          档位协调端口：offer 规划 / Answer 落账 / 偏好同步 / 关闭复位经它直达
      * @param textInput        浏览器文本输入出口，非 {@code null}
      * @param sessionListeners 活跃会话生命周期监听器，非 {@code null} 列表
-     * @param pipelineFactory  单连接 pipeline 工厂，接收本服务以构造 handler
      */
     public SignalingServer(
             SignalingDelegate delegate,
             ProfileCoordinatorPort profile,
             Consumer<String> textInput,
-            List<SignalingSessionListener> sessionListeners,
-            Function<SignalingServer, ChannelHandler[]> pipelineFactory
+            List<SignalingSessionListener> sessionListeners
     ) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.profile = Objects.requireNonNull(profile, "profile");
         this.textInput = Objects.requireNonNull(textInput, "textInput");
         this.sessionListeners = List.copyOf(Objects.requireNonNull(sessionListeners, "sessionListeners"));
-        this.pipelineFactory = Objects.requireNonNull(pipelineFactory, "pipelineFactory");
         // 显示几何变化唤醒推给浏览器（Answer 已带初值，等值不重发）
         profile.addListener(this::onSessionStateChanged);
     }
 
     /**
-     * 启动信令与静态页面服务（幂等：已运行时直接返回）
-     *
-     * @param bindAddress 绑定地址（主机名或 IP 字面量）；解析不出或归属不为本机时
-     *                    直接报错，不静默回退
-     * @param port        监听端口
-     * @throws java.io.IOException bindAddress 无法解析时抛出；端口绑定等其余启动异常在
-     *                            实现内部记日志吞掉，调用方须以 {@link #isRunning()} 判定成败
-     */
-    public synchronized void start(String bindAddress, int port) throws Exception {
-        if (running) {
-            return;
-        }
-        textInputOpen = true;
-        // 主机名走本机 DNS 解析：解析不出或解析出的地址不归属本机时由 bind 直接报错，不静默回退
-        InetAddress bindTo;
-        try {
-            bindTo = InetAddress.getByName(bindAddress);
-        } catch (UnknownHostException e) {
-            throw new IOException("配置项 bindAddress 无法解析: " + bindAddress, e);
-        }
-        bossGroup = new NioEventLoopGroup(1);
-        // 同步 SDP 协商占住一个 worker，留出余量处理其它连接
-        workerGroup = new NioEventLoopGroup(4);
-        ServerBootstrap b = new ServerBootstrap();
-        b
-            .group(bossGroup, workerGroup)
-            .channel(NioServerSocketChannel.class)
-            .childOption(ChannelOption.TCP_NODELAY, true)
-            .childOption(ChannelOption.SO_KEEPALIVE, true)
-            .childHandler(new ChannelInitializer<SocketChannel>() {
-                @Override
-                protected void initChannel(SocketChannel ch) {
-                    ch.pipeline().addLast(SignalingServer.this.newChannelHandler());
-                }
-            });
-
-        serverChannel = b.bind(new InetSocketAddress(bindTo, port)).sync().channel();
-        running = true;
-        accepting = true;
-    }
-
-    /**
-     * 实际监听端口：传入 0 时由系统分配空闲端口，调用方靠此取回真实端口
-     *
-     * @return 实际监听端口；服务未启动（无监听通道）时返回 {@code -1}
-     */
-    public int boundPort() {
-        Channel channel = serverChannel;
-        return channel != null ? ((InetSocketAddress) channel.localAddress()).getPort() : -1;
-    }
-
-    /**
-     * 停止接客：关监听端口与当前连接并通知监听器清理会话态，引擎与 Netty 线程组保持存活供
-     * {@link #stop()} 收尾；幂等
+     * 关闭接客窗口：停止文本输入并通知监听器清理会话态；幂等
      */
     public synchronized void stopAccepting() {
         textInputOpen = false;
         notifyListeners("onSessionsCleared", SignalingSessionListener::onSessionsCleared);
-        if (!accepting) {
-            return;
-        }
-        accepting = false;
+    }
 
+    /**
+     * 向活跃 WebSocket 发送优雅关闭帧并释放活跃会话引用；由传输宿主在断连前调用
+     */
+    public void closeActiveSession() {
         Channel cur = activeChannel.getAndSet(null);
         if (cur != null && cur.isActive()) {
             cur.writeAndFlush(new CloseWebSocketFrame(1001, "Server shutting down")).addListener(
                     ChannelFutureListener.CLOSE
             );
         }
-
-        if (serverChannel != null) {
-            // 有界等待端口释放：紧随的重启才能确定性 bind 成功
-            serverChannel.close().awaitUninterruptibly(1, TimeUnit.SECONDS);
-            serverChannel = null;
-        }
-    }
-
-    /**
-     * 完整停机：先按 {@link #stopAccepting()} 关闭监听端口与活跃连接，
-     * 再依序关闭 boss / worker 线程组（各自有界等待退出）；未运行时直接返回，幂等
-     */
-    public synchronized void stop() {
-        if (!running) {
-            return;
-        }
-        stopAccepting();
-        running = false;
-
-        if (bossGroup != null) {
-            shutdownGroup(bossGroup);
-            bossGroup = null;
-        }
-        if (workerGroup != null) {
-            shutdownGroup(workerGroup);
-            workerGroup = null;
-        }
-    }
-
-    private static void shutdownGroup(EventLoopGroup group) {
-        // quietPeriod=0：无在途任务即完成，不引入默认 2s 安静期；await 兜底防悬挂
-        group.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly(2, TimeUnit.SECONDS);
-    }
-
-    public boolean isRunning() {
-        return running;
     }
 
     /**
@@ -299,28 +188,6 @@ public final class SignalingServer {
                 Constants.LOG.warn("会话监听器 {} 异常", event, t);
             }
         }
-    }
-
-    /**
-     * 构造单连接 pipeline（测试经 EmbeddedChannel 直驱时同用此入口）
-     */
-    ChannelHandler[] newChannelHandler() {
-        return pipelineFactory.apply(this);
-    }
-
-    /**
-     * 连接并发闸：超过上限时返回 {@code false}；关闭回调始终配对归还计数
-     */
-    boolean openConnection() {
-        if (connectionCount.incrementAndGet() > MAX_CONNECTIONS) {
-            Constants.LOG.warn("并发连接数已达上限 {}，拒绝新连接", MAX_CONNECTIONS);
-            return false;
-        }
-        return true;
-    }
-
-    void closeConnection() {
-        connectionCount.decrementAndGet();
     }
 
     /**

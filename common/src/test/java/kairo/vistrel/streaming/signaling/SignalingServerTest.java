@@ -2,6 +2,7 @@ package kairo.vistrel.streaming.signaling;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import kairo.vistrel.streaming.ChannelPipelineFactory;
 import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.NativeResult;
@@ -12,6 +13,7 @@ import kairo.vistrel.streaming.http.endpoints.AuthMiddleware;
 import kairo.vistrel.streaming.http.endpoints.AuthThrottle;
 import kairo.vistrel.streaming.http.endpoints.DownloadHttpEndpoint;
 import kairo.vistrel.streaming.http.endpoints.HttpEndpoints;
+import kairo.vistrel.streaming.http.EmbeddedHttpServer;
 import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable;
@@ -19,6 +21,7 @@ import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRouteHandler;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.DefaultFileRegion;
@@ -47,7 +50,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * SignalingServer 全栈行为测试：socket 级跨包重组 + EmbeddedChannel 直驱的
+ * 嵌入式 HTTP/WS 与信令全栈行为测试：socket 级跨包重组 + EmbeddedChannel 直驱的
  * 鉴权失败 / 4001 抢占 / 403 静态防护路径（无需端口与 Native 库）
  */
 class SignalingServerTest {
@@ -156,26 +159,80 @@ class SignalingServerTest {
     }
 
     /**
+     * 测试宿主：信令会话协调 + 嵌入式 Netty HTTP/WS 服务，共用同一套 pipeline 工厂
+     */
+    private static final class TestServer {
+        private final SignalingServer signaling;
+        private final EmbeddedHttpServer http;
+        private final java.util.function.Supplier<ChannelHandler[]> handlerFactory;
+
+        TestServer(
+                SignalingDelegate delegate,
+                ProfileCoordinator worker,
+                java.util.function.Consumer<String> textInput,
+                List<SignalingServer.SignalingSessionListener> listeners,
+                HttpRouteTable routeTable
+        ) {
+            ChannelPipelineFactory pipelineFactory = new ChannelPipelineFactory(routeTable);
+            signaling = new SignalingServer(delegate, worker, textInput, listeners);
+            handlerFactory = () -> pipelineFactory.pipeline(signaling);
+            http = new EmbeddedHttpServer(handlerFactory, signaling::closeActiveSession);
+        }
+
+        ChannelHandler[] newChannelHandler() {
+            return handlerFactory.get();
+        }
+
+        void start(String bindAddress, int port) throws Exception {
+            http.start(bindAddress, port);
+        }
+
+        int boundPort() {
+            return http.boundPort();
+        }
+
+        boolean isRunning() {
+            return http.isRunning();
+        }
+
+        void stopAccepting() {
+            signaling.stopAccepting();
+            http.stopAccepting();
+        }
+
+        void stop() {
+            signaling.stopAccepting();
+            http.stop();
+        }
+
+        void pushEvent(ClientEvent event) {
+            signaling.pushEvent(event);
+        }
+    }
+
+    /**
      * 测试用信令服务：空协调器（未喂内容快照时按回退档位规划）与空文本出口
      */
-    private SignalingServer newTestServer(SignalingDelegate delegate) {
+    private TestServer newTestServer(SignalingDelegate delegate) {
         return newTestServer(delegate, new ProfileCoordinator(null), text -> {});
     }
 
-    private SignalingServer newTestServer(SignalingDelegate delegate, java.util.function.Consumer<String> textInput) {
+    private TestServer newTestServer(SignalingDelegate delegate, java.util.function.Consumer<String> textInput) {
         return newTestServer(delegate, new ProfileCoordinator(null), textInput);
     }
 
-    private SignalingServer newTestServer(
+    private TestServer newTestServer(
             SignalingDelegate delegate,
             ProfileCoordinator worker,
             java.util.function.Consumer<String> textInput
     ) {
-        HttpRouteTable routeTable = HttpEndpoints.assemble(auth, List.of(() -> tempDir));
-        return new SignalingServer(delegate, worker, textInput, List.of(), server -> SignalingChannelHandler.pipeline(
-                server,
-                routeTable
-        ));
+        return new TestServer(
+                delegate,
+                worker,
+                textInput,
+                List.of(),
+                HttpEndpoints.assemble(auth, List.of(() -> tempDir))
+        );
     }
 
     /**
@@ -201,11 +258,11 @@ class SignalingServerTest {
     /**
      * 经 EmbeddedChannel 完成 WebSocket 升级握手，返回已就绪的通道
      */
-    private EmbeddedChannel openWebSocket(SignalingServer server) {
+    private EmbeddedChannel openWebSocket(TestServer server) {
         return openWebSocket(server, auth.issueToken());
     }
 
-    private static EmbeddedChannel openWebSocket(SignalingServer server, String token) {
+    private static EmbeddedChannel openWebSocket(TestServer server, String token) {
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
         String handshake = "GET /ws HTTP/1.1\r\n"
                 + "Host: embedded\r\n"
@@ -239,7 +296,7 @@ class SignalingServerTest {
 
     @Test
     void testWrongPasswordExchangeReturns401AndThrottles() {
-        SignalingServer server = newTestServer(new RecordingDelegate());
+        TestServer server = newTestServer(new RecordingDelegate());
         setPassword("pass123");
         String request =
                 "POST /api/auth HTTP/1.1\r\nHost: embedded\r\nOrigin: http://embedded\r\n"
@@ -255,7 +312,7 @@ class SignalingServerTest {
 
     @Test
     void testSecondAuthenticatedOfferPreemptsFirstSessionWith4001() {
-        SignalingServer server = newTestServer(new RecordingDelegate());
+        TestServer server = newTestServer(new RecordingDelegate());
         setPassword("pass123");
 
         EmbeddedChannel first = openWebSocket(server);
@@ -283,7 +340,7 @@ class SignalingServerTest {
     /**
      * 以自定义 Host / Origin 头做一次握手，返回响应首行文本
      */
-    private String handshakeWith(SignalingServer server, String hostHeader, String originHeader) {
+    private String handshakeWith(TestServer server, String hostHeader, String originHeader) {
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
         String handshake = "GET /ws HTTP/1.1\r\n"
                 + "Host: "
@@ -308,14 +365,14 @@ class SignalingServerTest {
 
     @Test
     void testCrossOriginWebSocketRejected() {
-        SignalingServer server = newTestServer(new RecordingDelegate());
+        TestServer server = newTestServer(new RecordingDelegate());
         String response = handshakeWith(server, "127.0.0.1:30808", "http://evil.example");
         Assertions.assertTrue(response.startsWith("HTTP/1.1 403"), "跨站页面发起的 WebSocket 必须被拒: " + response);
     }
 
     @Test
     void testSameOriginWebSocketAccepted() {
-        SignalingServer server = newTestServer(new RecordingDelegate());
+        TestServer server = newTestServer(new RecordingDelegate());
         String response = handshakeWith(server, "192.168.1.9:30808", "http://192.168.1.9:30808");
         Assertions.assertTrue(response.startsWith("HTTP/1.1 101"), "同源握手必须放行: " + response);
     }
@@ -323,7 +380,7 @@ class SignalingServerTest {
     /**
      * 以普通 GET 访问指定路径，返回完整响应文本
      */
-    private static String httpGet(SignalingServer server, String uri) {
+    private static String httpGet(TestServer server, String uri) {
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
         ch.writeInbound(Unpooled.wrappedBuffer(("GET " + uri + " HTTP/1.1\r\nHost: embedded\r\n\r\n")
             .getBytes(StandardCharsets.ISO_8859_1)
@@ -338,7 +395,7 @@ class SignalingServerTest {
 
     @Test
     void testAuthEndpointPasswordExchange() {
-        SignalingServer server = newTestServer(new RecordingDelegate());
+        TestServer server = newTestServer(new RecordingDelegate());
         setPassword("pass123");
         String denied = httpRaw(
                 server,
@@ -371,11 +428,11 @@ class SignalingServerTest {
      */
     private record AuthSession(EmbeddedChannel channel, String token) {}
 
-    private EmbeddedChannel authenticatedWebSocket(SignalingServer server) {
+    private EmbeddedChannel authenticatedWebSocket(TestServer server) {
         return authenticatedSession(server).channel();
     }
 
-    private AuthSession authenticatedSession(SignalingServer server) {
+    private AuthSession authenticatedSession(TestServer server) {
         String token = auth.issueToken();
         EmbeddedChannel ch = openWebSocket(server, token);
         sendOffer(ch);
@@ -388,7 +445,7 @@ class SignalingServerTest {
     @Test
     void testTextInputForwardsToRegisteredSinkWhenAuthenticated() {
         List<String> received = new CopyOnWriteArrayList<>();
-        SignalingServer server = newTestServer(new RecordingDelegate(), received::add);
+        TestServer server = newTestServer(new RecordingDelegate(), received::add);
         setPassword("pass123");
 
         EmbeddedChannel ch = authenticatedWebSocket(server);
@@ -401,7 +458,7 @@ class SignalingServerTest {
     @Test
     void testInvalidTokenRejectedOnWebSocketUpgrade() {
         List<String> received = new CopyOnWriteArrayList<>();
-        SignalingServer server = newTestServer(new RecordingDelegate(), received::add);
+        TestServer server = newTestServer(new RecordingDelegate(), received::add);
         setPassword("pass123");
 
         String handshake =
@@ -420,7 +477,7 @@ class SignalingServerTest {
     @Test
     void testTextInputDroppedAfterStopAccepting() {
         List<String> received = new CopyOnWriteArrayList<>();
-        SignalingServer server = newTestServer(new RecordingDelegate(), received::add);
+        TestServer server = newTestServer(new RecordingDelegate(), received::add);
         setPassword("pass123");
 
         EmbeddedChannel ch = authenticatedWebSocket(server);
@@ -447,7 +504,7 @@ class SignalingServerTest {
             return "{\"width\":1280,\"height\":720,\"fps\":60,\"bpp\":0.1,\"bitrate\":2000000}";
         });
         worker.start();
-        SignalingServer server = newTestServer(new RecordingDelegate(), worker, text -> {});
+        TestServer server = newTestServer(new RecordingDelegate(), worker, text -> {});
         setPassword("pass123");
 
         EmbeddedChannel ch = openWebSocket(server);
@@ -496,7 +553,7 @@ class SignalingServerTest {
     @Test
     void testTextInputTruncatedToTransportLimit() {
         List<String> received = new CopyOnWriteArrayList<>();
-        SignalingServer server = newTestServer(new RecordingDelegate(), received::add);
+        TestServer server = newTestServer(new RecordingDelegate(), received::add);
         setPassword("pass123");
 
         EmbeddedChannel ch = authenticatedWebSocket(server);
@@ -515,14 +572,14 @@ class SignalingServerTest {
 
     @Test
     void testUnresolvableBindAddressFailsClosed() {
-        SignalingServer server = newTestServer(new RecordingDelegate());
+        TestServer server = newTestServer(new RecordingDelegate());
         Assertions.assertThrows(Exception.class, () -> server.start("no-such-host.invalid", 0), "无法解析的地址必须拒绝启动");
         Assertions.assertFalse(server.isRunning(), "绑定失败后不得处于运行态");
     }
 
     @Test
     void testLoopbackBindAddressIsHonored() throws Exception {
-        SignalingServer server = newTestServer(new RecordingDelegate());
+        TestServer server = newTestServer(new RecordingDelegate());
         try {
             server.start("127.0.0.1", 0);
             Assertions.assertTrue(server.boundPort() > 0, "监听端口必须可用");
@@ -536,7 +593,7 @@ class SignalingServerTest {
 
     @Test
     void testStopAcceptingReleasesPortButKeepsEngineRunning() throws Exception {
-        SignalingServer server = newTestServer(new RecordingDelegate());
+        TestServer server = newTestServer(new RecordingDelegate());
         try {
             server.start("127.0.0.1", 0);
             int port = server.boundPort();
@@ -576,7 +633,7 @@ class SignalingServerTest {
 
     @Test
     void testConnectionCounterReleasedWhenChannelCloses() {
-        SignalingServer server = newTestServer(new RecordingDelegate());
+        TestServer server = newTestServer(new RecordingDelegate());
         // 逐个开关超过上限数量的连接：销账失效则第 65 个会被并发上限直接关掉
         for (int i = 0; i < 65; i++) {
             EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
@@ -587,7 +644,7 @@ class SignalingServerTest {
 
     @Test
     void testStaticFilesServedThroughBuiltInFallbackRoute() {
-        SignalingServer server = newRouteServer(List.of());
+        TestServer server = newRouteServer(List.of());
         String served = httpGet(server, "/probe.json?cache=1");
         Assertions.assertTrue(served.startsWith("HTTP/1.1 200 OK"), "静态资源应经内置兜底路由返回 200: " + served);
         Assertions.assertTrue(
@@ -610,7 +667,7 @@ class SignalingServerTest {
 
     @Test
     void testStaticFileDirectoryTraversalBlocked() {
-        SignalingServer server = newTestServer(new RecordingDelegate());
+        TestServer server = newTestServer(new RecordingDelegate());
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
         ch.writeInbound(Unpooled.wrappedBuffer("GET /../secret.txt HTTP/1.1\r\nHost: embedded\r\n\r\n"
             .getBytes(StandardCharsets.ISO_8859_1)
@@ -629,7 +686,7 @@ class SignalingServerTest {
      */
     @Test
     void testHttpBodyWaitTimesOutAndClosesConnection() {
-        SignalingServer server = newRouteServer(List.of());
+        TestServer server = newRouteServer(List.of());
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
         ch.writeInbound(Unpooled.wrappedBuffer(("POST /api/probe HTTP/1.1\r\nHost: embedded\r\nContent-Length: 10\r\n"
                 + "\r\nabc")
@@ -645,8 +702,7 @@ class SignalingServerTest {
     @Test
     void testWebSocketFragmentationAndDefensiveJson() throws Exception {
         RecordingDelegate rec = new RecordingDelegate();
-        SignalingServer server =
-                newTestServer(rec, newWorker(null, null, SignalingServerTest::nullApplier), text -> {});
+        TestServer server = newTestServer(rec, newWorker(null, null, SignalingServerTest::nullApplier), text -> {});
         // 用 0 让系统分配空闲端口：并行的测试任务（多版本）不会互相抢端口
         server.start("0.0.0.0", 0);
         int port = server.boundPort();
@@ -726,7 +782,7 @@ class SignalingServerTest {
         RecordingDelegate rec = new RecordingDelegate();
         RecordingWorkerListener listener = new RecordingWorkerListener();
         ProfileCoordinator.ContentSnapshot snapshot = new ProfileCoordinator.ContentSnapshot(1920, 1080, 60, true, 60);
-        SignalingServer server =
+        TestServer server =
                 newTestServer(rec, newWorker(snapshot, listener, SignalingServerTest::nullApplier), text -> {});
         setPassword("pass123");
         rec.rejectNextOffer = true;
@@ -778,7 +834,7 @@ class SignalingServerTest {
         RecordingDelegate rec = new RecordingDelegate();
         RecordingWorkerListener listener = new RecordingWorkerListener();
         ProfileCoordinator.ContentSnapshot snapshot = new ProfileCoordinator.ContentSnapshot(2560, 1440, 260, true, 165);
-        SignalingServer server =
+        TestServer server =
                 newTestServer(rec, newWorker(snapshot, listener, SignalingServerTest::nullApplier), text -> {});
         setPassword("pass123");
 
@@ -815,7 +871,7 @@ class SignalingServerTest {
     void testSettingsViewportForwardsWithoutReply() {
         RecordingDelegate rec = new RecordingDelegate();
         ProfileCoordinator.ContentSnapshot snapshot = new ProfileCoordinator.ContentSnapshot(3840, 2160, 60, false, 0);
-        SignalingServer server = newTestServer(rec, newWorker(
+        TestServer server = newTestServer(rec, newWorker(
                 snapshot,
                 new RecordingWorkerListener(),
                 SignalingServerTest::nullApplier
@@ -853,7 +909,7 @@ class SignalingServerTest {
             return "{\"width\":1920,\"height\":1080,\"fps\":60,\"bpp\":0.25,\"bitrate\":4000000}";
         });
         worker.start();
-        SignalingServer server = newTestServer(rec, worker, text -> {});
+        TestServer server = newTestServer(rec, worker, text -> {});
         setPassword("pass123");
 
         EmbeddedChannel ch = authenticatedWebSocket(server);
@@ -878,7 +934,7 @@ class SignalingServerTest {
             seenRequest.set(w + "x" + h + "@" + f + " bpp=" + b);
             return null;
         });
-        SignalingServer server = newTestServer(rec, worker, text -> {});
+        TestServer server = newTestServer(rec, worker, text -> {});
         setPassword("pass123");
 
         EmbeddedChannel ch = openWebSocket(server);
@@ -910,7 +966,7 @@ class SignalingServerTest {
     @Test
     void testChannelCloseNotifiesDelegateOnce() {
         RecordingDelegate rec = new RecordingDelegate();
-        SignalingServer server = newTestServer(rec);
+        TestServer server = newTestServer(rec);
         setPassword("pass123");
 
         EmbeddedChannel ch = authenticatedWebSocket(server);
@@ -921,7 +977,7 @@ class SignalingServerTest {
     /**
      * 按生产路径推送截图事件，读回 screenshot 事件 JSON
      */
-    private static JsonObject publishAndReadDownloadEvent(SignalingServer server, EmbeddedChannel ws, Path file)
+    private static JsonObject publishAndReadDownloadEvent(TestServer server, EmbeddedChannel ws, Path file)
             throws Exception {
         String fileName = file.getFileName().toString();
         String downloadName = "vistrel-" + fileName;
@@ -985,7 +1041,7 @@ class SignalingServerTest {
 
     @Test
     void testDownloadEventPushesRelativeUrlAndStreamsFileWithBearer() throws Exception {
-        SignalingServer server = newTestServer(new RecordingDelegate());
+        TestServer server = newTestServer(new RecordingDelegate());
         setPassword("pass123");
         server.start("127.0.0.1", 0);
         EmbeddedChannel ws = null;
@@ -1039,7 +1095,7 @@ class SignalingServerTest {
         }
     }
 
-    private static String bearerGet(SignalingServer server, String uri, String token) {
+    private static String bearerGet(TestServer server, String uri, String token) {
         return httpRaw(
                 server,
                 "GET " + uri + " HTTP/1.1\r\nHost: embedded\r\nAuthorization: Bearer " + token + "\r\n\r\n"
@@ -1048,7 +1104,7 @@ class SignalingServerTest {
 
     @Test
     void testDownloadRevokedOnPasswordChange() throws Exception {
-        SignalingServer server = newTestServer(new RecordingDelegate());
+        TestServer server = newTestServer(new RecordingDelegate());
         setPassword("pass123");
         AuthSession session = authenticatedSession(server);
         try {
@@ -1066,7 +1122,7 @@ class SignalingServerTest {
 
     @Test
     void testDownloadRevokedOnCloseAndPreemption() throws Exception {
-        SignalingServer server = newTestServer(new RecordingDelegate());
+        TestServer server = newTestServer(new RecordingDelegate());
         setPassword("pass123");
         AuthSession first = authenticatedSession(server);
         Path file = tempDir.resolve("preempt.png");
@@ -1088,7 +1144,7 @@ class SignalingServerTest {
 
     @Test
     void testDownloadRejectsMissingAndUnsafeNames() throws Exception {
-        SignalingServer server = newTestServer(new RecordingDelegate());
+        TestServer server = newTestServer(new RecordingDelegate());
         setPassword("pass123");
         AuthSession session = authenticatedSession(server);
         try {
@@ -1125,31 +1181,30 @@ class SignalingServerTest {
     /**
      * 自定义路由服务：内置路由 + 被测路由，无会话监听器
      */
-    private SignalingServer newRouteServer(List<HttpRoute> routes) {
+    private TestServer newRouteServer(List<HttpRoute> routes) {
         return newRouteServer(routes, auth, List.of());
     }
 
-    private SignalingServer newRouteServer(
+    private TestServer newRouteServer(
             List<HttpRoute> routes,
             AuthHttpEndpoint auth,
             List<SignalingServer.SignalingSessionListener> listeners
     ) {
         List<HttpRoute> all = new ArrayList<>(HttpEndpoints.builtinRoutes(auth));
         all.addAll(routes);
-        HttpRouteTable routeTable = new HttpRouteTable(all);
-        return new SignalingServer(
+        return new TestServer(
                 new RecordingDelegate(),
                 new ProfileCoordinator(null),
                     text -> {},
                 listeners,
-                server -> SignalingChannelHandler.pipeline(server, routeTable)
+                new HttpRouteTable(all)
         );
     }
 
     /**
      * 发送任意方法请求并读取完整响应文本（无文件体请求）
      */
-    private static String httpRequest(SignalingServer server, String method, String uri) {
+    private static String httpRequest(TestServer server, String method, String uri) {
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
         ch.writeInbound(Unpooled.wrappedBuffer((method + " " + uri + " HTTP/1.1\r\nHost: embedded\r\n\r\n")
             .getBytes(StandardCharsets.ISO_8859_1)
@@ -1166,7 +1221,7 @@ class SignalingServerTest {
     void testHttpRouteDispatchExactAndPrefixWithQueryStripped() {
         AtomicReference<String> exactSeen = new AtomicReference<>();
         AtomicReference<String> prefixSeen = new AtomicReference<>();
-        SignalingServer server = newRouteServer(List.of(
+        TestServer server = newRouteServer(List.of(
                 HttpRoute.get("/api/ping", request -> {
                     exactSeen.set(request.path());
                     return new HttpResponse.Bytes(
@@ -1205,7 +1260,7 @@ class SignalingServerTest {
 
     @Test
     void testHttpExactRoutePrecedesPrefixAndBuiltInAuthStaysAuthoritative() {
-        SignalingServer server = newRouteServer(List.of(
+        TestServer server = newRouteServer(List.of(
                 HttpRoute.getPrefix("/api/download/", request -> new HttpResponse.Bytes(
                         HttpResponseStatus.OK,
                         "text/plain; charset=utf-8",
@@ -1264,7 +1319,7 @@ class SignalingServerTest {
     @Test
     void testHttpRouteFailuresFoldInto500AndOnlyGetIsServed() {
         AtomicInteger invoked = new AtomicInteger();
-        SignalingServer server = newRouteServer(List.of(
+        TestServer server = newRouteServer(List.of(
                 HttpRoute.get("/api/boom", request -> {
                     invoked.incrementAndGet();
                     throw new IllegalStateException("boom");
@@ -1303,7 +1358,7 @@ class SignalingServerTest {
     void testHttpFileRouteStreamsAttachmentAndMissingIs404() throws Exception {
         Path present = tempDir.resolve("blob.bin");
         Files.write(present, new byte[] {1, 2, 3, 4});
-        SignalingServer server = newRouteServer(List.of(
+        TestServer server = newRouteServer(List.of(
                 HttpRoute.get("/api/file", request -> new HttpResponse.File(
                         present,
                         "blob.bin",
@@ -1366,7 +1421,7 @@ class SignalingServerTest {
                 events.add("cleared");
             }
         };
-        SignalingServer server = newRouteServer(List.of(), auth, List.of(failing, recording));
+        TestServer server = newRouteServer(List.of(), auth, List.of(failing, recording));
         server.start("127.0.0.1", 0);
         try {
             EmbeddedChannel first = authenticatedWebSocket(server);
@@ -1396,7 +1451,7 @@ class SignalingServerTest {
     @Test
     void testSessionTokenIssuedOnAuthAndRevokedOnPreemptAndClose() {
         AuthHttpEndpoint auth = new AuthHttpEndpoint(() -> "");
-        SignalingServer server = newRouteServer(
+        TestServer server = newRouteServer(
                 List.of(HttpRoute
                     .get("/api/token", request -> new HttpResponse.Bytes(
                             HttpResponseStatus.OK,
@@ -1440,7 +1495,7 @@ class SignalingServerTest {
     @Test
     void testHttpPostCarriesBodyAndHeadersAcrossPackets() {
         AtomicReference<String> seen = new AtomicReference<>();
-        SignalingServer server = newRouteServer(List.of(HttpRoute.post("/api/echo", request -> {
+        TestServer server = newRouteServer(List.of(HttpRoute.post("/api/echo", request -> {
             seen.set(
                     request.method() + "|" + request.header("x-test") + "|" + new String(
                             request.body(),
@@ -1478,7 +1533,7 @@ class SignalingServerTest {
     @Test
     void testHttpPostRejectsOversizeDuplicateLengthAndCrossOrigin() {
         AtomicInteger invoked = new AtomicInteger();
-        SignalingServer server = newRouteServer(List.of(HttpRoute.post("/api/x", request -> {
+        TestServer server = newRouteServer(List.of(HttpRoute.post("/api/x", request -> {
             invoked.incrementAndGet();
             return new HttpResponse.Bytes(
                     HttpResponseStatus.OK,
@@ -1510,14 +1565,14 @@ class SignalingServerTest {
         Assertions.assertEquals(0, invoked.get(), "被拒请求不得触达路由");
     }
 
-    private static String httpGetWithToken(SignalingServer server, String token) {
+    private static String httpGetWithToken(TestServer server, String token) {
         return httpRaw(
                 server,
                 "GET /api/token HTTP/1.1\r\nHost: embedded\r\nAuthorization: Bearer " + token + "\r\n\r\n"
         );
     }
 
-    private static String httpRaw(SignalingServer server, String requestText) {
+    private static String httpRaw(TestServer server, String requestText) {
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
         ch.writeInbound(Unpooled.wrappedBuffer(requestText.getBytes(StandardCharsets.ISO_8859_1)));
         ByteBuf resp = ch.readOutbound();
@@ -1582,7 +1637,7 @@ class SignalingServerTest {
     @Test
     void testHttpRejectsTransferEncodingAndDecoderFailuresBeforeBody() {
         AtomicInteger invoked = new AtomicInteger();
-        SignalingServer server = newRouteServer(List.of(HttpRoute.post("/api/x", request -> {
+        TestServer server = newRouteServer(List.of(HttpRoute.post("/api/x", request -> {
             invoked.incrementAndGet();
             return new HttpResponse.Bytes(HttpResponseStatus.OK, "text/plain", "ok".getBytes(StandardCharsets.UTF_8));
         })));
@@ -1622,7 +1677,7 @@ class SignalingServerTest {
     @Test
     void testChunkedRequestRejectedWithoutBodyWait() {
         AtomicInteger invoked = new AtomicInteger();
-        SignalingServer server = newRouteServer(List.of(HttpRoute.post("/api/x", request -> {
+        TestServer server = newRouteServer(List.of(HttpRoute.post("/api/x", request -> {
             invoked.incrementAndGet();
             return new HttpResponse.Bytes(HttpResponseStatus.OK, "text/plain", "ok".getBytes(StandardCharsets.UTF_8));
         })));
@@ -1644,7 +1699,7 @@ class SignalingServerTest {
      */
     @Test
     void testHttpBodyTimerCancelledAfterCompleteBody() {
-        SignalingServer server = newRouteServer(List.of(HttpRoute.post("/api/probe", request -> new HttpResponse.Bytes(
+        TestServer server = newRouteServer(List.of(HttpRoute.post("/api/probe", request -> new HttpResponse.Bytes(
                 HttpResponseStatus.OK,
                 "text/plain",
                 "done".getBytes(StandardCharsets.UTF_8)
@@ -1678,7 +1733,7 @@ class SignalingServerTest {
      */
     @Test
     void testConnectionGuardRejects65thConcurrentConnection() {
-        SignalingServer server = newTestServer(new RecordingDelegate());
+        TestServer server = newTestServer(new RecordingDelegate());
         List<EmbeddedChannel> open = new ArrayList<>();
         try {
             for (int i = 0; i < 64; i++) {
@@ -1707,7 +1762,7 @@ class SignalingServerTest {
     @Test
     void testHttpExpect100ContinueThenBody() {
         AtomicReference<String> seen = new AtomicReference<>();
-        SignalingServer server = newRouteServer(List.of(HttpRoute.post("/api/continue", request -> {
+        TestServer server = newRouteServer(List.of(HttpRoute.post("/api/continue", request -> {
             seen.set(new String(request.body(), StandardCharsets.UTF_8));
             return new HttpResponse.Bytes(HttpResponseStatus.OK, "text/plain", "ok".getBytes(StandardCharsets.UTF_8));
         })));
@@ -1732,7 +1787,7 @@ class SignalingServerTest {
      */
     @Test
     void testMalformedWebSocketHandshakeDoesNotBlockNextUpgrade() {
-        SignalingServer server = newTestServer(new RecordingDelegate());
+        TestServer server = newTestServer(new RecordingDelegate());
         String malformed = "GET /ws HTTP/1.1\r\n"
                 + "Host: embedded\r\n"
                 + "Upgrade: websocket\r\n"
@@ -1793,7 +1848,7 @@ class SignalingServerTest {
      */
     @Test
     void testPlainHttpResponseHasNoWebSocketCloseFrame() {
-        SignalingServer server = newRouteServer(List.of(HttpRoute.get("/api/plain", request -> new HttpResponse.Bytes(
+        TestServer server = newRouteServer(List.of(HttpRoute.get("/api/plain", request -> new HttpResponse.Bytes(
                 HttpResponseStatus.OK,
                 "text/plain; charset=utf-8",
                 "ok".getBytes(StandardCharsets.UTF_8)
@@ -1826,7 +1881,7 @@ class SignalingServerTest {
      */
     @Test
     void testWebSocketAcceptHeaderAndControlFrames() {
-        SignalingServer server = newTestServer(new RecordingDelegate());
+        TestServer server = newTestServer(new RecordingDelegate());
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
         ch.writeInbound(Unpooled.wrappedBuffer(("GET /ws HTTP/1.1\r\nHost: embedded\r\n"
                 + "Upgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -1885,7 +1940,7 @@ class SignalingServerTest {
      */
     @Test
     void testWebSocketWireFormatProtocolErrorsCloseChannel() {
-        SignalingServer server = newTestServer(new RecordingDelegate());
+        TestServer server = newTestServer(new RecordingDelegate());
         byte[][] malformed = {
                 maskedFrame(0x1, 10L * 1024 * 1024 + 1),
                 maskedFrame(0x1, -1L),

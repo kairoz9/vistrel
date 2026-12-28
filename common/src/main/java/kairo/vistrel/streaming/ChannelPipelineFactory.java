@@ -1,10 +1,9 @@
-package kairo.vistrel.streaming.signaling;
+package kairo.vistrel.streaming;
 
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
-import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaderValues;
@@ -14,57 +13,62 @@ import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpServerCodec;
 import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.LastHttpContent;
-import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolConfig;
 import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolHandler;
 import io.netty.util.ReferenceCountUtil;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import kairo.vistrel.Constants;
-import kairo.vistrel.util.Addresses;
-import kairo.vistrel.streaming.NativeResult;
-import kairo.vistrel.streaming.ProfileCoordinator;
-import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.http.endpoints.AccessTokens;
-import kairo.vistrel.streaming.signaling.SignalingMessages.Candidate;
-import kairo.vistrel.streaming.signaling.SignalingMessages.Inbound;
-import kairo.vistrel.streaming.signaling.SignalingMessages.Offer;
-import kairo.vistrel.streaming.signaling.SignalingMessages.Settings;
-import kairo.vistrel.streaming.signaling.SignalingMessages.TextInput;
-import kairo.vistrel.streaming.signaling.SignalingMessages.Viewport;
+import kairo.vistrel.streaming.signaling.SignalingMessages;
+import kairo.vistrel.streaming.signaling.SignalingServer;
+import kairo.vistrel.streaming.signaling.WebSocketMessageHandler;
+import kairo.vistrel.util.Addresses;
 
 /**
- * 单连接 pipeline 装配：Netty HTTP/WS 编解码、同源校验与信令消息处理
+ * 每条连接的 Netty handler 链工厂：装配 HTTP/WS 编解码、同源与准入校验、HTTP 路由分发，并挂载信令消息处理器
+ *
+ * <p>实例按信令服务一份创建，持有所有连接共享的路由表与连接并发闸；{@link #pipeline} 每接纳一条连接调用一次。
  */
-public final class SignalingChannelHandler {
+public final class ChannelPipelineFactory {
+    // 粗粒度资源闸：只限制单实例同时存在的 TCP 连接数
+    private static final int MAX_CONNECTIONS = 64;
     private static final int MAX_HTTP_HEADER_BYTES = 16 * 1024;
     private static final int MAX_HTTP_BODY_BYTES = 8 * 1024 * 1024;
     private static final int MAX_WS_FRAME_PAYLOAD = 10 * 1024 * 1024;
     private static final long HTTP_BODY_TIMEOUT_SECONDS = 15;
+    private final HttpRouteTable routeTable;
+    // 连接并发闸的共享计数：所有连接各自新建的 ConnectionGuard 共用此实例
+    private final ConnectionLimiter limiter = new ConnectionLimiter();
 
-    private SignalingChannelHandler() {
+    /**
+     * @param routeTable HTTP 路由表，由各连接的 HTTP 请求 handler 共用
+     */
+    public ChannelPipelineFactory(HttpRouteTable routeTable) {
+        this.routeTable = Objects.requireNonNull(routeTable, "routeTable");
     }
 
     /**
-     * 构造单连接 pipeline
+     * 为一条连接新建整条 handler 链
      *
-     * @param server     信令服务
-     * @param routeTable HTTP 路由表，由 HTTP 请求 handler 持有
-     * @return 按序排列的 handler 数组
+     * @param server 信令服务
+     * @return 按序排列的 handler 数组，仅属于当前连接
      */
-    public static ChannelHandler[] pipeline(SignalingServer server, HttpRouteTable routeTable) {
+    public ChannelHandler[] pipeline(SignalingServer server) {
         return new ChannelHandler[] {
-                new ConnectionGuard(server),
+                new ConnectionGuard(limiter),
                 new HttpServerCodec(4096, MAX_HTTP_HEADER_BYTES, 8192),
                 new HttpRequestGuard(),
                 new HttpObjectAggregator(MAX_HTTP_BODY_BYTES) {
@@ -101,10 +105,6 @@ public final class SignalingChannelHandler {
                 && req.headers().contains(HttpHeaderNames.SEC_WEBSOCKET_KEY);
     }
 
-    private static Viewport validViewport(Viewport viewport) {
-        return viewport != null && viewport.valid() ? viewport : null;
-    }
-
     /**
      * 校验 Origin：浏览器一定携带 Origin，跨站连接必须拒绝；非浏览器客户端不带 Origin 时放行
      */
@@ -123,11 +123,27 @@ public final class SignalingChannelHandler {
         return authority.equalsIgnoreCase(host);
     }
 
-    private static final class ConnectionGuard extends ChannelInboundHandlerAdapter {
-        private final SignalingServer server;
+    private static final class ConnectionLimiter {
+        private final AtomicInteger active = new AtomicInteger();
 
-        ConnectionGuard(SignalingServer server) {
-            this.server = server;
+        boolean open() {
+            if (active.incrementAndGet() > MAX_CONNECTIONS) {
+                Constants.LOG.warn("并发连接数已达上限 {}，拒绝新连接", MAX_CONNECTIONS);
+                return false;
+            }
+            return true;
+        }
+
+        void close() {
+            active.decrementAndGet();
+        }
+    }
+
+    private static final class ConnectionGuard extends ChannelInboundHandlerAdapter {
+        private final ConnectionLimiter limiter;
+
+        ConnectionGuard(ConnectionLimiter limiter) {
+            this.limiter = limiter;
         }
 
         @Override
@@ -135,8 +151,8 @@ public final class SignalingChannelHandler {
             ctx
                 .channel()
                 .closeFuture()
-                .addListener(ignored -> server.closeConnection());
-            if (!server.openConnection()) {
+                .addListener(ignored -> limiter.close());
+            if (!limiter.open()) {
                 ctx.close();
             } else {
                 ctx.fireChannelActive();
@@ -251,98 +267,6 @@ public final class SignalingChannelHandler {
         private void reject(FullHttpRequest req, ChannelHandlerContext ctx, HttpResponseStatus status) {
             req.release();
             HttpResponse.sendError(ctx, status);
-        }
-    }
-
-    private static final class WebSocketMessageHandler extends SimpleChannelInboundHandler<TextWebSocketFrame> {
-        private final SignalingServer server;
-
-        WebSocketMessageHandler(SignalingServer server) {
-            this.server = server;
-        }
-
-        @Override
-        protected void channelRead0(ChannelHandlerContext ctx, TextWebSocketFrame frame) {
-            onWsMessage(ctx, frame.text());
-        }
-
-        private void onWsMessage(ChannelHandlerContext ctx, String text) {
-            try {
-                Inbound msg = SignalingMessages.parse(text);
-                if (msg == null) {
-                    Constants.LOG.warn("收到非法或无 type 的信令消息，忽略: {}", text);
-                    return;
-                }
-                if (msg instanceof Offer offer) {
-                    handleOffer(ctx, offer);
-                } else if (msg instanceof Candidate candidate) {
-                    if (candidate.candidate() != null) {
-                        server.onIceCandidate(candidate.candidate().toString());
-                    }
-                } else if (msg instanceof TextInput textInput) {
-                    server.acceptTextInput(textInput.text());
-                } else if (msg instanceof Settings settings) {
-                    handleSettings(settings);
-                }
-            } catch (Throwable t) {
-                Constants.LOG.error("处理 WebSocket 信令消息异常: {}", text, t);
-            }
-        }
-
-        private void handleOffer(ChannelHandlerContext ctx, Offer msg) {
-            Viewport viewportMsg = validViewport(msg.viewport());
-            int viewportWidth = viewportMsg != null ? viewportMsg.width() : server.viewportWidth();
-            int viewportHeight = viewportMsg != null ? viewportMsg.height() : server.viewportHeight();
-            if (viewportMsg != null) {
-                server.onClientSettings(viewportWidth, viewportHeight, null);
-            }
-            double bpp = msg.bpp() != null ? msg.bpp() : ProfileCoordinator.MIN_BPP;
-            String sdpJson = msg.sdp() != null ? msg.sdp().toString() : "{}";
-            SessionServer.Tier target = server.plan(viewportWidth, viewportHeight, bpp);
-            NativeResult result = server.negotiateOffer(
-                    sdpJson,
-                    target.width(),
-                    target.height(),
-                    target.fps(),
-                    bpp,
-                    msg.codec(),
-                    msg.backend()
-            );
-            if (result == null) {
-                result = NativeResult.error(true, "Signaling delegate negotiate offer failed");
-            }
-            if (!result.ok() || result.data() == null) {
-                if (server.isActiveSession(ctx.channel()) && ctx.channel().isActive()) {
-                    String message = result.message() != null ? result.message() : "协商被拒绝";
-                    ctx.writeAndFlush(new TextWebSocketFrame(SignalingMessages.errorText(message, result.retryable())));
-                }
-                return;
-            }
-            if (!server.isActiveSession(ctx.channel()) || !ctx.channel().isActive()) {
-                return;
-            }
-            String answerJson = result.data().toString();
-            server.settleOfferAnswer(answerJson, bpp);
-            ctx.writeAndFlush(new TextWebSocketFrame(answerJson));
-        }
-
-        private void handleSettings(Settings msg) {
-            Viewport viewportMsg = validViewport(msg.viewport());
-            Integer width = viewportMsg != null ? viewportMsg.width() : null;
-            Integer height = viewportMsg != null ? viewportMsg.height() : null;
-            server.onClientSettings(width, height, msg.bpp());
-        }
-
-        @Override
-        public void channelInactive(ChannelHandlerContext ctx) throws Exception {
-            server.deactivateSession(ctx.channel());
-            super.channelInactive(ctx);
-        }
-
-        @Override
-        public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
-            Constants.LOG.debug("Channel 异常: {}", cause.getMessage());
-            ctx.close();
         }
     }
 

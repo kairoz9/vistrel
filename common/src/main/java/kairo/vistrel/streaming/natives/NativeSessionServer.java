@@ -5,13 +5,14 @@ import java.util.Objects;
 import java.util.function.Consumer;
 import kairo.vistrel.Constants;
 import kairo.vistrel.config.VistrelConfig;
+import kairo.vistrel.streaming.ChannelPipelineFactory;
 import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.ProfileCoordinatorPort;
 import kairo.vistrel.streaming.SessionServer;
+import kairo.vistrel.streaming.http.EmbeddedHttpServer;
 import kairo.vistrel.streaming.http.HttpRouteTable;
 import kairo.vistrel.streaming.http.endpoints.AccessTokens;
-import kairo.vistrel.streaming.signaling.SignalingChannelHandler;
 import kairo.vistrel.streaming.signaling.SignalingDelegate;
 import kairo.vistrel.streaming.signaling.SignalingServer;
 import kairo.vistrel.util.Addresses;
@@ -21,6 +22,7 @@ import kairo.vistrel.util.Addresses;
  */
 public final class NativeSessionServer implements SessionServer {
     private final SignalingServer signalingServer;
+    private final EmbeddedHttpServer httpServer;
     private volatile boolean running = false;
 
     /**
@@ -32,6 +34,7 @@ public final class NativeSessionServer implements SessionServer {
         Objects.requireNonNull(profile, "profile 不能为空");
         Objects.requireNonNull(textInput, "textInput 不能为空");
         Objects.requireNonNull(routeTable, "routeTable 不能为空");
+        ChannelPipelineFactory pipelineFactory = new ChannelPipelineFactory(routeTable);
         this.signalingServer = new SignalingServer(new SignalingDelegate() {
             @Override
             public NativeResult onOffer(
@@ -63,7 +66,11 @@ public final class NativeSessionServer implements SessionServer {
             public void onSessionClosed() {
                 NativeBridge.closeSession();
             }
-        }, profile, textInput, List.of(), server -> SignalingChannelHandler.pipeline(server, routeTable));
+        }, profile, textInput, List.of());
+        this.httpServer = new EmbeddedHttpServer(
+                () -> pipelineFactory.pipeline(signalingServer),
+                signalingServer::closeActiveSession
+        );
     }
 
     @Override
@@ -85,7 +92,7 @@ public final class NativeSessionServer implements SessionServer {
                     mediaBindAddress(address, port),
                     VistrelConfig.current().softwareEncoder()
             );
-            signalingServer.start(address, port);
+            httpServer.start(address, port);
             running = true;
         } catch (Throwable t) {
             Constants.LOG.error("启动 NativeSessionServer 失败: {}", t.getMessage(), t);
@@ -104,7 +111,8 @@ public final class NativeSessionServer implements SessionServer {
         }
         try {
             AccessTokens.rotateKey();
-            signalingServer.stop();
+            signalingServer.stopAccepting();
+            httpServer.stop();
             NativeBridge.stopEngine();
         } catch (Throwable t) {
             Constants.LOG.warn("停止 NativeSessionServer 时发生异常: {}", t.getMessage());
@@ -125,6 +133,7 @@ public final class NativeSessionServer implements SessionServer {
     public void stopAccepting() {
         if (running) {
             signalingServer.stopAccepting();
+            httpServer.stopAccepting();
         }
     }
 
