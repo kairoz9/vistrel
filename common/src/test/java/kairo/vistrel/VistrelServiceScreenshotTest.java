@@ -6,7 +6,7 @@ import java.util.List;
 import kairo.vistrel.config.VistrelConfig;
 import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.FakeSessionServer;
-import kairo.vistrel.streaming.DownloadHttpEndpoint;
+import kairo.vistrel.streaming.http.endpoints.DownloadHttpEndpoint;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;

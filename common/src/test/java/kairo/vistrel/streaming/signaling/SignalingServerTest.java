@@ -5,11 +5,13 @@ import com.google.gson.JsonParser;
 import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.NativeResult;
-import kairo.vistrel.streaming.DownloadHttpEndpoint;
 import kairo.vistrel.streaming.SessionServer;
+import kairo.vistrel.streaming.http.endpoints.DownloadHttpEndpoint;
+import kairo.vistrel.streaming.http.endpoints.HttpEndpoints;
 import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpResponseWriter;
+import kairo.vistrel.streaming.http.HttpRouteTable;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRouteHandler;
 import io.netty.buffer.ByteBuf;
@@ -143,6 +145,7 @@ class SignalingServerTest {
     }
 
     private final AccessTokens accessTokens = new AccessTokens();
+    private final AtomicReference<String> password = new AtomicReference<>();
 
     /**
      * 测试用信令服务：空协调器（未喂内容快照时按回退档位规划）与空文本出口
@@ -160,8 +163,8 @@ class SignalingServerTest {
             ProfileCoordinator worker,
             java.util.function.Consumer<String> textInput
     ) {
-        DownloadHttpEndpoint endpoint = new DownloadHttpEndpoint(accessTokens, List.of(() -> tempDir));
-        return new SignalingServer(delegate, worker, textInput, List.of(endpoint.route()), List.of(), accessTokens);
+        HttpRouteTable routeTable = HttpEndpoints.assemble(password, accessTokens, List.of(() -> tempDir));
+        return new SignalingServer(delegate, worker, textInput, routeTable, List.of(), accessTokens, password);
     }
 
     /**
@@ -1116,16 +1119,27 @@ class SignalingServerTest {
     }
 
     /**
-     * 自定义路由服务：无截图路由、无会话监听器，仅装配被测路由表
+     * 自定义路由服务：内置路由 + 被测路由，无会话监听器
      */
-    private static SignalingServer newRouteServer(List<HttpRoute> routes) {
+    private SignalingServer newRouteServer(List<HttpRoute> routes) {
+        return newRouteServer(routes, accessTokens, List.of());
+    }
+
+    private SignalingServer newRouteServer(
+            List<HttpRoute> routes,
+            AccessTokens tokens,
+            List<SignalingServer.SignalingSessionListener> listeners
+    ) {
+        List<HttpRoute> all = new ArrayList<>(HttpEndpoints.builtinRoutes(password));
+        all.addAll(routes);
         return new SignalingServer(
                 new RecordingDelegate(),
                 new ProfileCoordinator(null),
                     text -> {},
-                routes,
-                List.of(),
-                new AccessTokens()
+                new HttpRouteTable(all),
+                listeners,
+                tokens,
+                password
         );
     }
 
@@ -1320,18 +1334,11 @@ class SignalingServerTest {
 
     @Test
     void testHttpRouteRequestCarriesActiveSessionOnlyWhileSessionActive() throws Exception {
-        SignalingServer server = new SignalingServer(
-                new RecordingDelegate(),
-                new ProfileCoordinator(null),
-                    text -> {},
-                List.of(HttpRoute.get("/api/session", request -> new HttpResponse.Bytes(
-                        HttpResponseStatus.OK,
-                        "text/plain; charset=utf-8",
-                        (request.activeSession() != null ? "active" : "none").getBytes(StandardCharsets.UTF_8)
-                ))),
-                List.of(),
-                new AccessTokens()
-        );
+        SignalingServer server = newRouteServer(List.of(HttpRoute.get("/api/session", request -> new HttpResponse.Bytes(
+                HttpResponseStatus.OK,
+                "text/plain; charset=utf-8",
+                (request.activeSession() != null ? "active" : "none").getBytes(StandardCharsets.UTF_8)
+        ))));
         server.setPassword("pass123");
         Assertions.assertTrue(httpGet(server, "/api/session").endsWith("none"), "无会话时请求视图不得带活跃会话");
 
@@ -1384,14 +1391,7 @@ class SignalingServerTest {
                 events.add("cleared");
             }
         };
-        SignalingServer server = new SignalingServer(
-                new RecordingDelegate(),
-                new ProfileCoordinator(null),
-                    text -> {},
-                List.of(),
-                List.of(failing, recording),
-                new AccessTokens()
-        );
+        SignalingServer server = newRouteServer(List.of(), accessTokens, List.of(failing, recording));
         server.start("127.0.0.1", 0, "pass123");
         try {
             EmbeddedChannel first = authenticatedWebSocket(server);
@@ -1421,22 +1421,15 @@ class SignalingServerTest {
     @Test
     void testSessionTokenIssuedOnAuthAndRevokedOnPreemptAndClose() {
         AccessTokens tokens = new AccessTokens();
-        SignalingServer server = new SignalingServer(
-                new RecordingDelegate(),
-                new ProfileCoordinator(null),
-                    text -> {},
-                List.of(HttpRoute.get("/api/token", request -> {
-                    String header = request.header("authorization");
-                    String token = header != null && header.startsWith("Bearer ") ? header.substring(7) : null;
-                    return new HttpResponse.Bytes(
-                            HttpResponseStatus.OK,
-                            "text/plain; charset=utf-8",
-                            (tokens.isValid(token) ? "valid" : "invalid").getBytes(StandardCharsets.UTF_8)
-                    );
-                })),
-                List.of(),
-                tokens
-        );
+        SignalingServer server = newRouteServer(List.of(HttpRoute.get("/api/token", request -> {
+            String header = request.header("authorization");
+            String token = header != null && header.startsWith("Bearer ") ? header.substring(7) : null;
+            return new HttpResponse.Bytes(
+                    HttpResponseStatus.OK,
+                    "text/plain; charset=utf-8",
+                    (tokens.isValid(token) ? "valid" : "invalid").getBytes(StandardCharsets.UTF_8)
+            );
+        })), tokens, List.of());
         server.setPassword("pass123");
 
         EmbeddedChannel first = openWebSocket(server);

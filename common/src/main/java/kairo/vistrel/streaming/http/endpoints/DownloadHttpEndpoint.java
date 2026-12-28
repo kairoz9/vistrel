@@ -1,4 +1,4 @@
-package kairo.vistrel.streaming;
+package kairo.vistrel.streaming.http.endpoints;
 
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.net.URLDecoder;

@@ -6,13 +6,14 @@ import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.ProfileCoordinatorPort;
 import kairo.vistrel.streaming.SessionServer;
-import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
+import kairo.vistrel.streaming.http.HttpRouteTable;
 import kairo.vistrel.streaming.signaling.AccessTokens;
 import kairo.vistrel.streaming.signaling.SignalingDelegate;
 import kairo.vistrel.streaming.signaling.SignalingServer;
 import kairo.vistrel.util.Addresses;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 /**
@@ -26,22 +27,25 @@ public final class NativeSessionServer implements SessionServer {
     /**
      * @param profile          档位协调端口
      * @param textInput        浏览器文本输入出口
-     * @param httpRoutes       信令 HTTP 路由表
+     * @param routeTable       HTTP 路由表
      * @param sessionListeners 活跃会话生命周期监听器
      * @param accessTokens     会话访问令牌登记表，与受保护 HTTP 接口共享同一实例
+     * @param password         与 HTTP 端点共享的访问口令引用
      */
     public NativeSessionServer(
             ProfileCoordinatorPort profile,
             Consumer<String> textInput,
-            List<HttpRoute> httpRoutes,
+            HttpRouteTable routeTable,
             List<SignalingServer.SignalingSessionListener> sessionListeners,
-            AccessTokens accessTokens
+            AccessTokens accessTokens,
+            AtomicReference<String> password
     ) {
         Objects.requireNonNull(profile, "profile 不能为空");
         Objects.requireNonNull(textInput, "textInput 不能为空");
-        Objects.requireNonNull(httpRoutes, "httpRoutes 不能为空");
+        Objects.requireNonNull(routeTable, "routeTable 不能为空");
         Objects.requireNonNull(sessionListeners, "sessionListeners 不能为空");
         Objects.requireNonNull(accessTokens, "accessTokens 不能为空");
+        Objects.requireNonNull(password, "password 不能为空");
         this.signalingServer = new SignalingServer(
                 new SignalingDelegate() {
                     @Override
@@ -77,9 +81,10 @@ public final class NativeSessionServer implements SessionServer {
                 },
                 profile,
                 textInput,
-                httpRoutes,
+                routeTable,
                 sessionListeners,
-                accessTokens
+                accessTokens,
+                password
         );
     }
 

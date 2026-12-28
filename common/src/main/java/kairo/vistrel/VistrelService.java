@@ -18,18 +18,17 @@ import kairo.vistrel.platform.Services;
 import kairo.vistrel.streaming.EncoderCaps;
 import kairo.vistrel.streaming.EncoderChannel;
 import kairo.vistrel.streaming.ClientEvent;
-import kairo.vistrel.streaming.DownloadHttpEndpoint;
-import kairo.vistrel.streaming.OpenH264HttpEndpoint;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.SessionServerFactory;
-import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
+import kairo.vistrel.streaming.http.HttpRouteTable;
+import kairo.vistrel.streaming.http.endpoints.DownloadHttpEndpoint;
+import kairo.vistrel.streaming.http.endpoints.HttpEndpoints;
 import kairo.vistrel.streaming.signaling.AccessTokens;
 import kairo.vistrel.util.Addresses;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -38,6 +37,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import net.minecraft.client.Minecraft;
@@ -126,17 +126,21 @@ public final class VistrelService {
      * 标准启动入口：以全局配置视图 ({@code VistrelConfig::current}) 与默认 Native 实例启动
      */
     public static synchronized void start() {
-        // 会话访问令牌在信令服务与受保护 HTTP 端点之间共享同一实例
+        // 访问口令与会话令牌在信令服务与 HTTP 端点之间共享同一实例
+        AtomicReference<String> password = new AtomicReference<>();
         AccessTokens accessTokens = new AccessTokens();
-        DownloadHttpEndpoint downloadEndpoint =
-                new DownloadHttpEndpoint(accessTokens, List.of(VistrelService::screenshotsDirectory));
-        OpenH264HttpEndpoint openH264Endpoint = new OpenH264HttpEndpoint(accessTokens);
-        List<HttpRoute> httpRoutes = new ArrayList<>();
-        httpRoutes.add(downloadEndpoint.route());
-        httpRoutes.addAll(openH264Endpoint.routes());
+        HttpRouteTable routeTable =
+                HttpEndpoints.assemble(password, accessTokens, List.of(VistrelService::screenshotsDirectory));
         NativeEncoderChannel dataPlane = new NativeEncoderChannel();
         SessionServerFactory serverFactory =
-                (profile, textInput) -> new NativeSessionServer(profile, textInput, httpRoutes, List.of(), accessTokens);
+                (profile, textInput) -> new NativeSessionServer(
+                        profile,
+                        textInput,
+                        routeTable,
+                        List.of(),
+                        accessTokens,
+                        password
+        );
         start(VistrelConfig::current, serverFactory, dataPlane, dataPlane);
     }
 

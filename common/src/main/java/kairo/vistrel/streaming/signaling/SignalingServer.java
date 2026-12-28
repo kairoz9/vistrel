@@ -1,24 +1,20 @@
 package kairo.vistrel.streaming.signaling;
 
 import com.google.gson.Gson;
-import com.google.gson.JsonObject;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.*;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
-import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.websocketx.CloseWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
 import java.io.IOException;
-import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -32,11 +28,7 @@ import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.ProfileCoordinatorPort;
 import kairo.vistrel.streaming.SessionServer;
-import kairo.vistrel.streaming.http.HttpRequest;
-import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable;
-import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
-import kairo.vistrel.streaming.http.HttpWire;
 import kairo.vistrel.util.Addresses;
 
 /**
@@ -46,8 +38,8 @@ public final class SignalingServer {
     /**
      * 活跃信令会话生命周期监听端口
      *
-     * <p>信令服务在活跃连接切换、断开与清理时回调，供会话作用域端口同步归属状态
-     * （如一次性下载票据闸门）。回调在信令通道事件循环上执行，实现不得阻塞。
+     * <p>信令服务在活跃连接切换、断开与清理时回调，供会话作用域端口同步归属状态。
+     * 回调在信令通道事件循环上执行，实现不得阻塞。
      */
     public interface SignalingSessionListener {
         /**
@@ -87,9 +79,9 @@ public final class SignalingServer {
     private final Consumer<String> textInput;
     // 文本输入通道是否开放：关入口即关闭，不放行僵尸连接的迟到文本
     private volatile boolean textInputOpen = true;
-    private final AtomicReference<String> password = new AtomicReference<>(null);
+    private final AtomicReference<String> password;
     private final AtomicReference<Channel> activeChannel = new AtomicReference<>(null);
-    // 装配期固化的路由表：精确优先于前缀，最后回落内置静态兜底
+    // 装配期固化的路由表：由 HttpEndpoints 统一装配
     private final HttpRouteTable routeTable;
     // 活跃会话生命周期监听器：构造期固定，回调在事件循环上按序执行
     private final List<SignalingSessionListener> sessionListeners;
@@ -108,73 +100,29 @@ public final class SignalingServer {
      * @param delegate         信令委托
      * @param profile          档位协调端口：offer 规划 / Answer 落账 / 偏好同步 / 关闭复位经它直达
      * @param textInput        浏览器文本输入出口，非 {@code null}
-     * @param routes           HTTP 路由表（精确优先于前缀），与内置 /api/auth、静态兜底重复或前缀重叠在装配期抛出
+     * @param routeTable       HTTP 路由表，由 {@link kairo.vistrel.streaming.http.endpoints.HttpEndpoints} 装配
      * @param sessionListeners 活跃会话生命周期监听器，非 {@code null} 列表
      * @param accessTokens     会话访问令牌登记表，与受保护 HTTP 接口共享同一实例
-     * @throws IllegalArgumentException 路由重复、兜底重复或前缀重叠时抛出
+     * @param password         与 HTTP 端点共享的访问口令引用
      */
     public SignalingServer(
             SignalingDelegate delegate,
             ProfileCoordinatorPort profile,
             Consumer<String> textInput,
-            List<HttpRoute> routes,
+            HttpRouteTable routeTable,
             List<SignalingSessionListener> sessionListeners,
-            AccessTokens accessTokens
+            AccessTokens accessTokens,
+            AtomicReference<String> password
     ) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.profile = Objects.requireNonNull(profile, "profile");
         this.textInput = Objects.requireNonNull(textInput, "textInput");
+        this.routeTable = Objects.requireNonNull(routeTable, "routeTable");
         this.sessionListeners = List.copyOf(Objects.requireNonNull(sessionListeners, "sessionListeners"));
         this.accessTokens = Objects.requireNonNull(accessTokens, "accessTokens");
-        List<HttpRoute> allRoutes = new ArrayList<>();
-        // 内置认证查询与静态兜底走同一路由分发管线，功能路由不可重复挂载或覆盖
-        allRoutes.add(HttpRoute.get("/api/auth", this::handleAuthQuery));
-        allRoutes.add(HttpRoute.fallback(this::handleStaticFile));
-        for (HttpRoute route : Objects.requireNonNull(routes, "routes")) {
-            allRoutes.add(Objects.requireNonNull(route, "routes 不能包含 null"));
-        }
-        this.routeTable = new HttpRouteTable(allRoutes);
+        this.password = Objects.requireNonNull(password, "password");
         // 显示几何变化唤醒推给浏览器（Answer 已带初值，等值不重发）
         profile.addListener(this::onSessionStateChanged);
-    }
-
-    /**
-     * 内置认证查询：只暴露是否启用，不涉及密码本体
-     */
-    private HttpResponse handleAuthQuery(HttpRequest request) {
-        String expected = password.get();
-        boolean required = expected != null && !expected.isEmpty();
-        JsonObject authInfo = new JsonObject();
-        authInfo.addProperty("passwordRequired", required);
-        return new HttpResponse.Bytes(
-                HttpResponseStatus.OK,
-                "application/json; charset=utf-8",
-                GSON.toJson(authInfo).getBytes(StandardCharsets.UTF_8)
-        );
-    }
-
-    /**
-     * 内置静态资源兜底：类路径 /web/ 下的文件，路径穿越与不存在统一拒绝
-     */
-    private HttpResponse handleStaticFile(HttpRequest request) {
-        String path = request.path().replaceAll("^/+", "");
-        if (path.isEmpty()) {
-            path = "index.html";
-        }
-        if (path.contains("..") || path.contains("\\")) {
-            return new HttpResponse.Error(HttpResponseStatus.FORBIDDEN);
-        }
-        String resourcePath = "/web/" + path;
-        try (InputStream in = getClass().getResourceAsStream(resourcePath)) {
-            if (in == null) {
-                return new HttpResponse.Error(HttpResponseStatus.NOT_FOUND);
-            }
-            byte[] data = in.readAllBytes();
-            return new HttpResponse.Bytes(HttpResponseStatus.OK, HttpWire.contentTypeForPath(path), data);
-        } catch (Exception e) {
-            Constants.LOG.error("读取静态资源异常: {}", resourcePath, e);
-            return new HttpResponse.Error(HttpResponseStatus.INTERNAL_SERVER_ERROR);
-        }
     }
 
     /**
