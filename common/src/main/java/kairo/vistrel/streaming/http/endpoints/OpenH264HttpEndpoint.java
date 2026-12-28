@@ -1,9 +1,7 @@
 package kairo.vistrel.streaming.http.endpoints;
 
-import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import io.netty.handler.codec.http.HttpResponseStatus;
-import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -14,6 +12,7 @@ import java.util.concurrent.Executors;
 import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
+import kairo.vistrel.streaming.http.HttpWire;
 import kairo.vistrel.streaming.natives.OpenH264Loader;
 
 /**
@@ -41,7 +40,6 @@ public final class OpenH264HttpEndpoint {
         OpenH264Loader.InstallResult install(byte[] data);
     }
 
-    private static final Gson GSON = new Gson();
     /**
      * 库操作的串行执行器：哈希与落盘是阻塞 I/O，绝不占用信令事件循环；
      * 单线程让状态查询与安装互不交错，守护线程不阻止 JVM 退出
@@ -106,14 +104,14 @@ public final class OpenH264HttpEndpoint {
         body.addProperty("archiveName", status.archiveName());
         body.addProperty("downloadUrl", status.downloadUrl());
         body.addProperty("licenseUrl", OpenH264Loader.LICENSE_URL);
-        return json(HttpResponseStatus.OK, body);
+        return HttpWire.json(HttpResponseStatus.OK, body);
     }
 
     private CompletionStage<HttpResponse> handleInstall(HttpRequest request) {
         // 作用域内借用请求体：哈希与落盘是阻塞 I/O，整体挪到 worker 执行器
         return CompletableFuture.supplyAsync(() -> request.withBody(data -> {
             if (data.length == 0) {
-                return error(HttpResponseStatus.BAD_REQUEST, "empty_body", "请求体为空");
+                return HttpWire.error(HttpResponseStatus.BAD_REQUEST, "empty_body", "请求体为空");
             }
             return installResponse(library.install(data));
         }), executor);
@@ -126,31 +124,19 @@ public final class OpenH264HttpEndpoint {
                 body.addProperty("ok", true);
                 body.addProperty("message", result.message());
                 body.addProperty("restartRequired", !library.status().loaded());
-                yield json(HttpResponseStatus.OK, body);
+                yield HttpWire.json(HttpResponseStatus.OK, body);
             }
-            case INVALID_FILE -> error(HttpResponseStatus.UNPROCESSABLE_ENTITY, "invalid_file", result.message());
-            case UNSUPPORTED_PLATFORM -> error(
+            case INVALID_FILE -> HttpWire.error(
+                    HttpResponseStatus.UNPROCESSABLE_ENTITY,
+                    "invalid_file",
+                    result.message()
+            );
+            case UNSUPPORTED_PLATFORM -> HttpWire.error(
                     HttpResponseStatus.UNPROCESSABLE_ENTITY,
                     "unsupported_platform",
                     result.message()
             );
-            case IO_ERROR -> error(HttpResponseStatus.INTERNAL_SERVER_ERROR, "io_error", result.message());
+            case IO_ERROR -> HttpWire.error(HttpResponseStatus.INTERNAL_SERVER_ERROR, "io_error", result.message());
         };
-    }
-
-    private static HttpResponse error(HttpResponseStatus status, String code, String message) {
-        JsonObject body = new JsonObject();
-        body.addProperty("ok", false);
-        body.addProperty("code", code);
-        body.addProperty("message", message);
-        return json(status, body);
-    }
-
-    private static HttpResponse json(HttpResponseStatus status, JsonObject body) {
-        return new HttpResponse.Bytes(
-                status,
-                "application/json; charset=utf-8",
-                GSON.toJson(body).getBytes(StandardCharsets.UTF_8)
-        );
     }
 }

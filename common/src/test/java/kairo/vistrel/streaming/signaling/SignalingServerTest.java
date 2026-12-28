@@ -294,9 +294,7 @@ class SignalingServerTest {
     void testWrongPasswordExchangeReturns401AndThrottles() {
         TestServer server = newTestServer(new RecordingDelegate());
         setPassword("pass123");
-        String request =
-                "POST /api/auth HTTP/1.1\r\nHost: embedded\r\nOrigin: http://embedded\r\n"
-                + "Content-Length: 20\r\n\r\n{\"password\":\"WRONG\"}";
+        String request = authPost("WRONG");
         for (int i = 0; i < 5; i++) {
             String response = httpRaw(server, request);
             Assertions.assertTrue(response.startsWith("HTTP/1.1 401"), "错密码必须 401: " + response);
@@ -393,28 +391,16 @@ class SignalingServerTest {
     void testAuthEndpointPasswordExchange() {
         TestServer server = newTestServer(new RecordingDelegate());
         setPassword("pass123");
-        String denied = httpRaw(
-                server,
-                "POST /api/auth HTTP/1.1\r\nHost: embedded\r\nOrigin: http://embedded\r\n"
-                + "Content-Length: 15\r\n\r\n{\"password\":\"\"}"
-        );
+        String denied = httpRaw(server, authPost(""));
         Assertions.assertTrue(denied.startsWith("HTTP/1.1 401"), "启用口令时空口令须 401: " + denied);
 
-        String exchange = httpRaw(
-                server,
-                "POST /api/auth HTTP/1.1\r\nHost: embedded\r\nOrigin: http://embedded\r\n"
-                + "Content-Length: 22\r\n\r\n{\"password\":\"pass123\"}"
-        );
+        String exchange = httpRaw(server, authPost("pass123"));
         Assertions.assertTrue(exchange.startsWith("HTTP/1.1 200"), "正确口令应换得令牌: " + exchange);
         Assertions.assertTrue(exchange.contains("\"ok\":true"), exchange);
         Assertions.assertTrue(exchange.contains("\"token\":\""), exchange);
 
         setPassword("   ");
-        String open = httpRaw(
-                server,
-                "POST /api/auth HTTP/1.1\r\nHost: embedded\r\nOrigin: http://embedded\r\n"
-                + "Content-Length: 15\r\n\r\n{\"password\":\"\"}"
-        );
+        String open = httpRaw(server, authPost(""));
         Assertions.assertTrue(open.startsWith("HTTP/1.1 200"), "空口令即免认证: " + open);
         Assertions.assertTrue(open.contains("\"token\":\""), open);
     }
@@ -610,7 +596,7 @@ class SignalingServerTest {
         String served = httpGet(server, "/probe.json?cache=1");
         Assertions.assertTrue(served.startsWith("HTTP/1.1 200 OK"), "静态资源应经内置兜底路由返回 200: " + served);
         Assertions.assertTrue(
-                hasHeader(served, "Content-Type: application/json; charset=utf-8"),
+                hasHeader(served, "Content-Type: application/json"),
                 "静态资源 Content-Type 必须按扩展名推导: " + served
         );
         Assertions.assertTrue(served.endsWith("{\"probe\":true}\n"), "静态资源响应体必须原样返回: " + served);
@@ -1395,7 +1381,7 @@ class SignalingServerTest {
     }
 
     /**
-     * 会话访问令牌：认证成功下发，HTTP 受保护接口按令牌放行；抢占与断开即时吊销
+     * 会话访问令牌：口令换令牌后由 WS 与 HTTP 携带；抢占与断开即时吊销
      */
     @Test
     void testSessionTokenIssuedOnAuthAndRevokedOnPreemptAndClose() {
@@ -1522,6 +1508,15 @@ class SignalingServerTest {
                 server,
                 "GET /api/token HTTP/1.1\r\nHost: embedded\r\nAuthorization: Bearer " + token + "\r\n\r\n"
         );
+    }
+
+    private static String authPost(String password) {
+        String body = "{\"password\":\"" + password + "\"}";
+        return "POST /api/auth HTTP/1.1\r\nHost: embedded\r\nOrigin: http://embedded\r\n"
+                + "Content-Length: "
+                + body.getBytes(StandardCharsets.UTF_8).length
+                + "\r\n\r\n"
+                + body;
     }
 
     private static String httpRaw(TestServer server, String requestText) {

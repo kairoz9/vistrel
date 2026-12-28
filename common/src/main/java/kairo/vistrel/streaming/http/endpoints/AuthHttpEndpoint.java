@@ -1,6 +1,5 @@
 package kairo.vistrel.streaming.http.endpoints;
 
-import com.google.gson.Gson;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -19,6 +18,7 @@ import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRouteMiddleware;
+import kairo.vistrel.streaming.http.HttpWire;
 
 /**
  * 认证端点：负责口令核验与口令换令牌
@@ -27,8 +27,6 @@ import kairo.vistrel.streaming.http.HttpRouteTable.HttpRouteMiddleware;
  * 口令由外部供应者提供，改密即吊销既有令牌；令牌准入核验由 {@link HttpEndpoints.AuthMiddleware} 执行。
  */
 public final class AuthHttpEndpoint {
-    private static final Gson GSON = new Gson();
-    private static final String JSON_CONTENT_TYPE = "application/json; charset=utf-8";
     private final Supplier<String> password;
     private final AuthThrottle throttle = new AuthThrottle();
 
@@ -59,7 +57,7 @@ public final class AuthHttpEndpoint {
 
     private HttpRouteMiddleware throttleExchange() {
         return (request, next) -> {
-            String ip = request.clientIp() != null ? request.clientIp() : "unknown";
+            String ip = Objects.requireNonNullElse(request.clientIp(), "unknown");
             AuthThrottle.Attempt attempt = throttle.tryBegin(ip);
             if (attempt == null) {
                 return CompletableFuture.completedFuture(new HttpResponse.Error(HttpResponseStatus.TOO_MANY_REQUESTS));
@@ -87,7 +85,7 @@ public final class AuthHttpEndpoint {
         try {
             parsed = JsonParser.parseString(new String(request.body(), StandardCharsets.UTF_8));
         } catch (RuntimeException e) {
-            return error(HttpResponseStatus.BAD_REQUEST, "invalid_request", "请求体不是合法 JSON");
+            return HttpWire.error(HttpResponseStatus.BAD_REQUEST, "invalid_request", "请求体不是合法 JSON");
         }
         String candidate = "";
         if (parsed != null && parsed.isJsonObject()) {
@@ -96,17 +94,17 @@ public final class AuthHttpEndpoint {
                 try {
                     candidate = field.getAsString();
                 } catch (RuntimeException e) {
-                    return error(HttpResponseStatus.BAD_REQUEST, "invalid_request", "password 字段必须为字符串");
+                    return HttpWire.error(HttpResponseStatus.BAD_REQUEST, "invalid_request", "password 字段必须为字符串");
                 }
             }
         }
         if (!verifyPassword(candidate)) {
-            return error(HttpResponseStatus.UNAUTHORIZED, "unauthorized", "密码错误，请重新输入");
+            return HttpWire.error(HttpResponseStatus.UNAUTHORIZED, "unauthorized", "密码错误，请重新输入");
         }
         JsonObject body = new JsonObject();
         body.addProperty("ok", true);
         body.addProperty("token", issueToken());
-        return json(HttpResponseStatus.OK, body);
+        return HttpWire.json(HttpResponseStatus.OK, body);
     }
 
     private boolean verifyPassword(String candidate) {
@@ -122,18 +120,6 @@ public final class AuthHttpEndpoint {
                 expected.getBytes(StandardCharsets.UTF_8),
                 candidate.trim().getBytes(StandardCharsets.UTF_8)
         );
-    }
-
-    private static HttpResponse json(HttpResponseStatus status, JsonObject body) {
-        return new HttpResponse.Bytes(status, JSON_CONTENT_TYPE, GSON.toJson(body).getBytes(StandardCharsets.UTF_8));
-    }
-
-    private static HttpResponse error(HttpResponseStatus status, String code, String message) {
-        JsonObject body = new JsonObject();
-        body.addProperty("ok", false);
-        body.addProperty("code", code);
-        body.addProperty("message", message);
-        return json(status, body);
     }
 
     /**

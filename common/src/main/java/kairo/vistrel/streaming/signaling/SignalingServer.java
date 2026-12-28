@@ -146,15 +146,12 @@ public final class SignalingServer extends SimpleChannelInboundHandler<TextWebSo
         if (result == null) {
             result = NativeResult.error(true, "Signaling delegate negotiate offer failed");
         }
-        boolean active = activeChannel.get() == ctx.channel() && ctx.channel().isActive();
-        if (!result.ok() || result.data() == null) {
-            if (active) {
-                String message = result.message() != null ? result.message() : "协商被拒绝";
-                ctx.writeAndFlush(new TextWebSocketFrame(SignalingMessages.errorText(message, result.retryable())));
-            }
+        if (activeChannel.get() != ctx.channel() || !ctx.channel().isActive()) {
             return;
         }
-        if (!active) {
+        if (!result.ok() || result.data() == null) {
+            String message = result.message() != null ? result.message() : "协商被拒绝";
+            ctx.writeAndFlush(new TextWebSocketFrame(SignalingMessages.errorText(message, result.retryable())));
             return;
         }
         String answerJson = result.data().toString();
@@ -281,11 +278,12 @@ public final class SignalingServer extends SimpleChannelInboundHandler<TextWebSo
      */
     public void activateSession(Channel channel) {
         Channel prev = activeChannel.getAndSet(channel);
-        if (prev != null && prev != channel) {
+        boolean preempted = prev != null && prev != channel;
+        if (preempted) {
             notifyListeners("onSessionClosed", listener -> listener.onSessionClosed(prev.id().asLongText()));
         }
         notifyListeners("onSessionActivated", listener -> listener.onSessionActivated(channel.id().asLongText()));
-        if (prev != null && prev != channel && prev.isActive()) {
+        if (preempted && prev.isActive()) {
             prev.writeAndFlush(new CloseWebSocketFrame(4001, "Preempted by new session")).addListener(
                     ChannelFutureListener.CLOSE
             );

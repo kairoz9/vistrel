@@ -1,10 +1,7 @@
 package kairo.vistrel.streaming.http.endpoints;
 
-import com.google.gson.Gson;
-import com.google.gson.JsonObject;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -72,13 +69,17 @@ public final class HttpEndpoints {
      */
     public static final class AuthMiddleware implements HttpRouteMiddleware {
         private static final String BEARER_PREFIX = "Bearer ";
-        private static final Gson GSON = new Gson();
 
         @Override
         public CompletionStage<HttpResponse> handle(HttpRequest request, AsyncHttpRouteHandler next) {
-            return validBearer(request.header("authorization"))
-                    ? next.handle(request)
-                    : CompletableFuture.completedFuture(unauthorized());
+            if (!validBearer(request.header("authorization"))) {
+                return CompletableFuture.completedFuture(HttpWire.error(
+                        HttpResponseStatus.UNAUTHORIZED,
+                        "unauthorized",
+                        "认证失效，请重新连接"
+                ));
+            }
+            return next.handle(request);
         }
 
         /**
@@ -94,18 +95,6 @@ public final class HttpEndpoints {
                 return false;
             }
             return AccessTokens.verify(header.substring(BEARER_PREFIX.length()).trim()) != null;
-        }
-
-        private HttpResponse unauthorized() {
-            JsonObject body = new JsonObject();
-            body.addProperty("ok", false);
-            body.addProperty("code", "unauthorized");
-            body.addProperty("message", "认证失效，请重新连接");
-            return new HttpResponse.Bytes(
-                    HttpResponseStatus.UNAUTHORIZED,
-                    "application/json; charset=utf-8",
-                    GSON.toJson(body).getBytes(StandardCharsets.UTF_8)
-            );
         }
     }
 

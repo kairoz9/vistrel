@@ -73,7 +73,7 @@ function backendLabel(backend) {
 }
 
 /**
- * 下载文件：fetch 一次性链接并以指定文件名保存
+ * 下载文件：携带会话访问令牌拉取受保护下载路径并以指定文件名保存
  *
  * @param {string} url 同源受保护下载路径
  * @param {string} name 下载文件名
@@ -968,14 +968,14 @@ export class UIManager {
      * 展示截图已保存提示
      *
      * @param {string} name 带 vistrel- 前缀的下载文件名
-     * @param {string} url 同源一次性下载路径
+     * @param {string} url 同源受保护下载路径
      */
     showScreenshotNotice(name, url) {
         this.showDownloadNotice("已保存截图", name, url);
     }
 
     /**
-     * 展示通用下载提示：10 秒自动收起，点击「下载」立即收起并异步拉取一次性链接
+     * 展示通用下载提示：10 秒自动收起，点击「下载」立即收起并异步拉取受保护下载路径
      *
      * @param {string} title 通知卡片标题
      * @param {string} name 下载文件名

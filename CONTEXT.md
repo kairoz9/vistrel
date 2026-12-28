@@ -418,7 +418,7 @@ The signaling-facing port (`ProfileCoordinatorPort`) implemented by the Java pro
 _Avoid_: Profile Controller, Profile Command, Profile Service
 
 **Session Server**:
-The Java control-plane network service contract (`SessionServer`): lifecycle (`start` / `stop` / `stopAccepting`), **Session Password** and audio-bitrate configuration, and downstream control events (`pushEvent`). Wiring collaborators stay off this interface: each instance receives its `ProfileCoordinatorPort` and browser text-input sink at construction through `SessionServerFactory`, and the composition root creates a fresh instance on every start (including auto-restart) so all collaborators are final for that instance's lifetime. `InputInjector.enqueueText` gates browser text input on the streaming probe and truncates it to 8192 characters, so late frames from closing connections are dropped at the input side.
+The Java control-plane network service contract (`SessionServer`): lifecycle (`start` / `stop` / `stopAccepting`), audio-bitrate configuration, and downstream control events (`pushEvent`). Wiring collaborators stay off this interface: each instance receives its `ProfileCoordinatorPort` and browser text-input sink at construction through `SessionServerFactory`, and the composition root creates a fresh instance on every start (including auto-restart) so all collaborators are final for that instance's lifetime. `InputInjector.enqueueText` gates browser text input on the streaming probe and truncates it to 8192 characters, so late frames from closing connections are dropped at the input side.
 _Avoid_: StreamServer, SessionManager, service setters, wire hooks
 
 **Session Server Factory**:

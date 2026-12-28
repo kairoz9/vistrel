@@ -31,7 +31,6 @@ public final class EmbeddedHttpServer {
     private EventLoopGroup workerGroup;
     private Channel serverChannel;
     private volatile boolean running = false;
-    private volatile boolean accepting = false;
 
     /**
      * @param handlerFactory 每条连接调用一次，返回该连接专属的 Netty handler 链
@@ -79,7 +78,6 @@ public final class EmbeddedHttpServer {
 
         serverChannel = b.bind(new InetSocketAddress(bindTo, port)).sync().channel();
         running = true;
-        accepting = true;
     }
 
     /**
@@ -96,10 +94,9 @@ public final class EmbeddedHttpServer {
      * 停止接客：关闭监听端口与全部已接入连接，Netty 线程组保持存活供 {@link #stop()} 收尾；幂等
      */
     public synchronized void stopAccepting() {
-        if (!accepting) {
+        if (serverChannel == null) {
             return;
         }
-        accepting = false;
         beforeShutdown.run();
         // 有界等待端口与连接释放：紧随的重启才能确定性 bind 成功
         channels.close().awaitUninterruptibly(1, TimeUnit.SECONDS);

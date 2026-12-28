@@ -43,7 +43,7 @@ public sealed interface HttpResponse permits HttpResponse.Bytes, HttpResponse.Fi
      * @param status 错误状态
      */
     static void sendError(ChannelHandlerContext ctx, HttpResponseStatus status) {
-        new Error(status).writeTo(ctx);
+        send(ctx, new Error(status));
     }
 
     /**
@@ -79,11 +79,6 @@ public sealed interface HttpResponse permits HttpResponse.Bytes, HttpResponse.Fi
             requireHeaderValue(contentType, "contentType");
             Objects.requireNonNull(body, "body");
             body = body.clone();
-        }
-
-        @Override
-        public HttpResponseStatus status() {
-            return status;
         }
 
         @Override
@@ -167,16 +162,11 @@ public sealed interface HttpResponse permits HttpResponse.Bytes, HttpResponse.Fi
         }
 
         @Override
-        public HttpResponseStatus status() {
-            return status;
-        }
-
-        @Override
         public void writeTo(ChannelHandlerContext ctx) {
             sendResponse(
                     ctx,
                     status,
-                    "text/plain; charset=utf-8",
+                    "text/plain",
                     (status.code() + " " + status.reasonPhrase()).getBytes(StandardCharsets.UTF_8)
             );
         }

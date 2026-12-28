@@ -72,7 +72,7 @@ class OpenH264HttpEndpointTest {
     private static JsonObject json(HttpResponse response) {
         Assertions.assertInstanceOf(HttpResponse.Bytes.class, response);
         HttpResponse.Bytes bytes = (HttpResponse.Bytes) response;
-        Assertions.assertEquals("application/json; charset=utf-8", bytes.contentType());
+        Assertions.assertEquals("application/json", bytes.contentType());
         return JsonParser
             .parseString(new String(bytes.body(), java.nio.charset.StandardCharsets.UTF_8))
             .getAsJsonObject();

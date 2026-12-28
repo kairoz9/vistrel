@@ -210,15 +210,11 @@ export class StreamingSession {
         this.currentPassword = password;
         this.clearReconnectTimer();
 
-        // 先摘旧引用再关闭：旧连接的 onclose 迟到时必须因归属不符被忽略
-        const previousWs = this.ws;
-        this.ws = null;
-        closeQuietly(previousWs);
+        this.detachWebSocket();
         this.cleanupPeer();
 
         this.setStatus(ConnectStatus.CONNECTING);
 
-        let token;
         try {
             const response = await fetch("/api/auth", {
                 method: "POST",
@@ -230,16 +226,14 @@ export class StreamingSession {
                 this.failAuth(data && data.message ? data.message : "认证失败，请重新输入");
                 return;
             }
-            token = data.token;
+            if (startId !== this.startId) return;
+            this.authToken = data.token;
         } catch {
             this.failAuth("无法连接主机，请稍后重试");
-            return;
         }
-        if (startId !== this.startId) return;
-        this.authToken = token;
 
         const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
-        const ws = new WebSocket(`${wsProtocol}//${location.host}/ws`, ["vistrel", token]);
+        const ws = new WebSocket(`${wsProtocol}//${location.host}/ws`, ["vistrel", this.authToken]);
         this.ws = ws;
 
         // 事件归属守卫：每次 start 都换新 socket，旧 socket 迟到的 onopen/onmessage/onclose
@@ -288,10 +282,15 @@ export class StreamingSession {
         this.authToken = null;
         this.clearReconnectTimer();
         this.cleanupPeer();
+        this.detachWebSocket();
+        this.setAuth({ ok: false, message });
+    }
+
+    /** 先摘旧引用再关闭：旧连接的 onclose 迟到时必须因归属不符被忽略 */
+    detachWebSocket() {
         const ws = this.ws;
         this.ws = null;
         closeQuietly(ws);
-        this.setAuth({ ok: false, message });
     }
 
     trySendOffer() {

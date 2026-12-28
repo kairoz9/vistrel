@@ -179,15 +179,14 @@ public final class ChannelPipelineFactory {
                 return;
             }
             if (msg instanceof io.netty.handler.codec.http.HttpRequest req) {
+                cancel();
                 if (req.decoderResult().isFailure()
                         || req.headers().getAll(HttpHeaderNames.CONTENT_LENGTH).size() > 1
                         || req.headers().contains(HttpHeaderNames.TRANSFER_ENCODING)) {
                     rejected = true;
-                    cancel();
                     HttpResponse.sendError(ctx, HttpResponseStatus.BAD_REQUEST);
                     return;
                 }
-                cancel();
                 if (HttpUtil.getContentLength(req, -1) != 0) {
                     timer = ctx
                         .executor()
