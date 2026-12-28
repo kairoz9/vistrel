@@ -31,7 +31,6 @@ import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
-import kairo.vistrel.streaming.http.HttpResponseWriter;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.signaling.SignalingMessages.Candidate;
 import kairo.vistrel.streaming.signaling.SignalingMessages.Inbound;
@@ -62,7 +61,7 @@ final class SignalingChannelHandler {
                 new HttpObjectAggregator(MAX_HTTP_BODY_BYTES) {
             @Override
             protected void handleOversizedMessage(ChannelHandlerContext ctx, HttpMessage oversized) {
-                HttpResponseWriter.sendError(ctx, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE);
+                HttpResponse.sendError(ctx, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE);
             }
         },
                 new UpgradeGuard(server),
@@ -92,7 +91,7 @@ final class SignalingChannelHandler {
 
     private static void reject(FullHttpRequest req, ChannelHandlerContext ctx, HttpResponseStatus status) {
         req.release();
-        HttpResponseWriter.sendError(ctx, status);
+        HttpResponse.sendError(ctx, status);
     }
 
     /**
@@ -162,7 +161,7 @@ final class SignalingChannelHandler {
                         || req.headers().contains(HttpHeaderNames.TRANSFER_ENCODING)) {
                     rejected = true;
                     cancel();
-                    HttpResponseWriter.sendError(ctx, HttpResponseStatus.BAD_REQUEST);
+                    HttpResponse.sendError(ctx, HttpResponseStatus.BAD_REQUEST);
                     return;
                 }
                 cancel();
@@ -369,7 +368,7 @@ final class SignalingChannelHandler {
                 return;
             }
             if (req.decoderResult().isFailure()) {
-                HttpResponseWriter.sendError(ctx, HttpResponseStatus.BAD_REQUEST);
+                HttpResponse.sendError(ctx, HttpResponseStatus.BAD_REQUEST);
                 return;
             }
             responded = true;
@@ -377,7 +376,7 @@ final class SignalingChannelHandler {
             String path = cleanUri(req.uri());
             HttpRoute route = server.routeTable().match(method, path);
             if (route == null) {
-                HttpResponseWriter.sendError(
+                HttpResponse.sendError(
                         ctx,
                         "GET".equals(method) ? HttpResponseStatus.NOT_FOUND : HttpResponseStatus.METHOD_NOT_ALLOWED
                 );
@@ -386,7 +385,7 @@ final class SignalingChannelHandler {
             String origin = req.headers().get(HttpHeaderNames.ORIGIN);
             String host = req.headers().get(HttpHeaderNames.HOST);
             if (!"GET".equals(method) && !isSameOrigin(origin, host)) {
-                HttpResponseWriter.sendError(ctx, HttpResponseStatus.FORBIDDEN);
+                HttpResponse.sendError(ctx, HttpResponseStatus.FORBIDDEN);
                 return;
             }
             Map<String, String> headers = new LinkedHashMap<>();
@@ -406,7 +405,7 @@ final class SignalingChannelHandler {
                 stage = route.handle(request);
             } catch (Throwable t) {
                 Constants.LOG.error("HTTP 路由处理异常: {}", request.path(), t);
-                HttpResponseWriter.sendError(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR);
+                HttpResponse.sendError(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR);
                 return;
             }
             stage.whenComplete((response, error) -> {
@@ -423,15 +422,15 @@ final class SignalingChannelHandler {
         private void finishRoute(ChannelHandlerContext ctx, HttpRequest request, HttpResponse response, Throwable error) {
             if (error != null) {
                 Constants.LOG.error("HTTP 路由处理异常: {}", request.path(), error);
-                HttpResponseWriter.sendError(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR);
+                HttpResponse.sendError(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR);
                 return;
             }
             if (response == null) {
                 Constants.LOG.error("HTTP 路由返回空响应: {}", request.path());
-                HttpResponseWriter.sendError(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR);
+                HttpResponse.sendError(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR);
                 return;
             }
-            HttpResponseWriter.send(ctx, response);
+            HttpResponse.send(ctx, response);
         }
 
         @Override

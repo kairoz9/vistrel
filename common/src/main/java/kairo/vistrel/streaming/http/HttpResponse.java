@@ -1,17 +1,58 @@
 package kairo.vistrel.streaming.http;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.DefaultFileRegion;
+import io.netty.handler.codec.http.DefaultFullHttpResponse;
+import io.netty.handler.codec.http.DefaultHttpResponse;
+import io.netty.handler.codec.http.FullHttpResponse;
+import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpStatusClass;
+import io.netty.handler.codec.http.HttpVersion;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Objects;
 
 /**
- * HTTP 路由响应：功能路由的返回值，只暴露有限的安全响应形态
+ * HTTP 路由响应：功能路由的返回值，只暴露有限的安全响应形态，并负责写出到 Netty 连接
  *
  * <p>响应头由服务端统一拼装并强制关闭连接；功能侧不能自定义任意头。
  * 所有文本字段在构造期校验，含控制字符直接拒绝，防止响应头注入。
  */
 public sealed interface HttpResponse permits HttpResponse.Bytes, HttpResponse.File, HttpResponse.Error {
+    /**
+     * 写出路由响应并按类型收尾连接
+     *
+     * @param ctx      连接上下文
+     * @param response 路由处理器返回的非空响应
+     */
+    static void send(ChannelHandlerContext ctx, HttpResponse response) {
+        response.writeTo(ctx);
+    }
+
+    /**
+     * 写出纯文本错误应答：body 由状态码与原因短语自动拼装
+     *
+     * @param ctx    连接上下文
+     * @param status 错误状态
+     */
+    static void sendError(ChannelHandlerContext ctx, HttpResponseStatus status) {
+        new Error(status).writeTo(ctx);
+    }
+
+    /**
+     * 将本响应序列化到连接并关闭
+     *
+     * @param ctx 连接上下文
+     */
+    void writeTo(ChannelHandlerContext ctx);
+
     /**
      * 内存响应：状态行 + Content-Type + 给定字节体
      *
@@ -32,12 +73,17 @@ public sealed interface HttpResponse permits HttpResponse.Bytes, HttpResponse.Fi
             Objects.requireNonNull(body, "body");
             body = body.clone();
         }
+
+        @Override
+        public void writeTo(ChannelHandlerContext ctx) {
+            sendResponse(ctx, status, contentType, body);
+        }
     }
 
     /**
      * 文件响应：以 200 OK 零拷贝流式返回本地文件附件
      *
-     * <p>文件不存在或不可读时由服务端统一回 404；下载名由服务端过滤控制字符与引号。
+     * <p>文件不存在或不可读时统一回 404；下载名由服务端过滤控制字符与引号。
      *
      * @param file         已落盘文件
      * @param downloadName 附件下载文件名
@@ -50,6 +96,39 @@ public sealed interface HttpResponse permits HttpResponse.Bytes, HttpResponse.Fi
             Objects.requireNonNull(file, "file");
             Objects.requireNonNull(downloadName, "downloadName");
             requireHeaderValue(contentType, "contentType");
+        }
+
+        @Override
+        public void writeTo(ChannelHandlerContext ctx) {
+            if (!Files.isRegularFile(file)) {
+                HttpResponse.sendError(ctx, HttpResponseStatus.NOT_FOUND);
+                return;
+            }
+            long size;
+            try {
+                size = Files.size(file);
+            } catch (IOException e) {
+                HttpResponse.sendError(ctx, HttpResponseStatus.NOT_FOUND);
+                return;
+            }
+            DefaultFileRegion region = new DefaultFileRegion(file.toFile(), 0, size);
+            io.netty.handler.codec.http.HttpResponse out =
+                    new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
+            out.headers().set(HttpHeaderNames.CONTENT_TYPE, contentType);
+            out.headers().set(HttpHeaderNames.CONTENT_LENGTH, Long.toString(size));
+            out.headers().set(HttpHeaderNames.CONTENT_DISPOSITION, HttpWire.attachmentDisposition(downloadName));
+            out.headers().set(HttpHeaderNames.CACHE_CONTROL, HttpHeaderValues.NO_STORE);
+            out.headers().set("X-Content-Type-Options", "nosniff");
+            out.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
+            try {
+                ctx.write(out);
+                ctx
+                    .writeAndFlush(region)
+                    .addListener(future -> ctx.close());
+            } catch (Throwable t) {
+                region.release();
+                ctx.close();
+            }
         }
     }
 
@@ -69,6 +148,30 @@ public sealed interface HttpResponse permits HttpResponse.Bytes, HttpResponse.Fi
             }
             requireHeaderValue(status.reasonPhrase(), "reasonPhrase");
         }
+
+        @Override
+        public void writeTo(ChannelHandlerContext ctx) {
+            sendResponse(
+                    ctx,
+                    status,
+                    "text/plain; charset=utf-8",
+                    (status.code() + " " + status.reasonPhrase()).getBytes(StandardCharsets.UTF_8)
+            );
+        }
+    }
+
+    private static void sendResponse(
+            ChannelHandlerContext ctx,
+            HttpResponseStatus status,
+            String contentType,
+            byte[] body
+    ) {
+        ByteBuf content = Unpooled.wrappedBuffer(body);
+        FullHttpResponse out = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, status, content);
+        out.headers().set(HttpHeaderNames.CONTENT_TYPE, contentType);
+        out.headers().set(HttpHeaderNames.CONTENT_LENGTH, Integer.toString(content.readableBytes()));
+        out.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
+        ctx.writeAndFlush(out).addListener(ChannelFutureListener.CLOSE);
     }
 
     private static void requireHeaderValue(String value, String name) {

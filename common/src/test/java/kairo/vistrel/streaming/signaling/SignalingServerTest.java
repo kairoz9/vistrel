@@ -10,7 +10,6 @@ import kairo.vistrel.streaming.http.endpoints.DownloadHttpEndpoint;
 import kairo.vistrel.streaming.http.endpoints.HttpEndpoints;
 import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
-import kairo.vistrel.streaming.http.HttpResponseWriter;
 import kairo.vistrel.streaming.http.HttpRouteTable;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRouteHandler;
@@ -1787,7 +1786,7 @@ class SignalingServerTest {
         EmbeddedChannel asyncFailure = new EmbeddedChannel(new ChannelInboundHandlerAdapter() {
             @Override
             public void channelRead(ChannelHandlerContext ctx, Object msg) {
-                HttpResponseWriter.send(ctx, response);
+                HttpResponse.send(ctx, response);
                 ReferenceCountUtil.release(msg);
             }
         }) {
