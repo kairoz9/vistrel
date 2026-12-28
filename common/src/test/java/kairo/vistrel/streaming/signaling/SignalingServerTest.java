@@ -196,12 +196,10 @@ class SignalingServerTest {
         }
 
         void stopAccepting() {
-            signaling.stopAccepting();
             http.stopAccepting();
         }
 
         void stop() {
-            signaling.stopAccepting();
             http.stop();
         }
 
@@ -474,20 +472,6 @@ class SignalingServerTest {
         Assertions.assertTrue(received.isEmpty(), "未认证会话的输入文本必须丢弃");
     }
 
-    @Test
-    void testTextInputDroppedAfterStopAccepting() {
-        List<String> received = new CopyOnWriteArrayList<>();
-        TestServer server = newTestServer(new RecordingDelegate(), received::add);
-        setPassword("pass123");
-
-        EmbeddedChannel ch = authenticatedWebSocket(server);
-        server.stopAccepting();
-        String payload = "{\"type\":\"text_input\",\"text\":\"迟到\"}";
-        ch.writeInbound(Unpooled.wrappedBuffer(maskedTextFrame(payload)));
-        Assertions.assertTrue(received.isEmpty(), "关入口后迟到文本必须丢弃");
-        ch.finishAndReleaseAll();
-    }
-
     /**
      * 换档推送：Answer 携带显示几何初值，只有几何实际变化的唤醒才下发
      */
@@ -548,26 +532,6 @@ class SignalingServerTest {
             Thread.sleep(10);
         }
         return null;
-    }
-
-    @Test
-    void testTextInputTruncatedToTransportLimit() {
-        List<String> received = new CopyOnWriteArrayList<>();
-        TestServer server = newTestServer(new RecordingDelegate(), received::add);
-        setPassword("pass123");
-
-        EmbeddedChannel ch = authenticatedWebSocket(server);
-        // 反向剪贴板：常规粘贴长度（300 字符，低于 8192 上限）必须原样送达
-        String paste = "字".repeat(300);
-        ch.writeInbound(Unpooled.wrappedBuffer(maskedTextFrame("{\"type\":\"text_input\",\"text\":\"" + paste + "\"}")));
-        String longText = "字".repeat(9000);
-        ch.writeInbound(Unpooled.wrappedBuffer(
-                maskedTextFrame("{\"type\":\"text_input\",\"text\":\"" + longText + "\"}")
-        ));
-        Assertions.assertEquals(2, received.size(), "两条输入文本都应送达");
-        Assertions.assertEquals(300, received.get(0).length(), "常规粘贴必须原样送达");
-        Assertions.assertEquals(8192, received.get(1).length(), "超长文本必须截断到传输上限");
-        ch.finishAndReleaseAll();
     }
 
     @Test
@@ -1399,11 +1363,6 @@ class SignalingServerTest {
             public void onSessionClosed(String owner) {
                 throw new IllegalStateException("listener boom");
             }
-
-            @Override
-            public void onSessionsCleared() {
-                throw new IllegalStateException("listener boom");
-            }
         };
         SignalingServer.SignalingSessionListener recording = new SignalingServer.SignalingSessionListener() {
             @Override
@@ -1414,11 +1373,6 @@ class SignalingServerTest {
             @Override
             public void onSessionClosed(String owner) {
                 events.add("closed");
-            }
-
-            @Override
-            public void onSessionsCleared() {
-                events.add("cleared");
             }
         };
         TestServer server = newRouteServer(List.of(), auth, List.of(failing, recording));
@@ -1432,14 +1386,9 @@ class SignalingServerTest {
                     events,
                     "抢占必须先关闭旧会话再激活新会话，且关闭事件不得因连接收尾重复"
             );
-            server.stopAccepting();
-            Assertions.assertEquals(
-                    List.of("activated", "closed", "activated", "cleared"),
-                    events,
-                    "关入口必须清理全部会话且不再补发单会话关闭"
-            );
             first.finishAndReleaseAll();
             second.finishAndReleaseAll();
+            Assertions.assertEquals(List.of("activated", "closed", "activated", "closed"), events, "活跃连接收尾必须报告关闭");
         } finally {
             server.stop();
         }

@@ -167,6 +167,20 @@ class InputInjectorTest {
     }
 
     @Test
+    void testTextInputTruncatedToTransportLimit() {
+        MockAdapter adapter = new MockAdapter();
+        InputInjector injector = newInjector(adapter);
+        String paste = "字".repeat(300);
+        String longText = "字".repeat(9000);
+
+        injector.enqueueText(paste);
+        injector.enqueueText(longText);
+        injector.drainText(null, 0L);
+        Assertions.assertEquals(300, adapter.logs.get(0).length() - "Text:".length(), "常规粘贴必须原样送达");
+        Assertions.assertEquals(8192, adapter.logs.get(1).length() - "Text:".length(), "超长文本必须截断到传输上限");
+    }
+
+    @Test
     void testStreamingExitDiscardsPendingText() {
         MockAdapter adapter = new MockAdapter();
         InputInjector injector = newInjector(adapter);

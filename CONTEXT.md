@@ -418,7 +418,7 @@ The signaling-facing port (`ProfileCoordinatorPort`) implemented by the Java pro
 _Avoid_: Profile Controller, Profile Command, Profile Service
 
 **Session Server**:
-The Java control-plane network service contract (`SessionServer`): lifecycle (`start` / `stop` / `stopAccepting`), **Session Password** and audio-bitrate configuration, and downstream control events (`pushEvent`). Wiring collaborators stay off this interface: each instance receives its `ProfileCoordinatorPort` and browser text-input sink at construction through `SessionServerFactory`, and the composition root creates a fresh instance on every start (including auto-restart) so all collaborators are final for that instance's lifetime. `SignalingServer` closes its text-input intake in `stopAccepting()`, dropping late frames from closing connections.
+The Java control-plane network service contract (`SessionServer`): lifecycle (`start` / `stop` / `stopAccepting`), **Session Password** and audio-bitrate configuration, and downstream control events (`pushEvent`). Wiring collaborators stay off this interface: each instance receives its `ProfileCoordinatorPort` and browser text-input sink at construction through `SessionServerFactory`, and the composition root creates a fresh instance on every start (including auto-restart) so all collaborators are final for that instance's lifetime. `InputInjector.enqueueText` gates browser text input on the streaming probe and truncates it to 8192 characters, so late frames from closing connections are dropped at the input side.
 _Avoid_: StreamServer, SessionManager, service setters, wire hooks
 
 **Session Server Factory**:
@@ -434,7 +434,7 @@ The self-contained signed bearer token issued by `AuthHttpEndpoint` on `POST /ap
 _Avoid_: API key, Session cookie, Bearer secret
 
 **Signaling Session Listener**:
-The active-session lifecycle port (`SignalingServer.SignalingSessionListener`) observed by the signaling server on activation, close/preemption and clear, invoked serially on the channel event loop with an opaque session identity (the active channel's string ID); failures of one listener are isolated so they cannot abort session establishment. `SignalingServer` tracks only the active channel, staying independent of feature ports; `ChannelPipelineFactory`'s `UpgradeAuthGuard` holds the verified session ID for the upgrade and registers a channel-close hook calling `AccessTokens.revoke(sessionId)`, so token revocation follows the authenticated connection without carrying session IDs into signaling.
+The active-session lifecycle port (`SignalingServer.SignalingSessionListener`) observed by the signaling server on activation and close/preemption, invoked serially on the channel event loop with an opaque session identity (the active channel's string ID); failures of one listener are isolated so they cannot abort session establishment. `SignalingServer` is a `@Sharable` Netty inbound handler that tracks only the active channel and dispatches WebSocket messages directly to `SignalingDelegate`, `ProfileCoordinatorPort` and the text-input sink, staying independent of feature ports; `ChannelPipelineFactory`'s `UpgradeAuthGuard` holds the verified session ID for the upgrade and registers a channel-close hook calling `AccessTokens.revoke(sessionId)`, so token revocation follows the authenticated connection without carrying session IDs into signaling.
 _Avoid_: Session hook, WebSocket listener
 
 **Session State**:

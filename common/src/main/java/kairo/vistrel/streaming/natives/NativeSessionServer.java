@@ -111,7 +111,6 @@ public final class NativeSessionServer implements SessionServer {
         }
         try {
             AccessTokens.rotateKey();
-            signalingServer.stopAccepting();
             httpServer.stop();
             NativeBridge.stopEngine();
         } catch (Throwable t) {
@@ -132,7 +131,6 @@ public final class NativeSessionServer implements SessionServer {
     @Override
     public void stopAccepting() {
         if (running) {
-            signalingServer.stopAccepting();
             httpServer.stopAccepting();
         }
     }

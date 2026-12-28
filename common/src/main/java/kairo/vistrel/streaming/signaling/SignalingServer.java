@@ -3,6 +3,9 @@ package kairo.vistrel.streaming.signaling;
 import com.google.gson.Gson;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelHandler.Sharable;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.handler.codec.http.websocketx.CloseWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
 import java.util.List;
@@ -16,15 +19,25 @@ import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.ProfileCoordinatorPort;
 import kairo.vistrel.streaming.SessionServer;
+import kairo.vistrel.streaming.signaling.SignalingMessages.Candidate;
+import kairo.vistrel.streaming.signaling.SignalingMessages.Inbound;
+import kairo.vistrel.streaming.signaling.SignalingMessages.Offer;
+import kairo.vistrel.streaming.signaling.SignalingMessages.Settings;
+import kairo.vistrel.streaming.signaling.SignalingMessages.TextInput;
+import kairo.vistrel.streaming.signaling.SignalingMessages.Viewport;
 
 /**
- * 信令会话协调：活跃会话抢占、生命周期监听与显示几何推送
+ * 信令会话协调与 WebSocket 入站消息处理：活跃会话抢占、生命周期监听、显示几何推送与 offer 协商
+ *
+ * <p>{@code @Sharable}：实例按服务一份、挂载到每条连接的 handler 链；所有字段均为服务级共享状态，
+ * 连接身份一律由 {@link ChannelHandlerContext#channel()} 提供，不持有逐连接可变状态。
  */
-public final class SignalingServer {
+@Sharable
+public final class SignalingServer extends SimpleChannelInboundHandler<TextWebSocketFrame> {
     /**
      * 活跃信令会话生命周期监听端口
      *
-     * <p>信令服务在活跃连接切换、断开与清理时回调，供会话作用域端口同步归属状态。
+     * <p>信令服务在活跃连接切换与断开时回调，供会话作用域端口同步归属状态。
      * 回调在信令通道事件循环上执行，实现不得阻塞。
      */
     public interface SignalingSessionListener {
@@ -41,28 +54,19 @@ public final class SignalingServer {
          * @param owner 不透明会话身份（活跃连接的字符串 ID）
          */
         void onSessionClosed(String owner);
-
-        /**
-         * 接客窗口关闭或服务停止：清理全部会话态
-         */
-        void onSessionsCleared();
     }
 
     private static final Gson GSON = new Gson();
-    // 单条输入文本的传输上限：与正向剪贴板转发的 8192 对称，容纳反向粘贴
-    private static final int MAX_TEXT_INPUT_LENGTH = 8192;
     // 显示几何推送去重键的未下发值
     private static final long GEOMETRY_UNSENT = -1L;
     // 信令委托
     private final SignalingDelegate delegate;
     // 档位协调端口：规划、落账、关闭复位与显示几何推送都由它驱动
     private final ProfileCoordinatorPort profile;
+    // 浏览器文本输入分发出口；截断与推流闸门由 InputInjector 负责
+    private final Consumer<String> textInput;
     // 最近一次已下发（Answer 或推送）的显示几何；等值唤醒不重发
     private final AtomicLong sentGeometry = new AtomicLong(GEOMETRY_UNSENT);
-    // 浏览器文本输入出口：认证通过的文本帧直达，关入口后静默丢弃
-    private final Consumer<String> textInput;
-    // 文本输入通道是否开放：关入口即关闭，不放行僵尸连接的迟到文本
-    private volatile boolean textInputOpen = true;
     private final AtomicReference<Channel> activeChannel = new AtomicReference<>(null);
     // 活跃会话生命周期监听器：构造期固定，回调在事件循环上按序执行
     private final List<SignalingSessionListener> sessionListeners;
@@ -87,12 +91,95 @@ public final class SignalingServer {
         profile.addListener(this::onSessionStateChanged);
     }
 
-    /**
-     * 关闭接客窗口：停止文本输入并通知监听器清理会话态；幂等
-     */
-    public synchronized void stopAccepting() {
-        textInputOpen = false;
-        notifyListeners("onSessionsCleared", SignalingSessionListener::onSessionsCleared);
+    @Override
+    protected void channelRead0(ChannelHandlerContext ctx, TextWebSocketFrame frame) {
+        String text = frame.text();
+        try {
+            Inbound msg = SignalingMessages.parse(text);
+            if (msg == null) {
+                Constants.LOG.warn("收到非法或无 type 的信令消息，忽略: {}", text);
+                return;
+            }
+            if (msg instanceof Offer offer) {
+                handleOffer(ctx, offer);
+            } else if (msg instanceof Candidate candidate) {
+                if (candidate.candidate() != null) {
+                    delegate.onIceCandidate(candidate.candidate().toString());
+                }
+            } else if (msg instanceof TextInput input) {
+                textInput.accept(input.text());
+            } else if (msg instanceof Settings settings) {
+                Viewport viewport = settings.viewport();
+                boolean valid = viewport != null && viewport.valid();
+                profile.onClientSettings(
+                        valid ? viewport.width() : null,
+                        valid ? viewport.height() : null,
+                        settings.bpp()
+                );
+            }
+        } catch (Throwable t) {
+            Constants.LOG.error("处理 WebSocket 信令消息异常: {}", text, t);
+        }
+    }
+
+    private void handleOffer(ChannelHandlerContext ctx, Offer msg) {
+        Viewport viewport = msg.viewport();
+        boolean valid = viewport != null && viewport.valid();
+        int viewportWidth = valid ? viewport.width() : profile.viewportWidth();
+        int viewportHeight = valid ? viewport.height() : profile.viewportHeight();
+        if (valid) {
+            profile.onClientSettings(viewportWidth, viewportHeight, null);
+        }
+        double bpp = msg.bpp() != null ? msg.bpp() : ProfileCoordinator.MIN_BPP;
+        String sdpJson = msg.sdp() != null ? msg.sdp().toString() : "{}";
+        SessionServer.Tier target = profile.plan(viewportWidth, viewportHeight, bpp);
+        NativeResult result =
+                delegate.onOffer(
+                        sdpJson,
+                        target.width(),
+                        target.height(),
+                        target.fps(),
+                        bpp,
+                        msg.codec(),
+                        msg.backend()
+        );
+        if (result == null) {
+            result = NativeResult.error(true, "Signaling delegate negotiate offer failed");
+        }
+        boolean active = activeChannel.get() == ctx.channel() && ctx.channel().isActive();
+        if (!result.ok() || result.data() == null) {
+            if (active) {
+                String message = result.message() != null ? result.message() : "协商被拒绝";
+                ctx.writeAndFlush(new TextWebSocketFrame(SignalingMessages.errorText(message, result.retryable())));
+            }
+            return;
+        }
+        if (!active) {
+            return;
+        }
+        String answerJson = result.data().toString();
+        SessionServer.Tier settled = profile.noteOfferAnswer(answerJson, bpp);
+        if (settled != null) {
+            sentGeometry.set(geometryKey(settled.width(), settled.height()));
+        }
+        ctx.writeAndFlush(new TextWebSocketFrame(answerJson));
+    }
+
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+        if (activeChannel.compareAndSet(ctx.channel(), null)) {
+            notifyListeners("onSessionClosed", listener -> listener.onSessionClosed(ctx.channel().id().asLongText()));
+            delegate.onSessionClosed();
+            // 会话状态只有一个生产者：关闭事件由观察者（本层）直接投给协调器
+            profile.onSessionClosed();
+        }
+        super.channelInactive(ctx);
+    }
+
+    @Override
+    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+        Constants.LOG.debug("Channel 异常: {}", cause.getMessage());
+        ctx.close();
     }
 
     /**
@@ -203,74 +290,5 @@ public final class SignalingServer {
                     ChannelFutureListener.CLOSE
             );
         }
-    }
-
-    /**
-     * 活跃连接断开：仅当前活跃会话触发清理与关闭通知
-     */
-    public void deactivateSession(Channel channel) {
-        if (activeChannel.compareAndSet(channel, null)) {
-            notifyListeners("onSessionClosed", listener -> listener.onSessionClosed(channel.id().asLongText()));
-            delegate.onSessionClosed();
-            // 会话状态只有一个生产者：关闭事件由观察者（本层）直接投给协调器
-            profile.onSessionClosed();
-        }
-    }
-
-    boolean isActiveSession(Channel channel) {
-        return activeChannel.get() == channel;
-    }
-
-    void onClientSettings(Integer width, Integer height, Double bpp) {
-        profile.onClientSettings(width, height, bpp);
-    }
-
-    int viewportWidth() {
-        return profile.viewportWidth();
-    }
-
-    int viewportHeight() {
-        return profile.viewportHeight();
-    }
-
-    SessionServer.Tier plan(int width, int height, double bpp) {
-        return profile.plan(width, height, bpp);
-    }
-
-    NativeResult negotiateOffer(
-            String sdpJson,
-            int width,
-            int height,
-            int fps,
-            double bpp,
-            String codec,
-            String backend
-    ) {
-        return delegate.onOffer(sdpJson, width, height, fps, bpp, codec, backend);
-    }
-
-    /**
-     * Answer 落账并记录初始显示几何，避免随后等值唤醒重复推送
-     */
-    void settleOfferAnswer(String answerJson, double bpp) {
-        SessionServer.Tier settled = profile.noteOfferAnswer(answerJson, bpp);
-        if (settled != null) {
-            sentGeometry.set(geometryKey(settled.width(), settled.height()));
-        }
-    }
-
-    void onIceCandidate(String candidateJson) {
-        delegate.onIceCandidate(candidateJson);
-    }
-
-    /**
-     * 已认证连接提交输入文本：关入口/空文本丢弃，超长按传输上限截断
-     */
-    void acceptTextInput(String text) {
-        if (!textInputOpen || text == null || text.isEmpty()) {
-            return;
-        }
-        String accepted = text.length() > MAX_TEXT_INPUT_LENGTH ? text.substring(0, MAX_TEXT_INPUT_LENGTH) : text;
-        textInput.accept(accepted);
     }
 }

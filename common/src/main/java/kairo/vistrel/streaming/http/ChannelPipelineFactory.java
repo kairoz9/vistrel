@@ -31,7 +31,6 @@ import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.http.endpoints.AccessTokens;
 import kairo.vistrel.streaming.signaling.SignalingMessages;
 import kairo.vistrel.streaming.signaling.SignalingServer;
-import kairo.vistrel.streaming.signaling.WebSocketMessageHandler;
 import kairo.vistrel.util.Addresses;
 
 /**
@@ -87,7 +86,7 @@ public final class ChannelPipelineFactory {
             .sendCloseFrame(null)
             .build()
         ),
-                new WebSocketMessageHandler(server)
+                server
         };
     }
 
