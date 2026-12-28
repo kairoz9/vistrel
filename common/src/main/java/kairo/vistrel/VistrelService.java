@@ -126,7 +126,8 @@ public final class VistrelService {
      */
     public static synchronized void start() {
         AuthHttpEndpoint auth = new AuthHttpEndpoint(() -> VistrelConfig.current().password());
-        HttpRouteTable routeTable = HttpEndpoints.assemble(auth, List.of(VistrelService::screenshotsDirectory));
+        HttpRouteTable routeTable =
+                HttpEndpoints.assemble(auth, new DownloadHttpEndpoint(List.of(VistrelService::screenshotsDirectory)));
         NativeEncoderChannel dataPlane = new NativeEncoderChannel();
         SessionServerFactory serverFactory =
                 (profile, textInput) -> new NativeSessionServer(profile, textInput, routeTable);

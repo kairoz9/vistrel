@@ -57,7 +57,7 @@ class OpenH264HttpEndpointTest {
             .filter(r -> r.method().equals(method) && r.path().equals(path))
             .findFirst()
             .orElseThrow()
-            .with(new AuthMiddleware());
+            .with(new HttpEndpoints.AuthMiddleware());
     }
 
     private static HttpRequest request(String method, String path, String auth, byte[] body) {

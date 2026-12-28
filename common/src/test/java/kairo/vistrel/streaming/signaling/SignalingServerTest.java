@@ -8,8 +8,6 @@ import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.http.endpoints.AccessTokens;
 import kairo.vistrel.streaming.http.endpoints.AuthHttpEndpoint;
-import kairo.vistrel.streaming.http.endpoints.AuthMiddleware;
-import kairo.vistrel.streaming.http.endpoints.AuthThrottle;
 import kairo.vistrel.streaming.http.endpoints.DownloadHttpEndpoint;
 import kairo.vistrel.streaming.http.endpoints.HttpEndpoints;
 import kairo.vistrel.streaming.http.ChannelPipelineFactory;
@@ -229,7 +227,7 @@ class SignalingServerTest {
                 worker,
                 textInput,
                 List.of(),
-                HttpEndpoints.assemble(auth, List.of(() -> tempDir))
+                HttpEndpoints.assemble(auth, new DownloadHttpEndpoint(List.of(() -> tempDir)))
         );
     }
 
@@ -299,7 +297,7 @@ class SignalingServerTest {
         String request =
                 "POST /api/auth HTTP/1.1\r\nHost: embedded\r\nOrigin: http://embedded\r\n"
                 + "Content-Length: 20\r\n\r\n{\"password\":\"WRONG\"}";
-        for (int i = 0; i < AuthThrottle.FAILURES_BEFORE_BAN; i++) {
+        for (int i = 0; i < 5; i++) {
             String response = httpRaw(server, request);
             Assertions.assertTrue(response.startsWith("HTTP/1.1 401"), "错密码必须 401: " + response);
             Assertions.assertTrue(response.contains("\"code\":\"unauthorized\""), response);
@@ -1154,14 +1152,16 @@ class SignalingServerTest {
             AuthHttpEndpoint auth,
             List<SignalingServer.SignalingSessionListener> listeners
     ) {
-        List<HttpRoute> all = new ArrayList<>(HttpEndpoints.builtinRoutes(auth));
-        all.addAll(routes);
         return new TestServer(
                 new RecordingDelegate(),
                 new ProfileCoordinator(null),
                     text -> {},
                 listeners,
-                new HttpRouteTable(all)
+                HttpEndpoints.assemble(
+                        auth,
+                        new DownloadHttpEndpoint(List.of(() -> tempDir)),
+                        routes.toArray(HttpRoute[]::new)
+                )
         );
     }
 
@@ -1407,7 +1407,7 @@ class SignalingServerTest {
                             "text/plain; charset=utf-8",
                             "valid".getBytes(StandardCharsets.UTF_8)
                     ))
-                    .with(new AuthMiddleware())
+                    .with(new HttpEndpoints.AuthMiddleware())
                 ),
                 auth,
                 List.of()

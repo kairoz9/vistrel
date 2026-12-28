@@ -1,17 +1,20 @@
 package kairo.vistrel.streaming.http.endpoints;
 
+import com.google.gson.Gson;
+import com.google.gson.JsonObject;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.InputStream;
-import java.nio.file.Path;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
-import java.util.function.Supplier;
+import java.util.concurrent.CompletionStage;
 import kairo.vistrel.Constants;
 import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable;
+import kairo.vistrel.streaming.http.HttpRouteTable.AsyncHttpRouteHandler;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRouteMiddleware;
 import kairo.vistrel.streaming.http.HttpWire;
@@ -27,24 +30,32 @@ public final class HttpEndpoints {
                 ? CompletableFuture.completedFuture(new HttpResponse.Error(HttpResponseStatus.FORBIDDEN))
                 : next.handle(request);
     };
+    private static final HttpRouteMiddleware BEARER_GUARD = new AuthMiddleware();
 
     private HttpEndpoints() {
     }
 
     /**
-     * 装配完整路由表：认证路由 + 静态兜底 + 受保护下载 + OpenH264 管理
+     * 装配完整路由表：认证路由 + 静态兜底 + 受保护下载 + OpenH264 管理 + 功能路由
      *
-     * @param auth                认证端点，与信令服务共享同一实例
-     * @param downloadDirectories 受控下载根目录供应者列表，不得为空
+     * @param auth          认证端点，与信令服务共享同一实例
+     * @param download      受保护下载端点
+     * @param featureRoutes 额外功能路由，由调用方自行决定是否包鉴权中间件
      * @return 装配期校验完成的不可变路由表
      */
-    public static HttpRouteTable assemble(AuthHttpEndpoint auth, List<Supplier<Path>> downloadDirectories) {
-        List<HttpRoute> routes = new ArrayList<>(builtinRoutes(auth));
-        HttpRouteMiddleware bearer = new AuthMiddleware();
-        routes.add(new DownloadHttpEndpoint(downloadDirectories).route().with(bearer));
+    public static HttpRouteTable assemble(
+            AuthHttpEndpoint auth,
+            DownloadHttpEndpoint download,
+            HttpRoute... featureRoutes
+    ) {
+        List<HttpRoute> routes = new ArrayList<>();
+        routes.addAll(Objects.requireNonNull(auth, "auth").routes());
+        routes.add(HttpRoute.fallback(HttpEndpoints::staticFile));
+        routes.add(Objects.requireNonNull(download, "download").route().with(BEARER_GUARD));
         for (HttpRoute route : new OpenH264HttpEndpoint().routes()) {
-            routes.add(route.with(bearer));
+            routes.add(route.with(BEARER_GUARD));
         }
+        routes.addAll(List.of(featureRoutes));
         return new HttpRouteTable(pathGuarded(routes));
     }
 
@@ -57,15 +68,45 @@ public final class HttpEndpoints {
     }
 
     /**
-     * 内置路由：认证端点与类路径 /web/ 静态资源兜底
-     *
-     * @param auth 认证端点
-     * @return 内置路由列表
+     * HTTP 路由准入中间件：核验 Bearer 会话访问令牌
      */
-    public static List<HttpRoute> builtinRoutes(AuthHttpEndpoint auth) {
-        List<HttpRoute> routes = new ArrayList<>(Objects.requireNonNull(auth, "auth").routes());
-        routes.add(HttpRoute.fallback(HttpEndpoints::staticFile));
-        return routes;
+    public static final class AuthMiddleware implements HttpRouteMiddleware {
+        private static final String BEARER_PREFIX = "Bearer ";
+        private static final Gson GSON = new Gson();
+
+        @Override
+        public CompletionStage<HttpResponse> handle(HttpRequest request, AsyncHttpRouteHandler next) {
+            return validBearer(request.header("authorization"))
+                    ? next.handle(request)
+                    : CompletableFuture.completedFuture(unauthorized());
+        }
+
+        /**
+         * 校验 {@code Authorization} 头中的 Bearer 会话访问令牌
+         *
+         * @param header 请求头原值，前缀按大小写不敏感匹配
+         * @return 令牌有效时为 {@code true}
+         */
+        private boolean validBearer(String header) {
+            if (header == null
+                    || header.length() <= BEARER_PREFIX.length()
+                    || !header.regionMatches(true, 0, BEARER_PREFIX, 0, BEARER_PREFIX.length())) {
+                return false;
+            }
+            return AccessTokens.verify(header.substring(BEARER_PREFIX.length()).trim()) != null;
+        }
+
+        private HttpResponse unauthorized() {
+            JsonObject body = new JsonObject();
+            body.addProperty("ok", false);
+            body.addProperty("code", "unauthorized");
+            body.addProperty("message", "认证失效，请重新连接");
+            return new HttpResponse.Bytes(
+                    HttpResponseStatus.UNAUTHORIZED,
+                    "application/json; charset=utf-8",
+                    GSON.toJson(body).getBytes(StandardCharsets.UTF_8)
+            );
+        }
     }
 
     private static HttpResponse staticFile(HttpRequest request) {

@@ -10,10 +10,10 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 class AuthThrottleTest {
     private final AtomicLong now = new AtomicLong(1_000_000L);
-    private final AuthThrottle throttle = new AuthThrottle(now::get);
+    private final AuthHttpEndpoint.AuthThrottle throttle = new AuthHttpEndpoint.AuthThrottle(now::get);
 
-    private AuthThrottle.Attempt begin(String ip) {
-        AuthThrottle.Attempt attempt = throttle.tryBegin(ip);
+    private AuthHttpEndpoint.AuthThrottle.Attempt begin(String ip) {
+        AuthHttpEndpoint.AuthThrottle.Attempt attempt = throttle.tryBegin(ip);
         Assertions.assertNotNull(attempt, "应允许认证尝试: " + ip);
         return attempt;
     }
@@ -29,7 +29,7 @@ class AuthThrottleTest {
     @Test
     void testConsecutiveFailuresBanSameIp() {
         String ip = "10.0.0.5";
-        for (int i = 0; i < AuthThrottle.FAILURES_BEFORE_BAN; i++) {
+        for (int i = 0; i < AuthHttpEndpoint.AuthThrottle.FAILURES_BEFORE_BAN; i++) {
             failOnce(ip);
         }
         Assertions.assertNull(throttle.tryBegin(ip), "连续失败达阈值后该 IP 必须进入冷却");
@@ -39,7 +39,7 @@ class AuthThrottleTest {
     @Test
     void testBanExpiresThenEscalates() {
         String ip = "10.0.0.6";
-        for (int i = 0; i < AuthThrottle.FAILURES_BEFORE_BAN; i++) {
+        for (int i = 0; i < AuthHttpEndpoint.AuthThrottle.FAILURES_BEFORE_BAN; i++) {
             failOnce(ip);
         }
         now.addAndGet(5 * 60_000L + 1);
@@ -54,7 +54,8 @@ class AuthThrottleTest {
 
     @Test
     void testPendingSlotCapRejectsExtraUnauthenticatedConnections() {
-        AuthThrottle.Attempt[] attempts = new AuthThrottle.Attempt[AuthThrottle.MAX_PENDING];
+        AuthHttpEndpoint.AuthThrottle.Attempt[] attempts =
+                new AuthHttpEndpoint.AuthThrottle.Attempt[AuthHttpEndpoint.AuthThrottle.MAX_PENDING];
         for (int i = 0; i < attempts.length; i++) {
             attempts[i] = begin("10.0." + i + ".1");
         }
@@ -65,15 +66,16 @@ class AuthThrottleTest {
 
     @Test
     void testDoubleCloseDoesNotFreeAnotherSlot() {
-        AuthThrottle.Attempt[] attempts = new AuthThrottle.Attempt[AuthThrottle.MAX_PENDING];
+        AuthHttpEndpoint.AuthThrottle.Attempt[] attempts =
+                new AuthHttpEndpoint.AuthThrottle.Attempt[AuthHttpEndpoint.AuthThrottle.MAX_PENDING];
         for (int i = 0; i < attempts.length; i++) {
             attempts[i] = begin("10.2." + i + ".1");
         }
-        AuthThrottle.Attempt first = attempts[0];
+        AuthHttpEndpoint.AuthThrottle.Attempt first = attempts[0];
         first.close();
         // 幂等：不得再扣一格
         first.close();
-        AuthThrottle.Attempt extra = begin("10.3.0.1");
+        AuthHttpEndpoint.AuthThrottle.Attempt extra = begin("10.3.0.1");
         Assertions.assertNull(throttle.tryBegin("10.3.0.2"), "重复 close 若多扣一格，这里会被错误放行");
         extra.close();
     }
@@ -81,7 +83,7 @@ class AuthThrottleTest {
     @Test
     void testGlobalAttemptWindowBounds() {
         String ip = "10.0.0.7";
-        for (int i = 0; i < AuthThrottle.MAX_ATTEMPTS_PER_MINUTE; i++) {
+        for (int i = 0; i < AuthHttpEndpoint.AuthThrottle.MAX_ATTEMPTS_PER_MINUTE; i++) {
             begin(ip).close();
         }
         Assertions.assertNull(throttle.tryBegin(ip), "一分钟内超过总尝试次数必须拒绝");
@@ -92,11 +94,11 @@ class AuthThrottleTest {
     @Test
     void testSuccessClearsFailureCount() {
         String ip = "10.0.0.8";
-        for (int i = 0; i < AuthThrottle.FAILURES_BEFORE_BAN - 1; i++) {
+        for (int i = 0; i < AuthHttpEndpoint.AuthThrottle.FAILURES_BEFORE_BAN - 1; i++) {
             failOnce(ip);
         }
         throttle.onSuccess(ip);
-        for (int i = 0; i < AuthThrottle.FAILURES_BEFORE_BAN - 1; i++) {
+        for (int i = 0; i < AuthHttpEndpoint.AuthThrottle.FAILURES_BEFORE_BAN - 1; i++) {
             failOnce(ip);
         }
         Assertions.assertNotNull(throttle.tryBegin(ip), "认证成功必须重置失败计数，未达阈值不得冷却");
