@@ -1,35 +1,17 @@
 package kairo.vistrel.streaming.http;
 
+import com.google.common.base.CharMatcher;
 import java.util.Locale;
 import java.util.Objects;
 
 /**
- * HTTP 线格式辅助：状态行、头行、静态资源 Content-Type 与附件文件名过滤
+ * HTTP 辅助：静态资源 Content-Type 与附件文件名过滤
  */
 public final class HttpWire {
+    static final CharMatcher CONTROL_CHARS = CharMatcher.inRange('\0', '\u001F').or(CharMatcher.is('\u007F'));
+    private static final CharMatcher UNSAFE_FILENAME_CHARS = CONTROL_CHARS.or(CharMatcher.anyOf("\"\\"));
+
     private HttpWire() {
-    }
-
-    /**
-     * 拼装 HTTP 状态行（含末尾 CRLF）
-     *
-     * @param code   状态码
-     * @param phrase 原因短语
-     * @return 状态行文本
-     */
-    public static String statusLine(int code, String phrase) {
-        return "HTTP/1.1 " + code + " " + phrase + "\r\n";
-    }
-
-    /**
-     * 拼装一行 {@code Name: value} 响应头（含末尾 CRLF）
-     *
-     * @param name  头名称
-     * @param value 头值
-     * @return 头行文本
-     */
-    public static String header(String name, String value) {
-        return name + ": " + value + "\r\n";
     }
 
     /**
@@ -67,16 +49,9 @@ public final class HttpWire {
      */
     public static String attachmentDisposition(String rawDownloadName) {
         Objects.requireNonNull(rawDownloadName, "rawDownloadName");
-        StringBuilder clean = new StringBuilder(rawDownloadName.length());
-        for (int i = 0; i < rawDownloadName.length(); i++) {
-            char c = rawDownloadName.charAt(i);
-            if (c < 0x20 || c == 0x7f || c == '"' || c == '\\') {
-                continue;
-            }
-            clean.append(c);
-        }
-        if (clean.length() == 0) {
-            clean.append("vistrel-download.png");
+        String clean = UNSAFE_FILENAME_CHARS.removeFrom(rawDownloadName);
+        if (clean.isEmpty()) {
+            clean = "vistrel-download.png";
         }
         return "attachment; filename=\"" + clean + "\"";
     }

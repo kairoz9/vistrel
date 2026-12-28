@@ -4,17 +4,9 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 /**
- * HTTP 线格式辅助与错误应答常量表
+ * HTTP 辅助：Content-Type 推导与附件文件名过滤
  */
 class HttpWireTest {
-    @Test
-    void testStatusLineAndHeaderSerialization() {
-        Assertions.assertEquals("HTTP/1.1 200 OK\r\n", HttpWire.statusLine(200, "OK"));
-        Assertions.assertEquals("HTTP/1.1 404 Not Found\r\n", HttpWire.statusLine(404, "Not Found"));
-        Assertions.assertEquals("Content-Type: text/plain\r\n", HttpWire.header("Content-Type", "text/plain"));
-        Assertions.assertEquals("Content-Length: 4\r\n", HttpWire.header("Content-Length", "4"));
-    }
-
     @Test
     void testContentTypeForPath() {
         Assertions.assertEquals("text/html; charset=utf-8", HttpWire.contentTypeForPath("index.html"));
@@ -52,18 +44,5 @@ class HttpWireTest {
                 HttpWire.attachmentDisposition("\r\n\""),
                 "过滤后为空必须回落默认文件名"
         );
-    }
-
-    @Test
-    void testHttpErrorStatusMapping() {
-        Assertions.assertSame(HttpError.BAD_REQUEST, HttpError.of(400));
-        Assertions.assertSame(HttpError.FORBIDDEN, HttpError.of(403));
-        Assertions.assertSame(HttpError.NOT_FOUND, HttpError.of(404));
-        Assertions.assertSame(HttpError.METHOD_NOT_ALLOWED, HttpError.of(405));
-        Assertions.assertSame(HttpError.TOO_MANY_REQUESTS, HttpError.of(429));
-        Assertions.assertSame(HttpError.INTERNAL_ERROR, HttpError.of(500));
-        HttpError unknown = HttpError.of(418);
-        Assertions.assertEquals(418, unknown.code());
-        Assertions.assertEquals("Error", unknown.phrase());
     }
 }

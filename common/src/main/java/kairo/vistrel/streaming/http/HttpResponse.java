@@ -1,5 +1,7 @@
 package kairo.vistrel.streaming.http;
 
+import io.netty.handler.codec.http.HttpResponseStatus;
+import io.netty.handler.codec.http.HttpStatusClass;
 import java.nio.file.Path;
 import java.util.Objects;
 
@@ -13,19 +15,19 @@ public sealed interface HttpResponse permits HttpResponse.Bytes, HttpResponse.Fi
     /**
      * 内存响应：状态行 + Content-Type + 给定字节体
      *
-     * @param status      状态码（100–599）
-     * @param phrase      原因短语（非空、无控制字符）
+     * @param status      状态码与原因短语（100–599，短语无控制字符）
      * @param contentType Content-Type（非空、无控制字符）
      * @param body        响应体字节，不得为 {@code null}
      * @throws IllegalArgumentException 状态码越界或头字段为空/含控制字符时抛出
-     * @throws NullPointerException     body 为 {@code null} 时抛出
+     * @throws NullPointerException     status 或 body 为 {@code null} 时抛出
      */
-    record Bytes(int status, String phrase, String contentType, byte[] body) implements HttpResponse {
+    record Bytes(HttpResponseStatus status, String contentType, byte[] body) implements HttpResponse {
         public Bytes {
-            if (status < 100 || status > 599) {
-                throw new IllegalArgumentException("HTTP 状态码非法: " + status);
+            Objects.requireNonNull(status, "status");
+            if (status.code() < 100 || status.code() > 599) {
+                throw new IllegalArgumentException("HTTP 状态码非法: " + status.code());
             }
-            requireHeaderValue(phrase, "phrase");
+            requireHeaderValue(status.reasonPhrase(), "reasonPhrase");
             requireHeaderValue(contentType, "contentType");
             Objects.requireNonNull(body, "body");
             body = body.clone();
@@ -52,16 +54,20 @@ public sealed interface HttpResponse permits HttpResponse.Bytes, HttpResponse.Fi
     }
 
     /**
-     * 错误响应：由服务端按状态码生成纯文本 body
+     * 错误响应：由服务端按状态生成纯文本 body
      *
-     * @param status 4xx / 5xx 状态码
-     * @throws IllegalArgumentException 状态码不在 400–599 时抛出
+     * @param status 4xx / 5xx 状态
+     * @throws IllegalArgumentException 状态不是 4xx / 5xx 或原因短语含控制字符时抛出
+     * @throws NullPointerException     status 为 {@code null} 时抛出
      */
-    record Error(int status) implements HttpResponse {
+    record Error(HttpResponseStatus status) implements HttpResponse {
         public Error {
-            if (status < 400 || status > 599) {
-                throw new IllegalArgumentException("错误响应状态码必须为 4xx / 5xx: " + status);
+            Objects.requireNonNull(status, "status");
+            HttpStatusClass kind = status.codeClass();
+            if (kind != HttpStatusClass.CLIENT_ERROR && kind != HttpStatusClass.SERVER_ERROR) {
+                throw new IllegalArgumentException("错误响应必须为 4xx / 5xx: " + status.code());
             }
+            requireHeaderValue(status.reasonPhrase(), "reasonPhrase");
         }
     }
 
@@ -69,11 +75,8 @@ public sealed interface HttpResponse permits HttpResponse.Bytes, HttpResponse.Fi
         if (value == null || value.isEmpty()) {
             throw new IllegalArgumentException(name + " 不能为空");
         }
-        for (int i = 0; i < value.length(); i++) {
-            char c = value.charAt(i);
-            if (c < 0x20 || c == 0x7f) {
-                throw new IllegalArgumentException(name + " 含非法控制字符");
-            }
+        if (HttpWire.CONTROL_CHARS.matchesAnyOf(value)) {
+            throw new IllegalArgumentException(name + " 含非法控制字符");
         }
     }
 }

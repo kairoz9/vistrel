@@ -8,6 +8,14 @@ plugins {
 
 val modId = providers.gradleProperty("mod.id").get()
 
+dependencies {
+    // 1.21 节点的 MC 自带 Netty 核心缺 codec-http；26.x 节点直接使用 MC 自带的 4.2.x
+    if (sc.current.version == "1.21") {
+        compileOnly(libs.netty.codec.http) { isTransitive = false }
+        jarJar(libs.netty.codec.http) { isTransitive = false }
+    }
+}
+
 // 产物归拢：MDG 的 jar 即可分发产物
 tasks.named<Copy>("buildAndCollect") {
     from(tasks.named<Jar>("jar").flatMap { it.archiveFile }, tasks.named<Jar>("sourcesJar").flatMap { it.archiveFile })

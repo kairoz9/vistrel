@@ -8,6 +8,7 @@ import kairo.vistrel.streaming.ProfileCoordinatorPort;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.signaling.AccessTokens;
+import kairo.vistrel.streaming.signaling.SignalingDelegate;
 import kairo.vistrel.streaming.signaling.SignalingServer;
 import kairo.vistrel.util.Addresses;
 import java.util.List;
@@ -42,7 +43,7 @@ public final class NativeSessionServer implements SessionServer {
         Objects.requireNonNull(sessionListeners, "sessionListeners 不能为空");
         Objects.requireNonNull(accessTokens, "accessTokens 不能为空");
         this.signalingServer = new SignalingServer(
-                new kairo.vistrel.streaming.signaling.SignalingDelegate() {
+                new SignalingDelegate() {
                     @Override
                     public NativeResult onOffer(
                             String offerSdpJson,
@@ -89,11 +90,6 @@ public final class NativeSessionServer implements SessionServer {
         }
 
         NativeBridge.load();
-        if (!NativeBridge.isLoaded()) {
-            Constants.LOG.error("Native 核心库加载失败，无法启动 WebRTC 服务");
-            return;
-        }
-
         String loadedCodecs = "";
         try {
             // 服务端 trickle 的候选经信令层推给当前活跃连接
@@ -174,9 +170,7 @@ public final class NativeSessionServer implements SessionServer {
     @Override
     public void setAudioBitrate(int bitrateKbps) {
         NativeBridge.load();
-        if (NativeBridge.isLoaded()) {
-            NativeBridge.setAudioBitrate(bitrateKbps);
-        }
+        NativeBridge.setAudioBitrate(bitrateKbps);
     }
 
     @Override
