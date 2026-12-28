@@ -6,6 +6,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
 import kairo.vistrel.Constants;
 import kairo.vistrel.streaming.http.HttpRequest;
@@ -19,6 +20,14 @@ import kairo.vistrel.streaming.http.HttpWire;
  * HTTP 端点统一装配：认证端点、静态资源兜底，以及受会话访问令牌保护的功能端点
  */
 public final class HttpEndpoints {
+    private static final HttpRouteMiddleware PATH_GUARD =
+            (request, next) -> {
+        String path = request.path();
+        return path.contains("..") || path.contains("\\")
+                ? CompletableFuture.completedFuture(new HttpResponse.Error(HttpResponseStatus.FORBIDDEN))
+                : next.handle(request);
+    };
+
     private HttpEndpoints() {
     }
 
@@ -36,7 +45,15 @@ public final class HttpEndpoints {
         for (HttpRoute route : new OpenH264HttpEndpoint().routes()) {
             routes.add(route.with(bearer));
         }
-        return new HttpRouteTable(routes);
+        return new HttpRouteTable(pathGuarded(routes));
+    }
+
+    private static List<HttpRoute> pathGuarded(List<HttpRoute> routes) {
+        List<HttpRoute> guarded = new ArrayList<>(routes.size());
+        for (HttpRoute route : routes) {
+            guarded.add(route.with(PATH_GUARD));
+        }
+        return guarded;
     }
 
     /**
@@ -55,9 +72,6 @@ public final class HttpEndpoints {
         String path = request.path().replaceAll("^/+", "");
         if (path.isEmpty()) {
             path = "index.html";
-        }
-        if (path.contains("..") || path.contains("\\")) {
-            return new HttpResponse.Error(HttpResponseStatus.FORBIDDEN);
         }
         String resourcePath = "/web/" + path;
         try (InputStream in = HttpEndpoints.class.getResourceAsStream(resourcePath)) {

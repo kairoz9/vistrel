@@ -20,13 +20,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import kairo.vistrel.Constants;
 import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.ProfileCoordinatorPort;
 import kairo.vistrel.streaming.SessionServer;
-import kairo.vistrel.streaming.http.HttpRouteTable;
+import kairo.vistrel.streaming.http.endpoints.AccessTokens;
 
 /**
  * 基于 Minecraft 原生 Netty 构建的轻量嵌入式 HTTP 与 WebSocket 信令服务
@@ -78,8 +79,8 @@ public final class SignalingServer {
     // 文本输入通道是否开放：关入口即关闭，不放行僵尸连接的迟到文本
     private volatile boolean textInputOpen = true;
     private final AtomicReference<Channel> activeChannel = new AtomicReference<>(null);
-    // 装配期一次性注入的路由表（start() 后固化）
-    private HttpRouteTable routeTable;
+    // 单连接 pipeline 工厂：构造期固定，每条连接新建一次
+    private final Function<SignalingServer, ChannelHandler[]> pipelineFactory;
     // 活跃会话生命周期监听器：构造期固定，回调在事件循环上按序执行
     private final List<SignalingSessionListener> sessionListeners;
     private final AtomicInteger connectionCount = new AtomicInteger();
@@ -94,31 +95,22 @@ public final class SignalingServer {
      * @param profile          档位协调端口：offer 规划 / Answer 落账 / 偏好同步 / 关闭复位经它直达
      * @param textInput        浏览器文本输入出口，非 {@code null}
      * @param sessionListeners 活跃会话生命周期监听器，非 {@code null} 列表
+     * @param pipelineFactory  单连接 pipeline 工厂，接收本服务以构造 handler
      */
     public SignalingServer(
             SignalingDelegate delegate,
             ProfileCoordinatorPort profile,
             Consumer<String> textInput,
-            List<SignalingSessionListener> sessionListeners
+            List<SignalingSessionListener> sessionListeners,
+            Function<SignalingServer, ChannelHandler[]> pipelineFactory
     ) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.profile = Objects.requireNonNull(profile, "profile");
         this.textInput = Objects.requireNonNull(textInput, "textInput");
         this.sessionListeners = List.copyOf(Objects.requireNonNull(sessionListeners, "sessionListeners"));
+        this.pipelineFactory = Objects.requireNonNull(pipelineFactory, "pipelineFactory");
         // 显示几何变化唤醒推给浏览器（Answer 已带初值，等值不重发）
         profile.addListener(this::onSessionStateChanged);
-    }
-
-    /**
-     * 装配期一次性注入 HTTP 路由表；须在 {@link #start} 前调用
-     *
-     * @param routeTable HTTP 路由表
-     */
-    public synchronized void configure(HttpRouteTable routeTable) {
-        if (running) {
-            throw new IllegalStateException("SignalingServer 已启动，不得再装配");
-        }
-        this.routeTable = Objects.requireNonNull(routeTable, "routeTable");
     }
 
     /**
@@ -134,7 +126,6 @@ public final class SignalingServer {
         if (running) {
             return;
         }
-        Objects.requireNonNull(routeTable, "routeTable 尚未装配");
         textInputOpen = true;
         // 主机名走本机 DNS 解析：解析不出或解析出的地址不归属本机时由 bind 直接报错，不静默回退
         InetAddress bindTo;
@@ -314,7 +305,7 @@ public final class SignalingServer {
      * 构造单连接 pipeline（测试经 EmbeddedChannel 直驱时同用此入口）
      */
     ChannelHandler[] newChannelHandler() {
-        return SignalingChannelHandler.pipeline(this);
+        return pipelineFactory.apply(this);
     }
 
     /**
@@ -330,18 +321,6 @@ public final class SignalingServer {
 
     void closeConnection() {
         connectionCount.decrementAndGet();
-    }
-
-    HttpRouteTable routeTable() {
-        return routeTable;
-    }
-
-    /**
-     * 当次 HTTP 请求可用的活跃会话 ID；无活跃连接或连接已不活跃时为 {@code null}
-     */
-    Object activeSession() {
-        Channel active = activeChannel.get();
-        return active != null && active.isActive() ? active.attr(SESSION_ID).get() : null;
     }
 
     /**
@@ -369,6 +348,7 @@ public final class SignalingServer {
      */
     public void deactivateSession(Channel channel) {
         if (activeChannel.compareAndSet(channel, null)) {
+            AccessTokens.rotateKey();
             notifyListeners("onSessionClosed", listener -> listener.onSessionClosed(channel));
             delegate.onSessionClosed();
             // 会话状态只有一个生产者：关闭事件由观察者（本层）直接投给协调器

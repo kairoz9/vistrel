@@ -62,10 +62,7 @@ class OpenH264HttpEndpointTest {
 
     private static HttpRequest request(String method, String path, String auth, byte[] body) {
         Map<String, String> headers = auth == null ? Map.of() : Map.of("authorization", auth);
-        Object activeSession = auth != null && auth.regionMatches(true, 0, "Bearer ", 0, 7)
-                ? AccessTokens.verify(auth.substring(7).trim())
-                : null;
-        return new HttpRequest(method, path, headers, body, activeSession);
+        return new HttpRequest(method, path, headers, body);
     }
 
     private static HttpResponse respond(HttpRoute route, HttpRequest request) {

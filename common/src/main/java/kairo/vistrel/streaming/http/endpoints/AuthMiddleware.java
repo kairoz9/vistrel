@@ -12,7 +12,7 @@ import kairo.vistrel.streaming.http.HttpRouteTable.AsyncHttpRouteHandler;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRouteMiddleware;
 
 /**
- * HTTP 路由准入中间件：核验 Bearer 会话访问令牌与当前活跃会话 ID
+ * HTTP 路由准入中间件：核验 Bearer 会话访问令牌
  */
 public final class AuthMiddleware implements HttpRouteMiddleware {
     private static final String BEARER_PREFIX = "Bearer ";
@@ -23,25 +23,24 @@ public final class AuthMiddleware implements HttpRouteMiddleware {
 
     @Override
     public CompletionStage<HttpResponse> handle(HttpRequest request, AsyncHttpRouteHandler next) {
-        String sessionId = bearerSessionId(request.header("authorization"));
-        return sessionId != null && sessionId.equals(request.activeSession())
+        return validBearer(request.header("authorization"))
                 ? next.handle(request)
                 : CompletableFuture.completedFuture(unauthorized());
     }
 
     /**
-     * 从 {@code Authorization} 头提取并验签 Bearer 令牌的会话 ID
+     * 校验 {@code Authorization} 头中的 Bearer 会话访问令牌
      *
      * @param header 请求头原值，前缀按大小写不敏感匹配
-     * @return 会话 ID；无效时为 {@code null}
+     * @return 令牌有效时为 {@code true}
      */
-    private String bearerSessionId(String header) {
+    private boolean validBearer(String header) {
         if (header == null
                 || header.length() <= BEARER_PREFIX.length()
                 || !header.regionMatches(true, 0, BEARER_PREFIX, 0, BEARER_PREFIX.length())) {
-            return null;
+            return false;
         }
-        return AccessTokens.verify(header.substring(BEARER_PREFIX.length()).trim());
+        return AccessTokens.verify(header.substring(BEARER_PREFIX.length()).trim()) != null;
     }
 
     private HttpResponse unauthorized() {

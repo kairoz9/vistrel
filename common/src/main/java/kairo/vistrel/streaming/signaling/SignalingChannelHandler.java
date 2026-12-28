@@ -33,6 +33,7 @@ import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
+import kairo.vistrel.streaming.http.HttpRouteTable;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.http.endpoints.AccessTokens;
 import kairo.vistrel.streaming.signaling.SignalingMessages.Candidate;
@@ -45,7 +46,7 @@ import kairo.vistrel.streaming.signaling.SignalingMessages.Viewport;
 /**
  * 单连接 pipeline 装配：Netty HTTP/WS 编解码、同源校验与信令消息处理
  */
-final class SignalingChannelHandler {
+public final class SignalingChannelHandler {
     private static final int MAX_HTTP_HEADER_BYTES = 16 * 1024;
     private static final int MAX_HTTP_BODY_BYTES = 8 * 1024 * 1024;
     private static final int MAX_WS_FRAME_PAYLOAD = 10 * 1024 * 1024;
@@ -54,7 +55,14 @@ final class SignalingChannelHandler {
     private SignalingChannelHandler() {
     }
 
-    static ChannelHandler[] pipeline(SignalingServer server) {
+    /**
+     * 构造单连接 pipeline
+     *
+     * @param server     信令服务
+     * @param routeTable HTTP 路由表，由 HTTP 请求 handler 持有
+     * @return 按序排列的 handler 数组
+     */
+    public static ChannelHandler[] pipeline(SignalingServer server, HttpRouteTable routeTable) {
         return new ChannelHandler[] {
                 new ConnectionGuard(server),
                 new HttpServerCodec(4096, MAX_HTTP_HEADER_BYTES, 8192),
@@ -65,10 +73,11 @@ final class SignalingChannelHandler {
                 HttpResponse.sendError(ctx, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE);
             }
         },
+                new HttpRequestHandler(routeTable),
                 new UpgradeAuthGuard(server),
                 new WebSocketServerProtocolHandler(WebSocketServerProtocolConfig
             .newBuilder()
-            .websocketPath("/ws")
+            .websocketPath(SignalingMessages.WEBSOCKET_PATH)
             .checkStartsWith(false)
             .subprotocols(SignalingMessages.SUBPROTOCOL)
             .dropPongFrames(true)
@@ -77,14 +86,19 @@ final class SignalingChannelHandler {
             .sendCloseFrame(null)
             .build()
         ),
-                new WebSocketMessageHandler(server),
-                new HttpRequestHandler(server)
+                new WebSocketMessageHandler(server)
         };
     }
 
     private static String cleanUri(String uri) {
         int query = uri.indexOf('?');
         return query >= 0 ? uri.substring(0, query) : uri;
+    }
+
+    private static boolean isWebSocketUpgrade(FullHttpRequest req) {
+        return SignalingMessages.WEBSOCKET_PATH.equals(cleanUri(req.uri()))
+                && HttpHeaderValues.WEBSOCKET.contentEqualsIgnoreCase(req.headers().get(HttpHeaderNames.UPGRADE))
+                && req.headers().contains(HttpHeaderNames.SEC_WEBSOCKET_KEY);
     }
 
     private static Viewport validViewport(Viewport viewport) {
@@ -182,7 +196,7 @@ final class SignalingChannelHandler {
     }
 
     /**
-     * WS 升级前置闸门：先于 WebSocketServerProtocolHandler 完成路径穿越、同源与令牌准入
+     * WS 升级准入闸门：仅接收分流后的 /ws 升级请求，核验同源与令牌
      */
     private static final class UpgradeAuthGuard extends ChannelInboundHandlerAdapter {
         private final SignalingServer server;
@@ -197,28 +211,19 @@ final class SignalingChannelHandler {
                 ctx.fireChannelRead(msg);
                 return;
             }
-            String path = cleanUri(req.uri());
-            if (path.contains("..") || path.contains("\\")) {
+            String origin = req.headers().get(HttpHeaderNames.ORIGIN);
+            String host = req.headers().get(HttpHeaderNames.HOST);
+            if (!isSameOrigin(origin, host)) {
+                Constants.LOG.warn("拒绝跨站 WebSocket 连接: Origin={} Host={}", origin, host);
                 reject(req, ctx, HttpResponseStatus.FORBIDDEN);
                 return;
             }
-            if ("/ws".equals(path)
-                    && HttpHeaderValues.WEBSOCKET.contentEqualsIgnoreCase(req.headers().get(HttpHeaderNames.UPGRADE))
-                    && req.headers().contains(HttpHeaderNames.SEC_WEBSOCKET_KEY)) {
-                String origin = req.headers().get(HttpHeaderNames.ORIGIN);
-                String host = req.headers().get(HttpHeaderNames.HOST);
-                if (!isSameOrigin(origin, host)) {
-                    Constants.LOG.warn("拒绝跨站 WebSocket 连接: Origin={} Host={}", origin, host);
-                    reject(req, ctx, HttpResponseStatus.FORBIDDEN);
-                    return;
-                }
-                String sessionId = subprotocolSessionId(req.headers().get(HttpHeaderNames.SEC_WEBSOCKET_PROTOCOL));
-                if (sessionId == null) {
-                    reject(req, ctx, HttpResponseStatus.UNAUTHORIZED);
-                    return;
-                }
-                server.activateSession(ctx.channel(), sessionId);
+            String sessionId = subprotocolSessionId(req.headers().get(HttpHeaderNames.SEC_WEBSOCKET_PROTOCOL));
+            if (sessionId == null) {
+                reject(req, ctx, HttpResponseStatus.UNAUTHORIZED);
+                return;
             }
+            server.activateSession(ctx.channel(), sessionId);
             ctx.fireChannelRead(req);
         }
 
@@ -341,16 +346,35 @@ final class SignalingChannelHandler {
         }
     }
 
-    private static final class HttpRequestHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
-        private final SignalingServer server;
+    /**
+     * HTTP/WS 分流：仅放行 WS 升级请求，其余直接按路由表分发
+     */
+    private static final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
+        private final HttpRouteTable routeTable;
         private boolean responded = false;
 
-        HttpRequestHandler(SignalingServer server) {
-            this.server = server;
+        HttpRequestHandler(HttpRouteTable routeTable) {
+            this.routeTable = routeTable;
         }
 
         @Override
-        protected void channelRead0(ChannelHandlerContext ctx, FullHttpRequest req) {
+        public void channelRead(ChannelHandlerContext ctx, Object msg) {
+            if (!(msg instanceof FullHttpRequest req)) {
+                ctx.fireChannelRead(msg);
+                return;
+            }
+            if (isWebSocketUpgrade(req)) {
+                ctx.fireChannelRead(req);
+                return;
+            }
+            try {
+                handleHttpRequest(ctx, req);
+            } finally {
+                req.release();
+            }
+        }
+
+        private void handleHttpRequest(ChannelHandlerContext ctx, FullHttpRequest req) {
             if (responded) {
                 return;
             }
@@ -361,7 +385,7 @@ final class SignalingChannelHandler {
             responded = true;
             String method = req.method().name();
             String path = cleanUri(req.uri());
-            HttpRoute route = server.routeTable().match(method, path);
+            HttpRoute route = routeTable.match(method, path);
             if (route == null) {
                 HttpResponse.sendError(
                         ctx,
@@ -383,11 +407,7 @@ final class SignalingChannelHandler {
             if (body.length > 0) {
                 req.content().readBytes(body);
             }
-            handleRoute(
-                    ctx,
-                    route,
-                    new HttpRequest(method, path, headers, body, server.activeSession(), clientIp(ctx.channel()))
-            );
+            handleRoute(ctx, route, new HttpRequest(method, path, headers, body, clientIp(ctx.channel())));
         }
 
         private static String clientIp(Channel channel) {

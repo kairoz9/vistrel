@@ -11,6 +11,7 @@ import kairo.vistrel.streaming.ProfileCoordinatorPort;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.http.HttpRouteTable;
 import kairo.vistrel.streaming.http.endpoints.AccessTokens;
+import kairo.vistrel.streaming.signaling.SignalingChannelHandler;
 import kairo.vistrel.streaming.signaling.SignalingDelegate;
 import kairo.vistrel.streaming.signaling.SignalingServer;
 import kairo.vistrel.util.Addresses;
@@ -62,8 +63,7 @@ public final class NativeSessionServer implements SessionServer {
             public void onSessionClosed() {
                 NativeBridge.closeSession();
             }
-        }, profile, textInput, List.of());
-        signalingServer.configure(routeTable);
+        }, profile, textInput, List.of(), server -> SignalingChannelHandler.pipeline(server, routeTable));
     }
 
     @Override

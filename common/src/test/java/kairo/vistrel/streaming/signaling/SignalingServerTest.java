@@ -172,9 +172,10 @@ class SignalingServerTest {
             java.util.function.Consumer<String> textInput
     ) {
         HttpRouteTable routeTable = HttpEndpoints.assemble(auth, List.of(() -> tempDir));
-        SignalingServer server = new SignalingServer(delegate, worker, textInput, List.of());
-        server.configure(routeTable);
-        return server;
+        return new SignalingServer(delegate, worker, textInput, List.of(), server -> SignalingChannelHandler.pipeline(
+                server,
+                routeTable
+        ));
     }
 
     /**
@@ -1135,10 +1136,14 @@ class SignalingServerTest {
     ) {
         List<HttpRoute> all = new ArrayList<>(HttpEndpoints.builtinRoutes(auth));
         all.addAll(routes);
-        SignalingServer server =
-                new SignalingServer(new RecordingDelegate(), new ProfileCoordinator(null), text -> {}, listeners);
-        server.configure(new HttpRouteTable(all));
-        return server;
+        HttpRouteTable routeTable = new HttpRouteTable(all);
+        return new SignalingServer(
+                new RecordingDelegate(),
+                new ProfileCoordinator(null),
+                    text -> {},
+                listeners,
+                server -> SignalingChannelHandler.pipeline(server, routeTable)
+        );
     }
 
     /**
@@ -1324,29 +1329,6 @@ class SignalingServerTest {
 
         String missing = httpGet(server, "/api/missing");
         Assertions.assertTrue(missing.startsWith("HTTP/1.1 404"), "不存在文件必须 404: " + missing);
-    }
-
-    @Test
-    void testHttpRouteRequestCarriesActiveSessionOnlyWhileSessionActive() throws Exception {
-        SignalingServer server = newRouteServer(List.of(HttpRoute.get("/api/session", request -> new HttpResponse.Bytes(
-                HttpResponseStatus.OK,
-                "text/plain; charset=utf-8",
-                (request.activeSession() != null ? "active" : "none").getBytes(StandardCharsets.UTF_8)
-        ))));
-        setPassword("pass123");
-        Assertions.assertTrue(httpGet(server, "/api/session").endsWith("none"), "无会话时请求视图不得带活跃会话");
-
-        EmbeddedChannel ws = openWebSocket(server);
-        sendOffer(ws);
-        ByteBuf answer = ws.readOutbound();
-        Assertions.assertNotNull(answer, "合法 offer 应收到 Answer");
-        answer.release();
-        Assertions.assertTrue(httpGet(server, "/api/session").endsWith("active"), "活跃会话期间路由应拿到不透明会话身份");
-
-        ws.close();
-        ws.runPendingTasks();
-        Assertions.assertTrue(httpGet(server, "/api/session").endsWith("none"), "会话关闭后不得再带活跃会话身份");
-        ws.finishAndReleaseAll();
     }
 
     @Test
