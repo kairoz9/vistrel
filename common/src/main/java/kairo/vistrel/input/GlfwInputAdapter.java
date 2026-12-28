@@ -38,7 +38,6 @@ public class GlfwInputAdapter extends InputAdapter {
 /*import static org.lwjgl.glfw.GLFW.*;
 
 import java.util.concurrent.atomic.AtomicReferenceArray;
-import kairo.vistrel.Constants;
 import org.lwjgl.glfw.GLFW;
 import org.lwjgl.glfw.GLFWCharCallback;
 import org.lwjgl.glfw.GLFWCharModsCallback;
@@ -69,21 +68,15 @@ public class GlfwInputAdapter extends InputAdapter {
             new AtomicReferenceArray<>(GLFW_KEY_LAST + 1);
     // 0L 表示无活跃绑定且全表已为 UNTOUCHED
     private static volatile long virtualWindowHandle = 0L;
-    // 上下文为空时句柄为 0，vanilla 的窗口比对会丢弃全部注入；只提示一次
-    private static boolean reportedEmptyContext;
-
     public GlfwInputAdapter() {
     }
 
     @Override
     public long windowHandle(com.mojang.blaze3d.platform.Window window) {
-        // 渲染线程上当前 GL 上下文的窗口即 MC 主窗口：绕开 Window 取句柄方法的 1.21.9 改名
-        long handle = GLFW.glfwGetCurrentContext();
-        if (handle == 0 && !reportedEmptyContext) {
-            reportedEmptyContext = true;
-            Constants.LOG.error("GLFW 当前上下文为空：窗口句柄为 0，远程键鼠注入将被全部丢弃");
-        }
-        return handle;
+        //? if <26.1
+        return window.getWindow();
+        //? if >=26.1
+        return window.handle();
     }*/
 //? }
 //? if <26.3 {

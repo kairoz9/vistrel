@@ -109,8 +109,8 @@ public abstract class InputAdapter {
     }
 
     /**
-     * 取平台窗口句柄：GLFW 侧为渲染线程当前 GL 上下文的窗口（{@code glfwGetCurrentContext}，
-     * SDL3 侧为 {@code Window#handle()}
+     * 取平台窗口句柄：由 Minecraft {@code Window} 提供（1.20/1.21 为 {@code getWindow()}，26.1+ 为
+     * {@code handle()}），不依赖渲染后端的上下文绑定。
      *
      * @param window Minecraft 窗口实例
      * @return 适配器语义的窗口句柄，须回传给本类其余注入方法
