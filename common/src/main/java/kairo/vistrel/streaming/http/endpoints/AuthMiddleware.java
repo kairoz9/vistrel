@@ -18,9 +18,6 @@ public final class AuthMiddleware implements HttpRouteMiddleware {
     private static final String BEARER_PREFIX = "Bearer ";
     private static final Gson GSON = new Gson();
 
-    public AuthMiddleware() {
-    }
-
     @Override
     public CompletionStage<HttpResponse> handle(HttpRequest request, AsyncHttpRouteHandler next) {
         return validBearer(request.header("authorization"))

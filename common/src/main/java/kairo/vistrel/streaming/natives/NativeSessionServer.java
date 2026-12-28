@@ -34,7 +34,6 @@ public final class NativeSessionServer implements SessionServer {
         Objects.requireNonNull(profile, "profile 不能为空");
         Objects.requireNonNull(textInput, "textInput 不能为空");
         Objects.requireNonNull(routeTable, "routeTable 不能为空");
-        ChannelPipelineFactory pipelineFactory = new ChannelPipelineFactory(routeTable);
         this.signalingServer = new SignalingServer(new SignalingDelegate() {
             @Override
             public NativeResult onOffer(
@@ -67,6 +66,7 @@ public final class NativeSessionServer implements SessionServer {
                 NativeBridge.closeSession();
             }
         }, profile, textInput, List.of());
+        ChannelPipelineFactory pipelineFactory = new ChannelPipelineFactory(routeTable);
         this.httpServer = new EmbeddedHttpServer(
                 () -> pipelineFactory.pipeline(signalingServer),
                 signalingServer::closeActiveSession

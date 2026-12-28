@@ -173,8 +173,8 @@ class SignalingServerTest {
                 List<SignalingServer.SignalingSessionListener> listeners,
                 HttpRouteTable routeTable
         ) {
-            ChannelPipelineFactory pipelineFactory = new ChannelPipelineFactory(routeTable);
             signaling = new SignalingServer(delegate, worker, textInput, listeners);
+            ChannelPipelineFactory pipelineFactory = new ChannelPipelineFactory(routeTable);
             handlerFactory = () -> pipelineFactory.pipeline(signaling);
             http = new EmbeddedHttpServer(handlerFactory, signaling::closeActiveSession);
         }
@@ -1391,12 +1391,12 @@ class SignalingServerTest {
         List<String> events = new CopyOnWriteArrayList<>();
         SignalingServer.SignalingSessionListener failing = new SignalingServer.SignalingSessionListener() {
             @Override
-            public void onSessionActivated(Object owner) {
+            public void onSessionActivated(String owner) {
                 throw new IllegalStateException("listener boom");
             }
 
             @Override
-            public void onSessionClosed(Object owner) {
+            public void onSessionClosed(String owner) {
                 throw new IllegalStateException("listener boom");
             }
 
@@ -1407,12 +1407,12 @@ class SignalingServerTest {
         };
         SignalingServer.SignalingSessionListener recording = new SignalingServer.SignalingSessionListener() {
             @Override
-            public void onSessionActivated(Object owner) {
+            public void onSessionActivated(String owner) {
                 events.add("activated");
             }
 
             @Override
-            public void onSessionClosed(Object owner) {
+            public void onSessionClosed(String owner) {
                 events.add("closed");
             }
 
@@ -1482,10 +1482,13 @@ class SignalingServerTest {
         Assertions.assertTrue(httpGetWithToken(server, firstToken).startsWith("HTTP/1.1 401"), "抢占后旧会话令牌必须失效");
         Assertions.assertTrue(httpGetWithToken(server, secondToken).endsWith("valid"));
 
+        first.finishAndReleaseAll();
+        first.runPendingTasks();
+        Assertions.assertTrue(httpGetWithToken(server, secondToken).endsWith("valid"), "被抢占连接收尾不得吊销新会话令牌");
+
         second.close();
         second.runPendingTasks();
         Assertions.assertTrue(httpGetWithToken(server, secondToken).startsWith("HTTP/1.1 401"), "连接断开后令牌必须失效");
-        first.finishAndReleaseAll();
         second.finishAndReleaseAll();
     }
 

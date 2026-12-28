@@ -23,13 +23,26 @@ class AccessTokensTest {
     }
 
     @Test
-    void testIssueReplacesPreviousToken() {
+    void testIssueSupersedesPreviousSession() {
         String first = AccessTokens.issue(AccessTokens.newSessionId());
         String second = AccessTokens.issue(AccessTokens.newSessionId());
 
         Assertions.assertNotEquals(first, second);
-        Assertions.assertNull(AccessTokens.verify(first), "旧令牌必须立即失效");
+        Assertions.assertNull(AccessTokens.verify(first), "新会话签发即取代旧会话");
         Assertions.assertNotNull(AccessTokens.verify(second));
+    }
+
+    @Test
+    void testRevokeOnlyClearsActiveSession() {
+        String first = AccessTokens.issue(AccessTokens.newSessionId());
+        String second = AccessTokens.issue(AccessTokens.newSessionId());
+
+        AccessTokens.revoke(AccessTokens.verify(first));
+        Assertions.assertNull(AccessTokens.verify(first));
+        Assertions.assertNotNull(AccessTokens.verify(second), "旧会话吊销不得影响新令牌");
+
+        AccessTokens.revoke(AccessTokens.verify(second));
+        Assertions.assertNull(AccessTokens.verify(second));
     }
 
     @Test

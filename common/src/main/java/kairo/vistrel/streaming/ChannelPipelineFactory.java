@@ -239,7 +239,11 @@ public final class ChannelPipelineFactory {
                 reject(req, ctx, HttpResponseStatus.UNAUTHORIZED);
                 return;
             }
-            server.activateSession(ctx.channel(), sessionId);
+            server.activateSession(ctx.channel());
+            ctx
+                .channel()
+                .closeFuture()
+                .addListener(ignored -> AccessTokens.revoke(sessionId));
             ctx.fireChannelRead(req);
         }
 

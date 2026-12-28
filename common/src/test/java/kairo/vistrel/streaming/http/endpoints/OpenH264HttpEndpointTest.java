@@ -255,7 +255,7 @@ class OpenH264HttpEndpointTest {
                 ))
                     .status()
         );
-        AccessTokens.rotateKey();
+        AccessTokens.revoke(AccessTokens.verify(token));
         Assertions.assertEquals(
                 HttpResponseStatus.UNAUTHORIZED,
                 ((HttpResponse.Bytes) respond(

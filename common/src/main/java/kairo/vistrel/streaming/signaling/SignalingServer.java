@@ -5,7 +5,6 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.handler.codec.http.websocketx.CloseWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
-import io.netty.util.AttributeKey;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
@@ -17,7 +16,6 @@ import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.ProfileCoordinatorPort;
 import kairo.vistrel.streaming.SessionServer;
-import kairo.vistrel.streaming.http.endpoints.AccessTokens;
 
 /**
  * 信令会话协调：活跃会话抢占、生命周期监听与显示几何推送
@@ -33,16 +31,16 @@ public final class SignalingServer {
         /**
          * 新连接认证通过并成为活跃会话
          *
-         * @param owner 不透明会话身份（活跃连接）
+         * @param owner 不透明会话身份（活跃连接的字符串 ID）
          */
-        void onSessionActivated(Object owner);
+        void onSessionActivated(String owner);
 
         /**
          * 指定会话结束（断开或被新会话抢占）
          *
-         * @param owner 不透明会话身份
+         * @param owner 不透明会话身份（活跃连接的字符串 ID）
          */
-        void onSessionClosed(Object owner);
+        void onSessionClosed(String owner);
 
         /**
          * 接客窗口关闭或服务停止：清理全部会话态
@@ -51,7 +49,6 @@ public final class SignalingServer {
     }
 
     private static final Gson GSON = new Gson();
-    private static final AttributeKey<String> SESSION_ID = AttributeKey.valueOf(SignalingServer.class, "sessionId");
     // 单条输入文本的传输上限：与正向剪贴板转发的 8192 对称，容纳反向粘贴
     private static final int MAX_TEXT_INPUT_LENGTH = 8192;
     // 显示几何推送去重键的未下发值
@@ -191,18 +188,16 @@ public final class SignalingServer {
     }
 
     /**
-     * 新连接成为活跃会话：绑定会话 ID、抢占旧连接、通知会话监听器并关闭旧连接
+     * 新连接成为活跃会话：抢占旧连接、通知会话监听器并关闭旧连接
      *
-     * @param channel   新活跃连接
-     * @param sessionId 令牌携带的会话 ID
+     * @param channel 新活跃连接
      */
-    public void activateSession(Channel channel, String sessionId) {
-        channel.attr(SESSION_ID).set(Objects.requireNonNull(sessionId, "sessionId"));
+    public void activateSession(Channel channel) {
         Channel prev = activeChannel.getAndSet(channel);
         if (prev != null && prev != channel) {
-            notifyListeners("onSessionClosed", listener -> listener.onSessionClosed(prev));
+            notifyListeners("onSessionClosed", listener -> listener.onSessionClosed(prev.id().asLongText()));
         }
-        notifyListeners("onSessionActivated", listener -> listener.onSessionActivated(channel));
+        notifyListeners("onSessionActivated", listener -> listener.onSessionActivated(channel.id().asLongText()));
         if (prev != null && prev != channel && prev.isActive()) {
             prev.writeAndFlush(new CloseWebSocketFrame(4001, "Preempted by new session")).addListener(
                     ChannelFutureListener.CLOSE
@@ -215,8 +210,7 @@ public final class SignalingServer {
      */
     public void deactivateSession(Channel channel) {
         if (activeChannel.compareAndSet(channel, null)) {
-            AccessTokens.rotateKey();
-            notifyListeners("onSessionClosed", listener -> listener.onSessionClosed(channel));
+            notifyListeners("onSessionClosed", listener -> listener.onSessionClosed(channel.id().asLongText()));
             delegate.onSessionClosed();
             // 会话状态只有一个生产者：关闭事件由观察者（本层）直接投给协调器
             profile.onSessionClosed();
