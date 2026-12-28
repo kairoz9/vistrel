@@ -12,6 +12,7 @@ dependencies {
     // 1.21 节点的 MC 自带 Netty 核心缺 codec-http；26.x 节点直接使用 MC 自带的 4.2.x
     if (sc.current.version == "1.21") {
         compileOnly(libs.netty.codec.http) { isTransitive = false }
+        runtimeOnly(libs.netty.codec.http) { isTransitive = false }
         jarJar(libs.netty.codec.http) { isTransitive = false }
     }
 }

@@ -16,6 +16,7 @@ dependencies {
     // 1.20 / 1.21 节点内嵌 netty-codec-http 补齐 MC 自带核心的缺口；26.x 节点用 MC 自带的 4.2.x
     if (sc.current.version == "1.20" || sc.current.version == "1.21") {
         compileOnly(libs.netty.codec.http) { isTransitive = false }
+        runtimeOnly(libs.netty.codec.http) { isTransitive = false }
         include(libs.netty.codec.http)
     }
 }

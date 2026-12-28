@@ -53,6 +53,7 @@ dependencies {
     compileOnly(libs.mixinextras.common)
     // 1.20 节点的 MC 自带 Netty 核心缺 codec-http，编译期补齐
     compileOnly(libs.netty.codec.http) { isTransitive = false }
+    runtimeOnly(libs.netty.codec.http) { isTransitive = false }
     annotationProcessor(libs.mixinextras.common)
     runtimeOnly(libs.mixinextras.forge)
     // Mixin 注解处理器：renamer 的 refmap 流水线靠它在编译期生成 refmap；
