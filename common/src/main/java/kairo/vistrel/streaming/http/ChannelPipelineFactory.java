@@ -1,4 +1,4 @@
-package kairo.vistrel.streaming;
+package kairo.vistrel.streaming.http;
 
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.Channel;
@@ -27,9 +27,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import kairo.vistrel.Constants;
-import kairo.vistrel.streaming.http.HttpRequest;
-import kairo.vistrel.streaming.http.HttpResponse;
-import kairo.vistrel.streaming.http.HttpRouteTable;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.http.endpoints.AccessTokens;
 import kairo.vistrel.streaming.signaling.SignalingMessages;

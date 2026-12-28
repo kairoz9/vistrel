@@ -2,7 +2,6 @@ package kairo.vistrel.streaming.signaling;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import kairo.vistrel.streaming.ChannelPipelineFactory;
 import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.NativeResult;
@@ -13,6 +12,7 @@ import kairo.vistrel.streaming.http.endpoints.AuthMiddleware;
 import kairo.vistrel.streaming.http.endpoints.AuthThrottle;
 import kairo.vistrel.streaming.http.endpoints.DownloadHttpEndpoint;
 import kairo.vistrel.streaming.http.endpoints.HttpEndpoints;
+import kairo.vistrel.streaming.http.ChannelPipelineFactory;
 import kairo.vistrel.streaming.http.EmbeddedHttpServer;
 import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
