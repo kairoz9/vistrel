@@ -72,6 +72,16 @@ class HttpResponseTest {
                 () -> new HttpResponse.Error(HttpResponseStatus.FOUND),
                 "错误响应不得是 3xx"
         );
+        Assertions.assertThrows(
+                IllegalArgumentException.class,
+                () -> new HttpResponse.Error(new HttpResponseStatus(400, "Bad\r\nX-Injected: 1")),
+                "错误响应原因短语不得注入响应头"
+        );
+        Assertions.assertThrows(
+                IllegalArgumentException.class,
+                () -> new HttpResponse.Error(new HttpResponseStatus(500, "Boom\0")),
+                "错误响应原因短语不得含控制字符"
+        );
         Assertions.assertDoesNotThrow(() -> new HttpResponse.Error(HttpResponseStatus.NOT_FOUND));
         Assertions.assertDoesNotThrow(() -> new HttpResponse.Error(HttpResponseStatus.INTERNAL_SERVER_ERROR));
     }

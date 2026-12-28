@@ -15,8 +15,10 @@ import io.netty.handler.codec.http.HttpServerCodec;
 import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
+import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolConfig;
 import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolHandler;
 import io.netty.util.AttributeKey;
+import io.netty.util.ReferenceCountUtil;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -64,7 +66,16 @@ final class SignalingChannelHandler {
             }
         },
                 new UpgradeGuard(server),
-                new WebSocketServerProtocolHandler("/ws", null, true, MAX_WS_FRAME_PAYLOAD),
+                new WebSocketServerProtocolHandler(WebSocketServerProtocolConfig
+            .newBuilder()
+            .websocketPath("/ws")
+            .checkStartsWith(false)
+            .dropPongFrames(true)
+            .maxFramePayloadLength(MAX_WS_FRAME_PAYLOAD)
+            // 普通 HTTP 响应关闭连接时不得附带 WebSocket Close 帧
+            .sendCloseFrame(null)
+            .build()
+        ),
                 new WebSocketMessageHandler(server),
                 new HttpRequestHandler(server)
         };
@@ -124,11 +135,12 @@ final class SignalingChannelHandler {
     }
 
     /**
-     * 重复 Content-Length 拦截（防请求走私）与正文等待超时：头部已到但正文长期不来时主动断开，
-     * 避免占住连接槽；收到末段或断连即取消
+     * 请求头非法（重复 Content-Length、Transfer-Encoding、解码失败）拦截与正文等待超时：
+     * 头部已到但正文长期不来时主动断开，避免占住连接槽；收到末段或断连即取消
      */
     private static final class HttpRequestGuard extends ChannelInboundHandlerAdapter {
         private ScheduledFuture<?> timer;
+        private boolean rejected;
 
         private void cancel() {
             ScheduledFuture<?> current = timer;
@@ -140,18 +152,27 @@ final class SignalingChannelHandler {
 
         @Override
         public void channelRead(ChannelHandlerContext ctx, Object msg) {
+            if (rejected) {
+                ReferenceCountUtil.release(msg);
+                return;
+            }
             if (msg instanceof io.netty.handler.codec.http.HttpRequest req) {
-                if (req.headers().getAll(HttpHeaderNames.CONTENT_LENGTH).size() > 1) {
+                if (req.decoderResult().isFailure()
+                        || req.headers().getAll(HttpHeaderNames.CONTENT_LENGTH).size() > 1
+                        || req.headers().contains(HttpHeaderNames.TRANSFER_ENCODING)) {
+                    rejected = true;
+                    cancel();
                     HttpResponseWriter.sendError(ctx, HttpResponseStatus.BAD_REQUEST);
                     return;
                 }
-                if (HttpUtil.getContentLength(req, -1) > 0) {
-                    cancel();
+                cancel();
+                if (HttpUtil.getContentLength(req, -1) != 0) {
                     timer = ctx
                         .executor()
                         .schedule((Runnable) ctx::close, HTTP_BODY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
                 }
-            } else if (msg instanceof LastHttpContent) {
+            }
+            if (msg instanceof LastHttpContent) {
                 cancel();
             }
             ctx.fireChannelRead(msg);
@@ -345,6 +366,10 @@ final class SignalingChannelHandler {
         @Override
         protected void channelRead0(ChannelHandlerContext ctx, FullHttpRequest req) {
             if (responded) {
+                return;
+            }
+            if (req.decoderResult().isFailure()) {
+                HttpResponseWriter.sendError(ctx, HttpResponseStatus.BAD_REQUEST);
                 return;
             }
             responded = true;

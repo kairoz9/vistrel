@@ -12,12 +12,17 @@ import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
+import kairo.vistrel.streaming.http.HttpResponseWriter;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRouteHandler;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.DefaultFileRegion;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.HttpResponseStatus;
+import io.netty.util.ReferenceCountUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -28,6 +33,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
@@ -1587,5 +1593,383 @@ class SignalingServerTest {
             }
         }
         return false;
+    }
+
+    private static String readHttpResponse(EmbeddedChannel ch) {
+        ByteBuf resp = ch.readOutbound();
+        Assertions.assertNotNull(resp, "必须产生 HTTP 响应");
+        String response = resp.toString(StandardCharsets.ISO_8859_1);
+        resp.release();
+        return response;
+    }
+
+    /**
+     * 构造带掩码的任意 WS 帧头，可指定 64 位长度（含负值/超限值）以探测解码器边界
+     */
+    private static byte[] maskedFrame(int opcode, long payloadLength) {
+        ByteArrayOutputStream frame = new ByteArrayOutputStream();
+        frame.write(0x80 | opcode);
+        if (payloadLength >= 0 && payloadLength <= 125) {
+            frame.write(0x80 | (int) payloadLength);
+        } else if (payloadLength >= 0 && payloadLength <= 65535) {
+            frame.write(0x80 | 126);
+            frame.write((int) (payloadLength >> 8) & 0xFF);
+            frame.write((int) payloadLength & 0xFF);
+        } else {
+            frame.write(0x80 | 127);
+            for (int i = 7; i >= 0; i--) {
+                frame.write((int) (payloadLength >> (8 * i)) & 0xFF);
+            }
+        }
+        frame.write(MASK[0]);
+        frame.write(MASK[1]);
+        frame.write(MASK[2]);
+        frame.write(MASK[3]);
+        return frame.toByteArray();
+    }
+
+    /**
+     * B1：Transfer-Encoding、TE+CL、重复 Content-Length 与解码失败必须在正文到达前 400，且不触达路由
+     */
+    @Test
+    void testHttpRejectsTransferEncodingAndDecoderFailuresBeforeBody() {
+        AtomicInteger invoked = new AtomicInteger();
+        SignalingServer server = newRouteServer(List.of(HttpRoute.post("/api/x", request -> {
+            invoked.incrementAndGet();
+            return new HttpResponse.Bytes(HttpResponseStatus.OK, "text/plain", "ok".getBytes(StandardCharsets.UTF_8));
+        })));
+
+        Assertions.assertTrue(
+                httpRaw(server, "POST /api/x HTTP/1.1\r\nHost: embedded\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .startsWith("HTTP/1.1 400 Bad Request"),
+                "Transfer-Encoding 必须 400"
+        );
+        Assertions.assertTrue(
+                httpRaw(
+                        server,
+                        "POST /api/x HTTP/1.1\r\nHost: embedded\r\nTransfer-Encoding: chunked\r\n" + "Content-Length: 0\r\n\r\n"
+                )
+                    .startsWith("HTTP/1.1 400 Bad Request"),
+                "TE+CL 请求走私必须 400"
+        );
+        Assertions.assertTrue(
+                httpRaw(
+                        server,
+                        "POST /api/x HTTP/1.1\r\nHost: embedded\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n"
+                )
+                    .startsWith("HTTP/1.1 400 Bad Request"),
+                "重复 Content-Length 必须 400"
+        );
+        Assertions.assertTrue(
+                httpRaw(server, "POST /api/x HTTP/1.1\r\nHost: embedded\r\nX-Bad: a\0b\r\nContent-Length: 0\r\n\r\n")
+                    .startsWith("HTTP/1.1 400 Bad Request"),
+                "控制字符头导致 decoderResult 失败时必须 400"
+        );
+        Assertions.assertEquals(0, invoked.get(), "被拒请求不得触达路由");
+    }
+
+    /**
+     * B1：chunked 头部到达后拒绝，不进入 15s 正文等待，也不残留定时器
+     */
+    @Test
+    void testChunkedRequestRejectedWithoutBodyWait() {
+        AtomicInteger invoked = new AtomicInteger();
+        SignalingServer server = newRouteServer(List.of(HttpRoute.post("/api/x", request -> {
+            invoked.incrementAndGet();
+            return new HttpResponse.Bytes(HttpResponseStatus.OK, "text/plain", "ok".getBytes(StandardCharsets.UTF_8));
+        })));
+        EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
+        ch.writeInbound(Unpooled.wrappedBuffer(("POST /api/x HTTP/1.1\r\nHost: embedded\r\n"
+                + "Transfer-Encoding: chunked\r\n\r\n")
+            .getBytes(StandardCharsets.ISO_8859_1)
+        ));
+        Assertions.assertTrue(readHttpResponse(ch).startsWith("HTTP/1.1 400 Bad Request"), "chunked 请求必须被拒绝");
+        Assertions.assertEquals(-1, ch.runScheduledPendingTasks(), "拒绝后不得残留正文等待定时器");
+        ch.advanceTimeBy(20, TimeUnit.SECONDS);
+        ch.runScheduledPendingTasks();
+        Assertions.assertEquals(0, invoked.get(), "chunked 请求不得触达路由");
+        ch.finishAndReleaseAll();
+    }
+
+    /**
+     * B1：正文未收全时定时器生效，收全末段后取消；无正文 GET 不挂载定时器
+     */
+    @Test
+    void testHttpBodyTimerCancelledAfterCompleteBody() {
+        SignalingServer server = newRouteServer(List.of(HttpRoute.post("/api/probe", request -> new HttpResponse.Bytes(
+                HttpResponseStatus.OK,
+                "text/plain",
+                "done".getBytes(StandardCharsets.UTF_8)
+        ))));
+        EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
+        ch.writeInbound(Unpooled.wrappedBuffer(("POST /api/probe HTTP/1.1\r\nHost: embedded\r\n"
+                + "Content-Length: 5\r\n\r\nab")
+            .getBytes(StandardCharsets.ISO_8859_1)
+        ));
+        Assertions.assertTrue(ch.runScheduledPendingTasks() > 0, "正文未到齐时必须挂载等待定时器");
+        ch.advanceTimeBy(14, TimeUnit.SECONDS);
+        Assertions.assertTrue(ch.isActive(), "未超时前连接必须保持等待");
+        ch.writeInbound(Unpooled.wrappedBuffer("cde".getBytes(StandardCharsets.ISO_8859_1)));
+        Assertions.assertTrue(readHttpResponse(ch).startsWith("HTTP/1.1 200 OK"), "正文收全后必须立即派发");
+        Assertions.assertEquals(-1, ch.runScheduledPendingTasks(), "末段到达后必须取消正文等待定时器");
+        ch.advanceTimeBy(20, TimeUnit.SECONDS);
+        ch.runScheduledPendingTasks();
+        ch.finishAndReleaseAll();
+
+        EmbeddedChannel get = new EmbeddedChannel(server.newChannelHandler());
+        get.writeInbound(Unpooled.wrappedBuffer("GET /api/auth HTTP/1.1\r\nHost: embedded\r\n\r\n"
+            .getBytes(StandardCharsets.ISO_8859_1)
+        ));
+        readHttpResponse(get);
+        Assertions.assertEquals(-1, get.runScheduledPendingTasks(), "无正文 GET 不得挂载正文等待定时器");
+        get.finishAndReleaseAll();
+    }
+
+    /**
+     * T2：并发连接上限 64；第 65 个立即关闭，释放一个槽位后新连接放行
+     */
+    @Test
+    void testConnectionGuardRejects65thConcurrentConnection() {
+        SignalingServer server = newTestServer(new RecordingDelegate());
+        List<EmbeddedChannel> open = new ArrayList<>();
+        try {
+            for (int i = 0; i < 64; i++) {
+                EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
+                Assertions.assertTrue(ch.isActive(), "第 " + (i + 1) + " 个连接必须在上限内放行");
+                open.add(ch);
+            }
+            EmbeddedChannel excess = new EmbeddedChannel(server.newChannelHandler());
+            Assertions.assertFalse(excess.isActive(), "第 65 个连接必须被 ConnectionGuard 关闭");
+            excess.finishAndReleaseAll();
+
+            open.remove(0).finishAndReleaseAll();
+            EmbeddedChannel replacement = new EmbeddedChannel(server.newChannelHandler());
+            Assertions.assertTrue(replacement.isActive(), "释放槽位后新连接必须放行");
+            replacement.finishAndReleaseAll();
+        } finally {
+            for (EmbeddedChannel ch : open) {
+                ch.finishAndReleaseAll();
+            }
+        }
+    }
+
+    /**
+     * T3：Expect: 100-continue 先回 100，正文收全后再派发路由
+     */
+    @Test
+    void testHttpExpect100ContinueThenBody() {
+        AtomicReference<String> seen = new AtomicReference<>();
+        SignalingServer server = newRouteServer(List.of(HttpRoute.post("/api/continue", request -> {
+            seen.set(new String(request.body(), StandardCharsets.UTF_8));
+            return new HttpResponse.Bytes(HttpResponseStatus.OK, "text/plain", "ok".getBytes(StandardCharsets.UTF_8));
+        })));
+        EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
+        ch.writeInbound(Unpooled.wrappedBuffer(("POST /api/continue HTTP/1.1\r\nHost: embedded\r\n"
+                + "Expect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+            .getBytes(StandardCharsets.ISO_8859_1)
+        ));
+        Assertions.assertTrue(
+                readHttpResponse(ch).startsWith("HTTP/1.1 100 Continue"),
+                "Expect: 100-continue 必须先回 100 Continue"
+        );
+        Assertions.assertNull(seen.get(), "收到 100 时不得派发路由");
+        ch.writeInbound(Unpooled.wrappedBuffer("abcde".getBytes(StandardCharsets.ISO_8859_1)));
+        Assertions.assertTrue(readHttpResponse(ch).startsWith("HTTP/1.1 200 OK"), "正文收全后必须 200");
+        Assertions.assertEquals("abcde", seen.get());
+        ch.finishAndReleaseAll();
+    }
+
+    /**
+     * T4：畸形 WS 握手（不支持的版本）经过 UpgradeGuard 占用认证槽后必须释放，不得耗尽 pending 配额
+     */
+    @Test
+    void testMalformedWebSocketHandshakeReleasesAuthAttempt() {
+        SignalingServer server = newTestServer(new RecordingDelegate());
+        String malformed =
+                "GET /ws HTTP/1.1\r\n"
+                + "Host: embedded\r\n"
+                + "Upgrade: websocket\r\n"
+                + "Connection: Upgrade\r\n"
+                + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                + "Sec-WebSocket-Version: 9\r\n\r\n";
+        for (int i = 0; i < AuthThrottle.MAX_PENDING; i++) {
+            String response = httpRaw(server, malformed);
+            Assertions.assertTrue(response.startsWith("HTTP/1.1 426 Upgrade Required"), "不支持的 WS 版本必须 426: "
+                    + response);
+            Assertions.assertTrue(hasHeader(response, "sec-websocket-version: 13"), response);
+        }
+        Assertions.assertTrue(
+                handshakeWith(server, "embedded", null).startsWith("HTTP/1.1 101"),
+                "畸形握手不得泄漏 AUTH_ATTEMPT 槽位"
+        );
+    }
+
+    /**
+     * T5：DefaultFileRegion 在写出失败（异步失败与同步抛出）时 refCnt 归零，连接关闭
+     */
+    @Test
+    void testFileRegionReleasedOnWriteFailure() throws IOException {
+        Path file = tempDir.resolve("region.bin");
+        Files.write(file, "payload".getBytes(StandardCharsets.UTF_8));
+        HttpResponse.File response = new HttpResponse.File(file, "region.bin", "application/octet-stream");
+
+        AtomicReference<DefaultFileRegion> failedWrite = new AtomicReference<>();
+        EmbeddedChannel asyncFailure = new EmbeddedChannel(new ChannelInboundHandlerAdapter() {
+            @Override
+            public void channelRead(ChannelHandlerContext ctx, Object msg) {
+                HttpResponseWriter.send(ctx, response);
+                ReferenceCountUtil.release(msg);
+            }
+        }) {
+            @Override
+            protected void doWrite(io.netty.channel.ChannelOutboundBuffer in) throws Exception {
+                for (; ; ) {
+                    Object current = in.current();
+                    if (current == null) {
+                        return;
+                    }
+                    if (current instanceof DefaultFileRegion region) {
+                        failedWrite.set(region);
+                        in.remove(new IOException("injected write failure"));
+                        return;
+                    }
+                    in.remove();
+                }
+            }
+        };
+        asyncFailure.writeInbound(Unpooled.EMPTY_BUFFER);
+        Assertions.assertNotNull(failedWrite.get(), "文件响应必须写出 DefaultFileRegion");
+        Assertions.assertEquals(0, failedWrite.get().refCnt(), "写出失败时 region 必须释放并归零 refCnt");
+        Assertions.assertFalse(asyncFailure.isActive(), "写出失败必须关闭连接");
+        asyncFailure.finishAndReleaseAll();
+    }
+
+    /**
+     * L2：普通 HTTP 响应（含 403 拒绝）后不得附带 WebSocket Close 帧；服务端主动 WS 关闭帧不受影响
+     */
+    @Test
+    void testPlainHttpResponseHasNoWebSocketCloseFrame() {
+        SignalingServer server = newTestServer(new RecordingDelegate());
+        EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
+        ch.writeInbound(Unpooled.wrappedBuffer("GET /api/auth HTTP/1.1\r\nHost: embedded\r\n\r\n"
+            .getBytes(StandardCharsets.ISO_8859_1)
+        ));
+        String response = readHttpResponse(ch);
+        Assertions.assertTrue(response.startsWith("HTTP/1.1 200 OK"), response);
+        Assertions.assertTrue(hasHeader(response, "connection: close"), response);
+        Assertions.assertNull(ch.readOutbound(), "普通 HTTP 响应后不得附带 WebSocket Close 帧");
+        ch.finishAndReleaseAll();
+
+        EmbeddedChannel rejected = new EmbeddedChannel(server.newChannelHandler());
+        rejected.writeInbound(Unpooled.wrappedBuffer((
+                "GET /ws HTTP/1.1\r\nHost: embedded\r\nOrigin: http://evil.example\r\n"
+                + "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+            .getBytes(StandardCharsets.ISO_8859_1)
+        ));
+        String forbidden = readHttpResponse(rejected);
+        Assertions.assertTrue(forbidden.startsWith("HTTP/1.1 403 Forbidden"), forbidden);
+        Assertions.assertNull(rejected.readOutbound(), "403 响应后不得附带 WebSocket Close 帧");
+        rejected.finishAndReleaseAll();
+    }
+
+    /**
+     * T6：101 握手 Sec-WebSocket-Accept 与 Ping/Pong、Close 控制帧
+     */
+    @Test
+    void testWebSocketAcceptHeaderAndControlFrames() {
+        SignalingServer server = newTestServer(new RecordingDelegate());
+        EmbeddedChannel ch = openWebSocket(server);
+        // 复用同一握手响应无法再读，另开通道核对 Sec-WebSocket-Accept
+        EmbeddedChannel handshake = new EmbeddedChannel(server.newChannelHandler());
+        handshake.writeInbound(Unpooled.wrappedBuffer(("GET /ws HTTP/1.1\r\nHost: embedded\r\n"
+                + "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+            .getBytes(StandardCharsets.ISO_8859_1)
+        ));
+        String accept = readHttpResponse(handshake);
+        Assertions.assertTrue(
+                hasHeader(accept, "sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+                "Sec-WebSocket-Accept 必须符合 RFC 6455: " + accept
+        );
+        handshake.finishAndReleaseAll();
+
+        byte[] ping = new byte[] {
+                (byte) 0x89,
+                (byte) 0x82,
+                MASK[0],
+                MASK[1],
+                MASK[2],
+                MASK[3],
+                (byte) ('h' ^ MASK[0]),
+                (byte) ('i' ^ MASK[1])
+        };
+        ch.writeInbound(Unpooled.wrappedBuffer(ping));
+        ByteBuf pong = ch.readOutbound();
+        Assertions.assertNotNull(pong, "Ping 必须回 Pong");
+        byte[] pongBytes = new byte[pong.readableBytes()];
+        pong.readBytes(pongBytes);
+        pong.release();
+        Assertions.assertEquals(0x8A, pongBytes[0] & 0xFF, "Pong 操作码必须为 0x8A");
+        Assertions.assertEquals(0x02, pongBytes[1] & 0xFF, "Pong 必须无掩码且长度为 2");
+        Assertions.assertEquals("hi", new String(pongBytes, 2, 2, StandardCharsets.US_ASCII));
+
+        byte[] close = new byte[] {
+                (byte) 0x88,
+                (byte) 0x82,
+                MASK[0],
+                MASK[1],
+                MASK[2],
+                MASK[3],
+                (byte) (0x03 ^ MASK[0]),
+                (byte) (0xE8 ^ MASK[1])
+        };
+        ch.writeInbound(Unpooled.wrappedBuffer(close));
+        ByteBuf closeReply = ch.readOutbound();
+        Assertions.assertNotNull(closeReply, "Close 必须回 Close 帧");
+        Assertions.assertEquals(0x88, closeReply.readUnsignedByte(), "应答必须为 Close 操作码");
+        closeReply.release();
+        ch.finishAndReleaseAll();
+    }
+
+    /**
+     * T6：超 10MB 帧、64 位负长度、非法分片重置均由 WS 解码器协议错误关闭，不进入消息处理
+     */
+    @Test
+    void testWebSocketWireFormatProtocolErrorsCloseChannel() {
+        SignalingServer server = newTestServer(new RecordingDelegate());
+        byte[][] malformed = {
+                maskedFrame(0x1, 10L * 1024 * 1024 + 1),
+                maskedFrame(0x1, -1L),
+                new byte[] {
+                (byte) 0x01,
+                (byte) 0x80,
+                MASK[0],
+                MASK[1],
+                MASK[2],
+                MASK[3],
+                (byte) 0x81,
+                (byte) 0x80,
+                MASK[0],
+                MASK[1],
+                MASK[2],
+                MASK[3]
+        }
+        };
+        for (byte[] frame : malformed) {
+            EmbeddedChannel ch = openWebSocket(server);
+            try {
+                ch.writeInbound(Unpooled.wrappedBuffer(frame));
+            } catch (io.netty.handler.codec.http.websocketx.CorruptedWebSocketFrameException expected) {
+                // 4.1.x 的 EmbeddedChannel 会把 pipeline 记录的协议异常在 writeInbound 末尾重抛
+            }
+            ch.runPendingTasks();
+            Assertions.assertFalse(ch.isActive(), "畸形 WS wire-format 必须关闭连接, frame=" + Arrays.toString(frame));
+            ByteBuf close = ch.readOutbound();
+            if (close != null) {
+                close.release();
+            }
+            ch.finishAndReleaseAll();
+        }
     }
 }

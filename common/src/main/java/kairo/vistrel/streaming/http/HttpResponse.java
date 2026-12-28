@@ -57,7 +57,7 @@ public sealed interface HttpResponse permits HttpResponse.Bytes, HttpResponse.Fi
      * 错误响应：由服务端按状态生成纯文本 body
      *
      * @param status 4xx / 5xx 状态
-     * @throws IllegalArgumentException 状态不是 4xx / 5xx 时抛出
+     * @throws IllegalArgumentException 状态不是 4xx / 5xx 或原因短语含控制字符时抛出
      * @throws NullPointerException     status 为 {@code null} 时抛出
      */
     record Error(HttpResponseStatus status) implements HttpResponse {
@@ -67,6 +67,7 @@ public sealed interface HttpResponse permits HttpResponse.Bytes, HttpResponse.Fi
             if (kind != HttpStatusClass.CLIENT_ERROR && kind != HttpStatusClass.SERVER_ERROR) {
                 throw new IllegalArgumentException("错误响应必须为 4xx / 5xx: " + status.code());
             }
+            requireHeaderValue(status.reasonPhrase(), "reasonPhrase");
         }
     }
 
