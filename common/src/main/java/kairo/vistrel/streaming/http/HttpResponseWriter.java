@@ -8,15 +8,14 @@ import io.netty.channel.DefaultFileRegion;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.DefaultHttpResponse;
 import io.netty.handler.codec.http.FullHttpResponse;
+import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
 import java.io.IOException;
-import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
-import kairo.vistrel.Constants;
 
 /**
  * HTTP 响应写出：把受限 {@link HttpResponse} 形态与 {@link HttpResponseStatus} 序列化到 Netty 连接
@@ -38,9 +37,6 @@ public final class HttpResponseWriter {
             sendError(ctx, error.status());
         } else if (response instanceof HttpResponse.File file) {
             sendFile(ctx, file);
-        } else {
-            Constants.LOG.error("HTTP 路由返回未知响应形态: {}", response.getClass().getName());
-            sendError(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR);
         }
     }
 
@@ -67,14 +63,15 @@ public final class HttpResponseWriter {
     ) {
         ByteBuf content = Unpooled.wrappedBuffer(body);
         FullHttpResponse out = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, status, content);
-        out.headers().set("Content-Type", contentType);
-        out.headers().set("Content-Length", Integer.toString(content.readableBytes()));
-        out.headers().set("Connection", "close");
+        out.headers().set(HttpHeaderNames.CONTENT_TYPE, contentType);
+        out.headers().set(HttpHeaderNames.CONTENT_LENGTH, Integer.toString(content.readableBytes()));
+        out.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
         ctx.writeAndFlush(out).addListener(ChannelFutureListener.CLOSE);
     }
 
     /**
-     * 文件附件：打开文件并零拷贝流式返回；文件不可读统一 404
+     * 文件附件：以 {@link DefaultFileRegion} 零拷贝流式返回；文件不可读统一 404，
+     * 传输完成后由 Netty 释放 region 并关闭底层文件通道
      */
     private static void sendFile(ChannelHandlerContext ctx, HttpResponse.File response) {
         Path file = response.file();
@@ -82,48 +79,30 @@ public final class HttpResponseWriter {
             sendError(ctx, HttpResponseStatus.NOT_FOUND);
             return;
         }
-        FileChannel fileChannel;
-        try {
-            fileChannel = FileChannel.open(file, StandardOpenOption.READ);
-        } catch (IOException e) {
-            sendError(ctx, HttpResponseStatus.NOT_FOUND);
-            return;
-        }
         long size;
         try {
-            size = fileChannel.size();
+            size = Files.size(file);
         } catch (IOException e) {
-            closeQuietly(fileChannel);
             sendError(ctx, HttpResponseStatus.NOT_FOUND);
             return;
         }
-
+        DefaultFileRegion region = new DefaultFileRegion(file.toFile(), 0, size);
         io.netty.handler.codec.http.HttpResponse out =
                 new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
-        out.headers().set("Content-Type", response.contentType());
-        out.headers().set("Content-Length", Long.toString(size));
-        out.headers().set("Content-Disposition", HttpWire.attachmentDisposition(response.downloadName()));
-        out.headers().set("Cache-Control", "no-store");
+        out.headers().set(HttpHeaderNames.CONTENT_TYPE, response.contentType());
+        out.headers().set(HttpHeaderNames.CONTENT_LENGTH, Long.toString(size));
+        out.headers().set(HttpHeaderNames.CONTENT_DISPOSITION, HttpWire.attachmentDisposition(response.downloadName()));
+        out.headers().set(HttpHeaderNames.CACHE_CONTROL, HttpHeaderValues.NO_STORE);
         out.headers().set("X-Content-Type-Options", "nosniff");
-        out.headers().set("Connection", "close");
-        DefaultFileRegion region = new DefaultFileRegion(fileChannel, 0, size);
+        out.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
         try {
             ctx.write(out);
-            ctx.writeAndFlush(region).addListener(future -> {
-                closeQuietly(fileChannel);
-                ctx.close();
-            });
+            ctx
+                .writeAndFlush(region)
+                .addListener(future -> ctx.close());
         } catch (Throwable t) {
-            closeQuietly(fileChannel);
+            region.release();
             ctx.close();
-        }
-    }
-
-    private static void closeQuietly(FileChannel fileChannel) {
-        try {
-            fileChannel.close();
-        } catch (IOException ignored) {
-            // 连接收尾：关闭失败不影响释放
         }
     }
 }

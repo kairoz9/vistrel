@@ -2,18 +2,6 @@ package kairo.vistrel.streaming.signaling;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
-import kairo.vistrel.Constants;
-import kairo.vistrel.streaming.ProfileCoordinatorPort;
-import kairo.vistrel.streaming.ProfileCoordinator;
-import kairo.vistrel.streaming.ClientEvent;
-import kairo.vistrel.streaming.SessionServer;
-import kairo.vistrel.streaming.http.HttpRequest;
-import kairo.vistrel.streaming.http.HttpResponse;
-import kairo.vistrel.streaming.http.HttpRouteTable;
-import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
-import kairo.vistrel.streaming.http.HttpWire;
-import kairo.vistrel.streaming.NativeResult;
-import kairo.vistrel.util.Addresses;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.*;
 import io.netty.channel.nio.NioEventLoopGroup;
@@ -26,8 +14,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.net.UnknownHostException;
 import java.net.SocketAddress;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -38,6 +26,18 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import kairo.vistrel.Constants;
+import kairo.vistrel.streaming.ClientEvent;
+import kairo.vistrel.streaming.NativeResult;
+import kairo.vistrel.streaming.ProfileCoordinator;
+import kairo.vistrel.streaming.ProfileCoordinatorPort;
+import kairo.vistrel.streaming.SessionServer;
+import kairo.vistrel.streaming.http.HttpRequest;
+import kairo.vistrel.streaming.http.HttpResponse;
+import kairo.vistrel.streaming.http.HttpRouteTable;
+import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
+import kairo.vistrel.streaming.http.HttpWire;
+import kairo.vistrel.util.Addresses;
 
 /**
  * 基于 Minecraft 原生 Netty 构建的轻量嵌入式 HTTP 与 WebSocket 信令服务
@@ -242,7 +242,7 @@ public final class SignalingServer {
             return;
         }
         accepting = false;
-        notifySessionsCleared();
+        notifyListeners("onSessionsCleared", SignalingSessionListener::onSessionsCleared);
 
         Channel cur = activeChannel.getAndSet(null);
         if (cur != null && cur.isActive()) {
@@ -270,14 +270,18 @@ public final class SignalingServer {
         running = false;
 
         if (bossGroup != null) {
-            // quietPeriod=0：无在途任务即完成，不引入默认 2s 安静期；await 兜底防悬挂
-            bossGroup.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly(2, TimeUnit.SECONDS);
+            shutdownGroup(bossGroup);
             bossGroup = null;
         }
         if (workerGroup != null) {
-            workerGroup.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly(2, TimeUnit.SECONDS);
+            shutdownGroup(workerGroup);
             workerGroup = null;
         }
+    }
+
+    private static void shutdownGroup(EventLoopGroup group) {
+        // quietPeriod=0：无在途任务即完成，不引入默认 2s 安静期；await 兜底防悬挂
+        group.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly(2, TimeUnit.SECONDS);
     }
 
     /**
@@ -288,11 +292,8 @@ public final class SignalingServer {
      * @param newPassword 新访问口令（先 trim 后生效）
      */
     public void setPassword(String newPassword) {
-        if (newPassword == null || newPassword.trim().isEmpty()) {
-            password.set(null);
-        } else {
-            password.set(newPassword.trim());
-        }
+        String trimmed = newPassword == null ? "" : newPassword.trim();
+        password.set(trimmed.isEmpty() ? null : trimmed);
         accessTokens.clear();
     }
 
@@ -368,34 +369,14 @@ public final class SignalingServer {
     }
 
     /**
-     * 通知活跃会话切换：逐个隔离异常，单个监听器失败不得中断信令会话建立
+     * 逐个隔离异常：单个监听器失败不得中断信令会话建立
      */
-    private void notifySessionActivated(Object owner) {
+    private void notifyListeners(String event, Consumer<SignalingSessionListener> action) {
         for (SignalingSessionListener listener : sessionListeners) {
             try {
-                listener.onSessionActivated(owner);
+                action.accept(listener);
             } catch (Throwable t) {
-                Constants.LOG.warn("会话监听器 onSessionActivated 异常", t);
-            }
-        }
-    }
-
-    private void notifySessionClosed(Object owner) {
-        for (SignalingSessionListener listener : sessionListeners) {
-            try {
-                listener.onSessionClosed(owner);
-            } catch (Throwable t) {
-                Constants.LOG.warn("会话监听器 onSessionClosed 异常", t);
-            }
-        }
-    }
-
-    private void notifySessionsCleared() {
-        for (SignalingSessionListener listener : sessionListeners) {
-            try {
-                listener.onSessionsCleared();
-            } catch (Throwable t) {
-                Constants.LOG.warn("会话监听器 onSessionsCleared 异常", t);
+                Constants.LOG.warn("会话监听器 {} 异常", event, t);
             }
         }
     }
@@ -490,9 +471,9 @@ public final class SignalingServer {
         Channel prev = activeChannel.getAndSet(channel);
         if (prev != null && prev != channel) {
             accessTokens.revokeOwner(prev);
-            notifySessionClosed(prev);
+            notifyListeners("onSessionClosed", listener -> listener.onSessionClosed(prev));
         }
-        notifySessionActivated(channel);
+        notifyListeners("onSessionActivated", listener -> listener.onSessionActivated(channel));
         if (prev != null && prev != channel && prev.isActive()) {
             prev.writeAndFlush(new CloseWebSocketFrame(4001, "Preempted by new session")).addListener(
                     ChannelFutureListener.CLOSE
@@ -506,7 +487,7 @@ public final class SignalingServer {
     void deactivateSession(Channel channel) {
         if (activeChannel.compareAndSet(channel, null)) {
             accessTokens.revokeOwner(channel);
-            notifySessionClosed(channel);
+            notifyListeners("onSessionClosed", listener -> listener.onSessionClosed(channel));
             delegate.onSessionClosed();
             // 会话状态只有一个生产者：关闭事件由观察者（本层）直接投给协调器
             profile.onSessionClosed();

@@ -1,5 +1,9 @@
 package kairo.vistrel.streaming.natives;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import java.nio.ByteBuffer;
+import java.util.List;
 import kairo.vistrel.Constants;
 import kairo.vistrel.input.InputEventSource;
 import kairo.vistrel.streaming.ControlStatus;
@@ -7,9 +11,6 @@ import kairo.vistrel.streaming.EncoderCaps;
 import kairo.vistrel.streaming.EncoderChannel;
 import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.VramBinding;
-import com.google.gson.JsonObject;
-import java.nio.ByteBuffer;
-import java.util.List;
 
 /**
  * 基于底层 JNI NativeBridge 的推流数据通道默认实现。
@@ -120,17 +121,19 @@ public final class NativeEncoderChannel implements EncoderChannel, InputEventSou
             );
         }
         JsonObject data = result.data().getAsJsonObject();
-        if (!data.has("code") || !data.get("code").isJsonPrimitive()) {
+        JsonElement codeElement = data.get("code");
+        if (codeElement == null || !codeElement.isJsonPrimitive()) {
             throw new EncoderChannel.ControlException("显存槽位导入结果缺少结果码", ControlStatus.PIPELINE_DEAD);
         }
-        int code = data.get("code").getAsInt();
+        int code = codeElement.getAsInt();
         if (code != ControlStatus.OK.code()) {
             throw new EncoderChannel.ControlException("NativeBridge.importVramSlots 失败", code);
         }
-        if (!data.has("handle") || !data.get("handle").isJsonPrimitive()) {
+        JsonElement handleElement = data.get("handle");
+        if (handleElement == null || !handleElement.isJsonPrimitive()) {
             throw new EncoderChannel.ControlException("显存槽位导入结果缺少句柄", ControlStatus.PIPELINE_DEAD);
         }
-        long handle = data.get("handle").getAsLong();
+        long handle = handleElement.getAsLong();
         long importedMask = 0L;
         for (VramSlotDescriptor slot : slots) {
             importedMask |= 1L << slot.slotIdx();

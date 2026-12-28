@@ -1,5 +1,6 @@
 package kairo.vistrel.streaming.http;
 
+import com.google.common.base.CharMatcher;
 import java.util.Locale;
 import java.util.Objects;
 
@@ -7,6 +8,9 @@ import java.util.Objects;
  * HTTP 辅助：静态资源 Content-Type 与附件文件名过滤
  */
 public final class HttpWire {
+    static final CharMatcher CONTROL_CHARS = CharMatcher.inRange('\0', '\u001F').or(CharMatcher.is('\u007F'));
+    private static final CharMatcher UNSAFE_FILENAME_CHARS = CONTROL_CHARS.or(CharMatcher.anyOf("\"\\"));
+
     private HttpWire() {
     }
 
@@ -45,16 +49,9 @@ public final class HttpWire {
      */
     public static String attachmentDisposition(String rawDownloadName) {
         Objects.requireNonNull(rawDownloadName, "rawDownloadName");
-        StringBuilder clean = new StringBuilder(rawDownloadName.length());
-        for (int i = 0; i < rawDownloadName.length(); i++) {
-            char c = rawDownloadName.charAt(i);
-            if (c < 0x20 || c == 0x7f || c == '"' || c == '\\') {
-                continue;
-            }
-            clean.append(c);
-        }
-        if (clean.length() == 0) {
-            clean.append("vistrel-download.png");
+        String clean = UNSAFE_FILENAME_CHARS.removeFrom(rawDownloadName);
+        if (clean.isEmpty()) {
+            clean = "vistrel-download.png";
         }
         return "attachment; filename=\"" + clean + "\"";
     }

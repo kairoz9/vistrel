@@ -20,6 +20,7 @@ dependencies {
     compileOnly(libs.mixinextras.common)
     annotationProcessor(libs.mixinextras.common)
     compileOnly(libs.fabric.loader)
+    compileOnly(libs.guava)
     // 1.20 / 1.21 节点的 MC 自带 Netty 核心缺 netty-codec-http；26.x 节点直接使用 MC 自带的 4.2.x
     if (sc.current.version == "1.20" || sc.current.version == "1.21") {
         compileOnly(libs.netty.codec.http) { isTransitive = false }

@@ -74,11 +74,8 @@ public sealed interface HttpResponse permits HttpResponse.Bytes, HttpResponse.Fi
         if (value == null || value.isEmpty()) {
             throw new IllegalArgumentException(name + " 不能为空");
         }
-        for (int i = 0; i < value.length(); i++) {
-            char c = value.charAt(i);
-            if (c < 0x20 || c == 0x7f) {
-                throw new IllegalArgumentException(name + " 含非法控制字符");
-            }
+        if (HttpWire.CONTROL_CHARS.matchesAnyOf(value)) {
+            throw new IllegalArgumentException(name + " 含非法控制字符");
         }
     }
 }

@@ -312,8 +312,7 @@ public final class ProfileCoordinator implements ProfileCoordinatorPort {
         if (snapshot.hasFramebuffer()) {
             width = snapshot.frameWidth();
             height = snapshot.frameHeight();
-            int configured = snapshot.configFps() == UNLIMITED_FPS_SENTINEL ? STREAM_MAX_FPS : snapshot.configFps();
-            fps = configured;
+            fps = snapshot.configFps() == UNLIMITED_FPS_SENTINEL ? STREAM_MAX_FPS : snapshot.configFps();
             if (snapshot.vsync() && snapshot.refreshHz() > 0) {
                 fps = Math.min(fps, snapshot.refreshHz());
             }

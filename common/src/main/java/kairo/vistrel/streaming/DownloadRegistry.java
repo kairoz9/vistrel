@@ -1,5 +1,6 @@
 package kairo.vistrel.streaming;
 
+import com.google.common.base.CharMatcher;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.SecureRandom;
@@ -15,6 +16,12 @@ import java.util.concurrent.ConcurrentHashMap;
  * 注册、消费与会话切换均在短临界区内完成，不持锁做文件 IO。
  */
 public final class DownloadRegistry implements DownloadTicketIssuer, DownloadTicketGate {
+    private static final CharMatcher CONTROL_CHARS = CharMatcher.inRange('\0', '\u001F').or(CharMatcher.is('\u007F'));
+    private static final CharMatcher BASE64URL = CharMatcher
+        .inRange('A', 'Z')
+        .or(CharMatcher.inRange('a', 'z'))
+        .or(CharMatcher.inRange('0', '9'))
+        .or(CharMatcher.anyOf("-_"));
     private static final int TOKEN_BYTES = 16;
     // 16 字节无填充 base64url 的固定长度
     private static final int TOKEN_LENGTH = 22;
@@ -98,17 +105,10 @@ public final class DownloadRegistry implements DownloadTicketIssuer, DownloadTic
         if (contentType == null || contentType.isBlank()) {
             throw new IllegalArgumentException("下载 Content-Type 不能为空");
         }
-        boolean hasSlash = false;
-        for (int i = 0; i < contentType.length(); i++) {
-            char c = contentType.charAt(i);
-            if (c < 0x20 || c == 0x7f) {
-                throw new IllegalArgumentException("下载 Content-Type 含非法控制字符");
-            }
-            if (c == '/') {
-                hasSlash = true;
-            }
+        if (CONTROL_CHARS.matchesAnyOf(contentType)) {
+            throw new IllegalArgumentException("下载 Content-Type 含非法控制字符");
         }
-        if (!hasSlash) {
+        if (contentType.indexOf('/') < 0) {
             throw new IllegalArgumentException("下载 Content-Type 必须为 type/subtype 形式");
         }
     }
@@ -124,21 +124,6 @@ public final class DownloadRegistry implements DownloadTicketIssuer, DownloadTic
     }
 
     private static boolean isValidToken(String token) {
-        if (token == null || token.length() != TOKEN_LENGTH) {
-            return false;
-        }
-        for (int i = 0; i < token.length(); i++) {
-            char c = token.charAt(i);
-            boolean allowed =
-                    (c >= 'A' && c <= 'Z')
-                    || (c >= 'a' && c <= 'z')
-                    || (c >= '0' && c <= '9')
-                    || c == '-'
-                    || c == '_';
-            if (!allowed) {
-                return false;
-            }
-        }
-        return true;
+        return token != null && token.length() == TOKEN_LENGTH && BASE64URL.matchesAllOf(token);
     }
 }

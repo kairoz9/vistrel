@@ -1,15 +1,17 @@
 package kairo.vistrel.streaming.natives;
 
+import com.google.common.hash.HashCode;
+import com.google.common.hash.Hashing;
+import com.google.common.hash.HashingOutputStream;
+import com.google.common.io.ByteStreams;
+import com.google.common.io.MoreFiles;
 import kairo.vistrel.Constants;
 import kairo.vistrel.platform.Services;
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.security.MessageDigest;
-import java.util.Arrays;
 
 public class NativeBridge {
     private static volatile boolean loaded = false;
@@ -79,11 +81,13 @@ public class NativeBridge {
     }
 
     private static boolean hasSameContent(Path file, String libName) throws Exception {
-        try (InputStream embedded = openEmbedded(libName);
-                InputStream existing = Files.newInputStream(file)
-        ) {
-            return Arrays.equals(sha256(embedded), sha256(existing));
+        HashCode expected;
+        try (InputStream embedded = openEmbedded(libName)) {
+            HashingOutputStream hasher = new HashingOutputStream(Hashing.sha256(), ByteStreams.nullOutputStream());
+            ByteStreams.copy(embedded, hasher);
+            expected = hasher.hash();
         }
+        return expected.equals(MoreFiles.asByteSource(file).hash(Hashing.sha256()));
     }
 
     private static InputStream openEmbedded(String libName) {
@@ -92,16 +96,6 @@ public class NativeBridge {
             throw new IllegalStateException("嵌入式原生库缺失: /natives/" + libName);
         }
         return in;
-    }
-
-    private static byte[] sha256(InputStream in) throws Exception {
-        MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        byte[] buffer = new byte[8192];
-        int read;
-        while ((read = in.read(buffer)) != -1) {
-            digest.update(buffer, 0, read);
-        }
-        return digest.digest();
     }
 
     /**

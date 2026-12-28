@@ -1,18 +1,16 @@
 package kairo.vistrel.streaming.natives;
 
+import com.google.common.hash.Hashing;
+import com.google.common.io.MoreFiles;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
-import java.security.MessageDigest;
-import java.util.HexFormat;
-import java.util.Optional;
 import kairo.vistrel.Constants;
 import kairo.vistrel.config.VistrelConfig;
 import kairo.vistrel.platform.Services;
@@ -222,7 +220,7 @@ public final class OpenH264Loader {
             return new Status(false, false, enabled, "unsupported", "", "");
         }
         boolean installed = resolveLibraryPath(cacheDir, spec) != null;
-        return new Status(installed, loaded, enabled, platformName(spec), spec.archiveName(), spec.archiveUrl());
+        return new Status(installed, loaded, enabled, spec.platform(), spec.archiveName(), spec.archiveUrl());
     }
 
     static InstallResult install(Path cacheDir, PlatformSpec spec, byte[] data) {
@@ -232,7 +230,7 @@ public final class OpenH264Loader {
         if (data == null || data.length == 0) {
             return new InstallResult(InstallStatus.INVALID_FILE, "文件为空");
         }
-        String sha = sha256Hex(data);
+        String sha = Hashing.sha256().hashBytes(data).toString();
         Path finalLib = cacheDir.resolve(spec.libName());
         Path archive = cacheDir.resolve(spec.libName() + ".bz2");
         try {
@@ -288,7 +286,12 @@ public final class OpenH264Loader {
         if (!Files.isRegularFile(file)) {
             return false;
         }
-        return sha256Hex(file).map(expectedSha256::equalsIgnoreCase).orElse(false);
+        try {
+            return expectedSha256.equalsIgnoreCase(MoreFiles.asByteSource(file).hash(Hashing.sha256()).toString());
+        } catch (Exception e) {
+            Constants.LOG.warn("计算 OpenH264 文件哈希失败 ({}): {}", file, e.getMessage());
+            return false;
+        }
     }
 
     /**
@@ -328,33 +331,5 @@ public final class OpenH264Loader {
             return LINUX;
         }
         return null;
-    }
-
-    private static String platformName(PlatformSpec spec) {
-        return spec.platform();
-    }
-
-    private static String sha256Hex(byte[] data) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            return HexFormat.of().formatHex(digest.digest(data));
-        } catch (Exception e) {
-            throw new IllegalStateException("SHA-256 不可用", e);
-        }
-    }
-
-    private static Optional<String> sha256Hex(Path file) {
-        try (InputStream in = Files.newInputStream(file)) {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] buffer = new byte[8192];
-            int read;
-            while ((read = in.read(buffer)) != -1) {
-                digest.update(buffer, 0, read);
-            }
-            return Optional.of(HexFormat.of().formatHex(digest.digest()));
-        } catch (Exception e) {
-            Constants.LOG.warn("计算 OpenH264 文件哈希失败 ({}): {}", file, e.getMessage());
-            return Optional.empty();
-        }
     }
 }

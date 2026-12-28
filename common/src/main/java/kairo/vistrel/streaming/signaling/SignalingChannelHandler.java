@@ -10,6 +10,7 @@ import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpMessage;
 import io.netty.handler.codec.http.HttpObjectAggregator;
+import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpServerCodec;
 import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.LastHttpContent;
@@ -26,7 +27,6 @@ import kairo.vistrel.Constants;
 import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.SessionServer;
-import io.netty.handler.codec.http.HttpResponseStatus;
 import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpResponseWriter;
@@ -73,6 +73,15 @@ final class SignalingChannelHandler {
     private static String cleanUri(String uri) {
         int query = uri.indexOf('?');
         return query >= 0 ? uri.substring(0, query) : uri;
+    }
+
+    private static Viewport validViewport(Viewport viewport) {
+        return viewport != null && viewport.valid() ? viewport : null;
+    }
+
+    private static void reject(FullHttpRequest req, ChannelHandlerContext ctx, HttpResponseStatus status) {
+        req.release();
+        HttpResponseWriter.sendError(ctx, status);
     }
 
     /**
@@ -174,8 +183,7 @@ final class SignalingChannelHandler {
             }
             String path = cleanUri(req.uri());
             if (path.contains("..") || path.contains("\\")) {
-                req.release();
-                HttpResponseWriter.sendError(ctx, HttpResponseStatus.FORBIDDEN);
+                reject(req, ctx, HttpResponseStatus.FORBIDDEN);
                 return;
             }
             if ("/ws".equals(path)
@@ -185,14 +193,12 @@ final class SignalingChannelHandler {
                 String host = req.headers().get(HttpHeaderNames.HOST);
                 if (!isSameOrigin(origin, host)) {
                     Constants.LOG.warn("拒绝跨站 WebSocket 连接: Origin={} Host={}", origin, host);
-                    req.release();
-                    HttpResponseWriter.sendError(ctx, HttpResponseStatus.FORBIDDEN);
+                    reject(req, ctx, HttpResponseStatus.FORBIDDEN);
                     return;
                 }
                 AuthThrottle.Attempt attempt = server.beginAuthAttempt(ctx.channel());
                 if (attempt == null) {
-                    req.release();
-                    HttpResponseWriter.sendError(ctx, HttpResponseStatus.TOO_MANY_REQUESTS);
+                    reject(req, ctx, HttpResponseStatus.TOO_MANY_REQUESTS);
                     return;
                 }
                 ctx.channel().attr(AUTH_ATTEMPT).set(attempt);
@@ -248,8 +254,8 @@ final class SignalingChannelHandler {
 
         private void handleOffer(ChannelHandlerContext ctx, Offer msg) {
             String candidatePassword = msg.password() != null ? msg.password() : "";
-            boolean newlyAuthenticated = false;
-            if (!authenticated) {
+            boolean newlyAuthenticated = !authenticated;
+            if (newlyAuthenticated) {
                 if (!server.verifyPassword(candidatePassword)) {
                     server.onAuthFailure(ctx.channel());
                     releaseAuthSlot(ctx.channel());
@@ -261,23 +267,17 @@ final class SignalingChannelHandler {
                 server.onAuthSuccess(ctx.channel());
                 releaseAuthSlot(ctx.channel());
                 authenticated = true;
-                newlyAuthenticated = true;
             }
             server.activateSession(ctx.channel());
             if (newlyAuthenticated) {
                 String token = server.issueAccessToken(ctx.channel());
                 ctx.writeAndFlush(new TextWebSocketFrame(SignalingMessages.authOkText(token)));
             }
-            Viewport viewportMsg = msg.viewport();
-            int viewportWidth;
-            int viewportHeight;
-            if (viewportMsg != null && viewportMsg.valid()) {
-                viewportWidth = viewportMsg.width();
-                viewportHeight = viewportMsg.height();
+            Viewport viewportMsg = validViewport(msg.viewport());
+            int viewportWidth = viewportMsg != null ? viewportMsg.width() : server.viewportWidth();
+            int viewportHeight = viewportMsg != null ? viewportMsg.height() : server.viewportHeight();
+            if (viewportMsg != null) {
                 server.onClientSettings(viewportWidth, viewportHeight, null);
-            } else {
-                viewportWidth = server.viewportWidth();
-                viewportHeight = server.viewportHeight();
             }
             double bpp = msg.bpp() != null ? msg.bpp() : ProfileCoordinator.MIN_BPP;
             String sdpJson = msg.sdp() != null ? msg.sdp().toString() : "{}";
@@ -313,13 +313,9 @@ final class SignalingChannelHandler {
             if (!authenticated) {
                 return;
             }
-            Viewport viewportMsg = msg.viewport();
-            Integer width = null;
-            Integer height = null;
-            if (viewportMsg != null && viewportMsg.valid()) {
-                width = viewportMsg.width();
-                height = viewportMsg.height();
-            }
+            Viewport viewportMsg = validViewport(msg.viewport());
+            Integer width = viewportMsg != null ? viewportMsg.width() : null;
+            Integer height = viewportMsg != null ? viewportMsg.height() : null;
             server.onClientSettings(width, height, msg.bpp());
         }
 

@@ -30,6 +30,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -586,7 +587,7 @@ class SignalingServerTest {
         String served = httpGet(server, "/probe.json?cache=1");
         Assertions.assertTrue(served.startsWith("HTTP/1.1 200 OK"), "静态资源应经内置兜底路由返回 200: " + served);
         Assertions.assertTrue(
-                served.contains("Content-Type: application/json; charset=utf-8"),
+                hasHeader(served, "Content-Type: application/json; charset=utf-8"),
                 "静态资源 Content-Type 必须按扩展名推导: " + served
         );
         Assertions.assertTrue(served.endsWith("{\"probe\":true}\n"), "静态资源响应体必须原样返回: " + served);
@@ -1012,15 +1013,15 @@ class SignalingServerTest {
             Assertions.assertTrue(end > 0, "响应必须包含完整 HTTP 头部");
             String head = new String(raw, 0, end, StandardCharsets.ISO_8859_1);
             Assertions.assertTrue(head.startsWith("HTTP/1.1 200 OK"), "下载必须 200: " + head);
-            Assertions.assertTrue(head.contains("Content-Type: image/png"), "PNG 类型头缺失: " + head);
-            Assertions.assertTrue(head.contains("Content-Length: " + png.length), "长度头缺失: " + head);
+            Assertions.assertTrue(hasHeader(head, "Content-Type: image/png"), "PNG 类型头缺失: " + head);
+            Assertions.assertTrue(hasHeader(head, "Content-Length: " + png.length), "长度头缺失: " + head);
             Assertions.assertTrue(
-                    head.contains("Content-Disposition: attachment; filename=\"vistrel-2026-12-16_12.34.56.png\""),
+                    hasHeader(head, "Content-Disposition: attachment; filename=\"vistrel-2026-12-16_12.34.56.png\""),
                     "附件名必须带 vistrel- 前缀: " + head
             );
-            Assertions.assertTrue(head.contains("Cache-Control: no-store"), "禁止缓存头缺失: " + head);
-            Assertions.assertTrue(head.contains("X-Content-Type-Options: nosniff"), "nosniff 头缺失: " + head);
-            Assertions.assertTrue(head.contains("Connection: close"), "关闭连接头缺失: " + head);
+            Assertions.assertTrue(hasHeader(head, "Cache-Control: no-store"), "禁止缓存头缺失: " + head);
+            Assertions.assertTrue(hasHeader(head, "X-Content-Type-Options: nosniff"), "nosniff 头缺失: " + head);
+            Assertions.assertTrue(hasHeader(head, "Connection: close"), "关闭连接头缺失: " + head);
             byte[] body = Arrays.copyOfRange(raw, end + 4, raw.length);
             Assertions.assertArrayEquals(png, body, "响应体必须与文件字节一致");
 
@@ -1048,8 +1049,10 @@ class SignalingServerTest {
         Assertions.assertNotNull(ticket, "活跃会话应能签发下载链接");
         String response = httpGet(server, ticket.url());
         Assertions.assertTrue(response.startsWith("HTTP/1.1 200 OK"), "正常下载应 200: " + response);
-        Assertions.assertTrue(response.contains("Content-Type: application/zip"), "Content-Type 必须来自注册条目: "
-                + response);
+        Assertions.assertTrue(
+                hasHeader(response, "Content-Type: application/zip"),
+                "Content-Type 必须来自注册条目: " + response
+        );
         ws.finishAndReleaseAll();
     }
 
@@ -1123,7 +1126,7 @@ class SignalingServerTest {
             Assertions.assertFalse(line.startsWith("X-Injected"), "响应头不得被文件名注入: " + headerBlock);
         }
         Assertions.assertTrue(
-                headerBlock.contains("Content-Disposition: attachment; filename=\"vistrel-badX-Injected: 1.png\""),
+                hasHeader(headerBlock, "Content-Disposition: attachment; filename=\"vistrel-badX-Injected: 1.png\""),
                 "引号与控制字符必须被过滤: " + headerBlock
         );
         ws.finishAndReleaseAll();
@@ -1185,7 +1188,7 @@ class SignalingServerTest {
         String pong = httpGet(server, "/api/ping?probe=1");
         Assertions.assertTrue(pong.startsWith("HTTP/1.1 200 OK"), "精确路由应 200: " + pong);
         Assertions.assertTrue(
-                pong.contains("Content-Type: application/json; charset=utf-8"),
+                hasHeader(pong, "Content-Type: application/json; charset=utf-8"),
                 "响应 Content-Type 必须来自路由响应: " + pong
         );
         Assertions.assertTrue(pong.endsWith("{\"pong\":true}"), "响应体必须原样写出: " + pong);
@@ -1319,14 +1322,14 @@ class SignalingServerTest {
 
         String ok = httpGet(server, "/api/file");
         Assertions.assertTrue(ok.startsWith("HTTP/1.1 200 OK"), "存在文件应 200: " + ok);
-        Assertions.assertTrue(ok.contains("Content-Type: application/octet-stream"), "Content-Type 应原样下发: " + ok);
+        Assertions.assertTrue(hasHeader(ok, "Content-Type: application/octet-stream"), "Content-Type 应原样下发: " + ok);
         Assertions.assertTrue(
-                ok.contains("Content-Disposition: attachment; filename=\"blob.bin\""),
+                hasHeader(ok, "Content-Disposition: attachment; filename=\"blob.bin\""),
                 "文件响应必须带附件语义: " + ok
         );
-        Assertions.assertTrue(ok.contains("Content-Length: 4"), "长度必须来自文件大小: " + ok);
-        Assertions.assertTrue(ok.contains("Cache-Control: no-store"), "文件响应禁止缓存: " + ok);
-        Assertions.assertTrue(ok.contains("X-Content-Type-Options: nosniff"), "文件响应必须 nosniff: " + ok);
+        Assertions.assertTrue(hasHeader(ok, "Content-Length: 4"), "长度必须来自文件大小: " + ok);
+        Assertions.assertTrue(hasHeader(ok, "Cache-Control: no-store"), "文件响应禁止缓存: " + ok);
+        Assertions.assertTrue(hasHeader(ok, "X-Content-Type-Options: nosniff"), "文件响应必须 nosniff: " + ok);
 
         String missing = httpGet(server, "/api/missing");
         Assertions.assertTrue(missing.startsWith("HTTP/1.1 404"), "不存在文件必须 404: " + missing);
@@ -1569,5 +1572,20 @@ class SignalingServerTest {
         resp.release();
         ch.finishAndReleaseAll();
         return response;
+    }
+
+    private static boolean hasHeader(String response, String expected) {
+        int colon = expected.indexOf(':');
+        String name = expected.substring(0, colon).toLowerCase(Locale.ROOT);
+        String value = expected.substring(colon);
+        for (String line : response.split("\r\n")) {
+            int lineColon = line.indexOf(':');
+            if (lineColon >= 0
+                    && line.substring(0, lineColon).toLowerCase(Locale.ROOT).equals(name)
+                    && line.substring(lineColon).equals(value)) {
+                return true;
+            }
+        }
+        return false;
     }
 }
