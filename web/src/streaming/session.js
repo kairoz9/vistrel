@@ -229,7 +229,11 @@ export class StreamingSession {
             if (startId !== this.startId) return;
             this.authToken = data.token;
         } catch {
-            this.failAuth("无法连接主机，请稍后重试");
+            if (startId !== this.startId) return;
+            this.authToken = null;
+            this.setStatus(ConnectStatus.CLOSED);
+            this.scheduleReconnect();
+            return;
         }
 
         const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
@@ -259,15 +263,7 @@ export class StreamingSession {
                 this.emit(SESSION_EVENTS.KICKED);
                 return;
             }
-            this.clearReconnectTimer();
-            // 连续失败按 3s → 6s → 12s → 24s 退避，协商成功清零
-            const delay = Math.min(24000, 3000 * (1 << Math.min(this.reconnectFailures, 3)));
-            this.reconnectFailures++;
-            this.reconnectTimer = setTimeout(() => {
-                if (!this.isKicked && !this.isAuthFailed) {
-                    this.start(this.currentPassword);
-                }
-            }, delay);
+            this.scheduleReconnect();
         };
 
         ws.onerror = (err) => {
@@ -661,6 +657,19 @@ export class StreamingSession {
             clearTimeout(this.reconnectTimer);
             this.reconnectTimer = null;
         }
+    }
+
+    scheduleReconnect() {
+        if (this.isKicked || this.isAuthFailed || this.isFatal) return;
+        this.clearReconnectTimer();
+        // 连续失败按 3s → 6s → 12s → 24s 退避，协商成功清零
+        const delay = Math.min(24000, 3000 * (1 << Math.min(this.reconnectFailures, 3)));
+        this.reconnectFailures++;
+        this.reconnectTimer = setTimeout(() => {
+            if (!this.isKicked && !this.isAuthFailed) {
+                this.start(this.currentPassword);
+            }
+        }, delay);
     }
 
     cleanupPeer() {

@@ -618,6 +618,32 @@ describe("重连闭环", () => {
         await vi.advanceTimersByTimeAsync(5000);
         expect(FakeWebSocket.instances).toHaveLength(0);
     });
+
+    it("/api/auth 传输异常视为可重试断线，退避后重连且不报认证失败", async () => {
+        const { session } = makeSession();
+        const authEvents = [];
+        const statuses = [];
+        session.on("auth", (result) => authEvents.push(result));
+        session.on("status", (status) => statuses.push(status));
+        const workingFetch = globalThis.fetch;
+        vi.stubGlobal(
+            "fetch",
+            vi.fn(async () => {
+                throw new TypeError("Failed to fetch");
+            }),
+        );
+        await session.start("pw");
+        expect(authEvents).toEqual([]);
+        expect(session.isAuthFailed).toBe(false);
+        expect(session.authToken).toBeNull();
+        expect(FakeWebSocket.instances).toHaveLength(0);
+        expect(statuses.at(-1)).toBe(ConnectStatus.CLOSED);
+        vi.stubGlobal("fetch", workingFetch);
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(FakeWebSocket.instances).toHaveLength(1);
+        expect(FakeWebSocket.instances[0].protocols).toEqual(["vistrel", "tok-1"]);
+        expect(statuses.at(-1)).toBe(ConnectStatus.CONNECTING);
+    });
 });
 
 // ---------- PeerConnection 状态与轨道 ----------
