@@ -614,6 +614,33 @@ impl ColorConverter {
         self.pending = false;
     }
 
+    /// 消费已 signal 但从未被编码提交等待的二值信号量
+    ///
+    /// 仅在 `compute_queue` 已等待空闲后调用：一次空提交带该信号量的 wait 操作，
+    /// 使其回到未触发态（§7.4.2、VUID-vkQueueSubmit2-semaphore-03868）；
+    /// `vkQueueWaitIdle` 本身不复位二值信号量。
+    pub fn consume_pending(&mut self) -> Result<(), String> {
+        if !self.pending {
+            return Ok(());
+        }
+        let waits = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.semaphore)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let submit = vk::SubmitInfo2::default().wait_semaphore_infos(&waits);
+        // SAFETY: compute_queue 已等待空闲，本转换器的 signal 操作已执行且尚未被等待；
+        // submit/waits 在调用期间存活，synchronization2 已启用，ALL_COMMANDS 对计算队列合法
+        unsafe {
+            self.device.device().queue_submit2(
+                self.device.compute_queue(),
+                &[submit],
+                vk::Fence::null(),
+            )
+        }
+        .map_err(|e| format!("复位 CSC 二值信号量失败: {e:?}"))?;
+        self.pending = false;
+        Ok(())
+    }
+
     /// 提交已录制的 CSC 命令；`wait` 是生产侧的时间线信号量，非空时由 GPU 先等它
     ///
     /// 等待挂在**计算队列**上而不是主机上：CSC 是读源图的一方，挡住它就够，后面的编码

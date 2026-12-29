@@ -128,7 +128,7 @@ impl VideoDevice {
         // 1. 队列族按 codec 查。同一个族也可能同时带 COMPUTE，那就只建一条队列
         let video_family = instance
             .video_encode_family(codec_encode_operation(codec))
-            .ok_or_else(|| format!("{codec:?} 没有同时支持 TRANSFER 的可用编码队列族"))?;
+            .ok_or_else(|| format!("{codec:?} 没有同时支持传输能力的可用编码队列族"))?;
         let compute_family = instance
             .compute_family()
             .ok_or_else(|| "没有可用的计算队列族".to_string())?;

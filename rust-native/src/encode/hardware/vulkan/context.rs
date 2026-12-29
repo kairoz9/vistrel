@@ -62,11 +62,15 @@ impl QueueFamilyInfo {
     /// 该族是否支持指定的编码 codec，且可执行上传拷贝与 `COPY` 阶段提交等待
     ///
     /// 编码命令缓冲内会录制 `cmd_copy_buffer_to_image` / `cmd_copy_image`，
-    /// 提交时还以 `COPY` 阶段等待 CSC 信号量；这两项都要求队列族带 `TRANSFER`
-    /// （VUID-vkCmdCopyImage-commandBuffer-cmdpool / VUID-vkQueueSubmit2-stageMask-03870）。
+    /// 提交时还以 `COPY` 阶段等待 CSC 信号量；按 §5.1 `VkQueueFlagBits` Note，
+    /// `GRAPHICS` / `COMPUTE` 队列隐含全部传输能力，故 `TRANSFER` 位在这类队列上是可选的，
+    /// 三者满足其一即满足 VUID-vkCmdCopyImage-commandBuffer-cmdpool 与
+    /// VUID-vkQueueSubmit2-stageMask-03870。
     pub fn supports_encode_of(&self, operation: vk::VideoCodecOperationFlagsKHR) -> bool {
         self.supports_video_encode()
-            && self.flags.contains(vk::QueueFlags::TRANSFER)
+            && self.flags.intersects(
+                vk::QueueFlags::TRANSFER | vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS,
+            )
             && self.video_codec_operations.contains(operation)
     }
 }

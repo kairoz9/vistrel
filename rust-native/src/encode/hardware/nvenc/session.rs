@@ -274,75 +274,36 @@ impl NvencSession {
         Ok(())
     }
 
-    /// 同步提交一次 EOS 并丢弃残留码流输出
+    /// 同步提交一次 EOS 冲刷编码队列
     ///
-    /// 同步模式下 `NvEncEncodePicture` 返回即冲刷完成；EOS 失败仅记录错误，
-    /// 后续资源释放照常推进
+    /// SDK §5.1 要求 EOS 时 `NV_ENC_PIC_PARAMS` 除 `version` 与 `encodePicFlags` 外
+    /// 全部成员为 0，且无需输入或输出缓冲；同步模式下返回即冲刷完成。
+    /// 失败仅记录错误，后续资源释放照常推进
     fn flush_eos(&mut self) {
         let Some(encode_picture) = self.driver.api().nvEncEncodePicture else {
             return;
         };
-        let handle = match self.take_bitstream() {
-            Ok(handle) => handle,
-            Err(e) => {
-                log::error!("NVENC EOS 冲刷取码流缓冲失败: {e}");
-                return;
-            }
-        };
 
-        // SAFETY: pictureStruct 的 C 枚举从 1 起始，零位非法；先零内存再写合法变体
+        // SAFETY: C 侧按全零位初始化，仅写入两个标量字段；不以 Rust 类型 assume_init
+        // 读取包含 1 起始枚举（pictureStruct）的全零内存
         let mut pic_params = std::mem::MaybeUninit::<NV_ENC_PIC_PARAMS>::zeroed();
         unsafe {
-            // SAFETY: 写入目标位于本 MaybeUninit 分配内部
-            (*pic_params.as_mut_ptr()).pictureStruct = NV_ENC_PIC_STRUCT::NV_ENC_PIC_STRUCT_FRAME;
-        }
-        // SAFETY: 全部成员已初始化
-        let mut pic_params = unsafe { pic_params.assume_init() };
-        pic_params.version = NV_ENC_PIC_PARAMS_VER;
-        pic_params.encodePicFlags = NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_EOS as u32;
-        pic_params.outputBitstream = handle.as_raw();
+            // SAFETY: 两个指针均指向本 MaybeUninit 分配的字段，调用期间有效
+            let ptr = pic_params.as_mut_ptr();
+            (*ptr).version = NV_ENC_PIC_PARAMS_VER;
+            (*ptr).encodePicFlags = NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_EOS as u32;
 
-        let res = unsafe {
-            // SAFETY: encoder 由 self 独占持有且存活；pic_params 已完整初始化，
-            // outputBitstream 为刚取出的有效码流缓冲
-            encode_picture(self.encoder.as_raw(), &mut pic_params)
-        };
-        if res != NVENCSTATUS::NV_ENC_SUCCESS {
-            log::error!(
-                "NVENC EOS 冲刷失败: {:?} ({})",
-                res,
-                last_error(self.driver, &self.encoder)
-            );
-            self.recycle_bitstream(handle);
-            return;
-        }
-
-        // 同步模式下 EOS 已等待冲刷完成；doNotWait 消费并丢弃可能残留的码流输出
-        let mut lock_params = std::mem::MaybeUninit::<NV_ENC_LOCK_BITSTREAM>::zeroed();
-        unsafe {
-            // SAFETY: 同 `encode_and_lock`——先写入 1 起始枚举的合法变体
-            (*lock_params.as_mut_ptr()).pictureStruct = NV_ENC_PIC_STRUCT::NV_ENC_PIC_STRUCT_FRAME;
-        }
-        // SAFETY: 全部成员已初始化
-        let mut lock_params = unsafe { lock_params.assume_init() };
-        lock_params.version = NV_ENC_LOCK_BITSTREAM_VER;
-        lock_params.outputBitstream = handle.as_raw();
-        lock_params.set_doNotWait(1);
-        if let Some(lock_bitstream) = self.driver.api().nvEncLockBitstream
-            && let Some(unlock_bitstream) = self.driver.api().nvEncUnlockBitstream
-        {
-            let lock_res = unsafe {
-                // SAFETY: outputBitstream 为有效码流缓冲，encoder 存活
-                lock_bitstream(self.encoder.as_raw(), &mut lock_params)
-            };
-            if lock_res == NVENCSTATUS::NV_ENC_SUCCESS {
-                unsafe {
-                    // SAFETY: 刚成功锁定的缓冲，不读内容直接解锁
-                    let _ = unlock_bitstream(self.encoder.as_raw(), handle.as_raw());
-                }
+            // SAFETY: encoder 由 self 独占持有且存活；pic_params 为全零 + version/EOS
+            // 的合法 C 结构，符合 SDK §5.1 的 EOS 契约
+            let res = encode_picture(self.encoder.as_raw(), ptr);
+            if res != NVENCSTATUS::NV_ENC_SUCCESS {
+                log::error!(
+                    "NVENC EOS 冲刷失败: {:?} ({})",
+                    res,
+                    last_error(self.driver, &self.encoder)
+                );
             }
         }
-        self.recycle_bitstream(handle);
     }
 
     /// 重新配置编码器的帧率与码率

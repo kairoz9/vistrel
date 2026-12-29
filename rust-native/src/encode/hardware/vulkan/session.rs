@@ -131,11 +131,18 @@ impl VideoSession {
         // 3. 逐块分配并组装绑定信息
         let mut binds = Vec::with_capacity(reqs.len());
         for req in &reqs {
+            // 会话内存只被 GPU 访问，优先落在 device-local 堆；找不到再退回任意匹配类型
             let memory_type = device
                 .find_memory_type(
                     req.memory_requirements.memory_type_bits,
-                    vk::MemoryPropertyFlags::empty(),
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
                 )
+                .or_else(|| {
+                    device.find_memory_type(
+                        req.memory_requirements.memory_type_bits,
+                        vk::MemoryPropertyFlags::empty(),
+                    )
+                })
                 .ok_or_else(|| {
                     format!(
                         "会话内存块 {} 找不到匹配的内存类型 (bits {:#x})",

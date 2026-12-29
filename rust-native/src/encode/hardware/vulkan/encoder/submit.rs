@@ -215,23 +215,33 @@ impl VulkanEncoder {
                 self.pending_upload = None;
                 self.image.abort();
                 self.dpb.abort();
-                // 已提交的 CSC 二值信号量必须收束，否则 pending 永真再次 signal 违反 §7.4.2
+                // 已提交的 CSC 二值信号量从未被编码提交等待，须先等命令完成再用一次
+                // wait 操作将其复位，否则下一帧再次 signal 违反 §7.4.2 / VUID-03868
                 if self
                     .csc
                     .as_ref()
                     .is_ok_and(|c| c.pending_semaphore().is_some())
                 {
-                    // SAFETY: compute_queue 由本设备持有；等待已提交的 CSC 命令完成以使
-                    // 二值信号量回到未触发态，不涉及编码在途命令
+                    // SAFETY: compute_queue 由本设备持有；此处只等待 CSC 命令完成，
+                    // 不涉及编码在途命令
                     let waited = unsafe {
                         self.device
                             .device()
                             .queue_wait_idle(self.device.compute_queue())
                     };
-                    if let Err(wait_err) = waited {
-                        log::error!("收束 CSC 提交失败: {wait_err:?}（原始错误: {e}）");
-                    } else if let Ok(csc) = self.csc.as_mut() {
-                        csc.finish();
+                    match waited {
+                        Ok(()) => {
+                            if let Ok(csc) = self.csc.as_mut()
+                                && let Err(reset_err) = csc.consume_pending()
+                            {
+                                log::error!("复位 CSC 信号量失败: {reset_err}（原始错误: {e}）");
+                                self.device.mark_poisoned();
+                            }
+                        }
+                        Err(wait_err) => {
+                            log::error!("收束 CSC 提交失败: {wait_err:?}（原始错误: {e}）");
+                            self.device.mark_poisoned();
+                        }
                     }
                 }
                 return Err(e);

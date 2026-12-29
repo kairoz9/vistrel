@@ -220,7 +220,8 @@ fn enumerate_guids(
             ));
         }
     }
-    let fetch = count.min(64);
+    // SDK §3.3.1 / §3.4：按 count 分配足够缓冲；上限防驱动返回异常值
+    let fetch = count.min(256);
     let mut guids = vec![GUID::default(); fetch as usize];
     let mut actual = 0u32;
     unsafe {
