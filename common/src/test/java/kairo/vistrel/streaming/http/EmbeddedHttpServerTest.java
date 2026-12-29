@@ -1,5 +1,6 @@
-package kairo.vistrel.streaming.signaling;
+package kairo.vistrel.streaming.http;
 
+import kairo.vistrel.streaming.signaling.SignalingTestSupport;
 import kairo.vistrel.streaming.http.EmbeddedHttpServer;
 import io.netty.channel.ChannelHandler;
 import org.junit.jupiter.api.Assertions;

@@ -40,7 +40,7 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * 嵌入式 HTTP/WS 与信令测试共享脚手架：测试宿主、握手与 HTTP 请求构造、假委托与断言辅助
  */
-abstract class SignalingTestSupport {
+public abstract class SignalingTestSupport {
     protected static final byte[] MASK = {0x12, 0x34, 0x56, 0x78};
     @TempDir
     protected Path tempDir;
@@ -78,7 +78,7 @@ abstract class SignalingTestSupport {
      * 记录型假委托：纯协议三方法——offer 的规划结果与 Answer JSON、连接关闭可断言。
      * 视口 / BPP / Answer 落账的效果经注入协调器观察
      */
-    protected static final class RecordingDelegate implements SignalingDelegate {
+    public static final class RecordingDelegate implements SignalingDelegate {
         final AtomicReference<String> offerSdp = new AtomicReference<>(null);
         final AtomicReference<int[]> offerTarget = new AtomicReference<>(null);
         final AtomicReference<Double> offerBpp = new AtomicReference<>(null);
@@ -142,7 +142,7 @@ abstract class SignalingTestSupport {
 
     @BeforeEach
     @AfterEach
-    void resetStaticTokens() {
+    protected void resetStaticTokens() {
         AccessTokens.rotateKey();
     }
 
@@ -153,12 +153,12 @@ abstract class SignalingTestSupport {
     /**
      * 测试宿主：信令会话协调 + 嵌入式 Netty HTTP/WS 服务，共用同一套 pipeline 工厂
      */
-    protected static final class TestServer {
+    public static final class TestServer {
         private final SignalingServer signaling;
         private final EmbeddedHttpServer http;
         private final java.util.function.Supplier<ChannelHandler[]> handlerFactory;
 
-        TestServer(
+        public TestServer(
                 SignalingDelegate delegate,
                 ProfileCoordinator worker,
                 java.util.function.Consumer<String> textInput,
@@ -171,31 +171,31 @@ abstract class SignalingTestSupport {
             http = new EmbeddedHttpServer(handlerFactory, signaling::closeActiveSession);
         }
 
-        ChannelHandler[] newChannelHandler() {
+        public ChannelHandler[] newChannelHandler() {
             return handlerFactory.get();
         }
 
-        void start(String bindAddress, int port) throws Exception {
+        public void start(String bindAddress, int port) throws Exception {
             http.start(bindAddress, port);
         }
 
-        int boundPort() {
+        public int boundPort() {
             return http.boundPort();
         }
 
-        boolean isRunning() {
+        public boolean isRunning() {
             return http.isRunning();
         }
 
-        void stopAccepting() {
+        public void stopAccepting() {
             http.stopAccepting();
         }
 
-        void stop() {
+        public void stop() {
             http.stop();
         }
 
-        void pushEvent(ClientEvent event) {
+        public void pushEvent(ClientEvent event) {
             signaling.pushEvent(event);
         }
     }
@@ -228,7 +228,7 @@ abstract class SignalingTestSupport {
     /**
      * 唤醒时读当下状态（生效档位）
      */
-    protected static final class RecordingWorkerListener implements Runnable {
+    public static final class RecordingWorkerListener implements Runnable {
         final List<SessionServer.Tier> applied = new CopyOnWriteArrayList<>();
         private volatile ProfileCoordinator worker;
 
@@ -347,7 +347,7 @@ abstract class SignalingTestSupport {
     /**
      * 开好 WebSocket 并完成认证，返回已就绪的通道（Answer 已消费）
      */
-    protected record AuthSession(EmbeddedChannel channel, String token) {}
+    public record AuthSession(EmbeddedChannel channel, String token) {}
 
     protected EmbeddedChannel authenticatedWebSocket(TestServer server) {
         return authenticatedSession(server).channel();

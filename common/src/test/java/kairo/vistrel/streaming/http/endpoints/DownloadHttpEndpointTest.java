@@ -1,5 +1,6 @@
-package kairo.vistrel.streaming.signaling;
+package kairo.vistrel.streaming.http.endpoints;
 
+import kairo.vistrel.streaming.signaling.SignalingTestSupport;
 import com.google.gson.JsonObject;
 import kairo.vistrel.streaming.http.endpoints.DownloadHttpEndpoint;
 import kairo.vistrel.streaming.http.HttpResponse;

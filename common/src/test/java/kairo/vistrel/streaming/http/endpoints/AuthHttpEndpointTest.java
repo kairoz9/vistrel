@@ -1,5 +1,6 @@
-package kairo.vistrel.streaming.signaling;
+package kairo.vistrel.streaming.http.endpoints;
 
+import kairo.vistrel.streaming.signaling.SignalingTestSupport;
 import io.netty.buffer.ByteBuf;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;

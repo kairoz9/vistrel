@@ -1,5 +1,6 @@
-package kairo.vistrel.streaming.signaling;
+package kairo.vistrel.streaming.http;
 
+import kairo.vistrel.streaming.signaling.SignalingTestSupport;
 import kairo.vistrel.streaming.http.endpoints.DownloadHttpEndpoint;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
