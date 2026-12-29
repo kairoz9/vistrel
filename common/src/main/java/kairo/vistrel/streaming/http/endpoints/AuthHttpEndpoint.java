@@ -15,7 +15,6 @@ import java.util.function.Supplier;
 import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
-import kairo.vistrel.streaming.http.HttpRouteTable.HttpRouteMiddleware;
 import kairo.vistrel.streaming.http.HttpWire;
 
 /**
@@ -41,7 +40,7 @@ public final class AuthHttpEndpoint {
      * @return 精确 POST 路由定义
      */
     public List<HttpRoute> routes() {
-        return List.of(HttpRoute.post("/api/auth", this::exchangeToken).with(throttleExchange()));
+        return List.of(HttpRoute.post("/api/auth", this::exchangeToken));
     }
 
     /**
@@ -53,33 +52,26 @@ public final class AuthHttpEndpoint {
         return AccessTokens.issue(AccessTokens.newSessionId());
     }
 
-    private HttpRouteMiddleware throttleExchange() {
-        return (request, next) -> {
-            String ip = Objects.requireNonNullElse(request.clientIp(), "unknown");
-            AuthThrottle.Attempt attempt = throttle.tryBegin(ip);
-            if (attempt == null) {
-                return HttpWire.error(HttpResponseStatus.TOO_MANY_REQUESTS, "too_many_requests", "认证请求过于频繁，请稍后重试");
-            }
-            try (attempt) {
-                HttpResponse response = next.handle(request);
-                if (response.status().code() < 400) {
-                    throttle.onSuccess(ip);
-                } else {
-                    throttle.onFailure(ip);
-                }
-                return response;
-            } catch (Throwable t) {
-                throttle.onFailure(ip);
-                throw t;
-            }
-        };
+    private HttpResponse exchangeToken(HttpRequest request) {
+        String ip = Objects.requireNonNullElse(request.clientIp(), "unknown");
+        AuthThrottle.Attempt attempt = throttle.tryBegin(ip);
+        if (attempt == null) {
+            return HttpWire.error(HttpResponseStatus.TOO_MANY_REQUESTS, "too_many_requests", "认证请求过于频繁，请稍后重试");
+        }
+        try (attempt) {
+            return handleExchange(request, ip);
+        } catch (Throwable t) {
+            throttle.onFailure(ip);
+            throw t;
+        }
     }
 
-    private HttpResponse exchangeToken(HttpRequest request) {
+    private HttpResponse handleExchange(HttpRequest request, String ip) {
         JsonElement parsed;
         try {
             parsed = JsonParser.parseString(new String(request.body(), StandardCharsets.UTF_8));
         } catch (RuntimeException e) {
+            throttle.onFailure(ip);
             return HttpWire.error(HttpResponseStatus.BAD_REQUEST, "invalid_request", "请求体不是合法 JSON");
         }
         String candidate = "";
@@ -89,16 +81,19 @@ public final class AuthHttpEndpoint {
                 try {
                     candidate = field.getAsString();
                 } catch (RuntimeException e) {
+                    throttle.onFailure(ip);
                     return HttpWire.error(HttpResponseStatus.BAD_REQUEST, "invalid_request", "password 字段必须为字符串");
                 }
             }
         }
         if (!verifyPassword(candidate)) {
+            throttle.onFailure(ip);
             return HttpWire.error(HttpResponseStatus.UNAUTHORIZED, "unauthorized", "密码错误，请重新输入");
         }
         JsonObject body = new JsonObject();
         body.addProperty("ok", true);
         body.addProperty("token", issueToken());
+        throttle.onSuccess(ip);
         return HttpWire.json(HttpResponseStatus.OK, body);
     }
 

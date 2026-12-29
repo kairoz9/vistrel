@@ -54,13 +54,6 @@ public sealed interface HttpResponse permits HttpResponse.Bytes, HttpResponse.Fi
     void writeTo(ChannelHandlerContext ctx);
 
     /**
-     * 响应状态码，供准入中间件按结果更新认证节流状态
-     *
-     * @return 状态码与原因短语
-     */
-    HttpResponseStatus status();
-
-    /**
      * 内存响应：状态行 + Content-Type + 给定字节体
      *
      * @param status      状态码与原因短语（100–599，短语无控制字符）
@@ -103,11 +96,6 @@ public sealed interface HttpResponse permits HttpResponse.Bytes, HttpResponse.Fi
             Objects.requireNonNull(file, "file");
             Objects.requireNonNull(downloadName, "downloadName");
             requireHeaderValue(contentType, "contentType");
-        }
-
-        @Override
-        public HttpResponseStatus status() {
-            return HttpResponseStatus.OK;
         }
 
         @Override
