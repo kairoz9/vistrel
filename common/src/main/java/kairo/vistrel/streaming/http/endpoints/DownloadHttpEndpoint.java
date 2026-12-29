@@ -70,10 +70,18 @@ public final class DownloadHttpEndpoint {
             if (dir == null) {
                 continue;
             }
-            Path root = dir.toAbsolutePath().normalize();
-            Path file = root.resolve(name).toAbsolutePath().normalize();
-            if (Objects.equals(root, file.getParent()) && Files.isRegularFile(file)) {
-                return file;
+            try {
+                Path root = dir.toAbsolutePath().toRealPath().normalize();
+                Path candidate = root.resolve(name);
+                if (Files.isSymbolicLink(candidate)) {
+                    continue;
+                }
+                Path file = candidate.toRealPath();
+                if (file.startsWith(root) && Objects.equals(root, file.getParent()) && Files.isRegularFile(file)) {
+                    return file;
+                }
+            } catch (IOException e) {
+                continue;
             }
         }
         return null;

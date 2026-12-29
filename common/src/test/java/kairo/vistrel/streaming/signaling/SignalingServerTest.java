@@ -1126,6 +1126,48 @@ class SignalingServerTest {
         }
     }
 
+    @Test
+    void testDownloadRejectsSymlinkEscape() throws Exception {
+        TestServer server = newTestServer(new RecordingDelegate());
+        setPassword("pass123");
+        AuthSession session = authenticatedSession(server);
+        Path outsideDir = Files.createTempDirectory("vistrel-outside");
+        try {
+            String token = session.token();
+            Path outside = outsideDir.resolve("secret.txt");
+            Files.writeString(outside, "secret");
+            Path escapingLink = tempDir.resolve("escaping.txt");
+            Files.createSymbolicLink(escapingLink, outside);
+            Assertions.assertTrue(
+                    bearerGet(server, DownloadHttpEndpoint.PATH_PREFIX + "escaping.txt", token).startsWith(
+                            "HTTP/1.1 404"
+                    ),
+                    "指向受控目录外的符号链接必须 404"
+            );
+
+            Path target = tempDir.resolve("real.txt");
+            Files.writeString(target, "inside");
+            Path internalLink = tempDir.resolve("internal.txt");
+            Files.createSymbolicLink(internalLink, target);
+            Assertions.assertTrue(
+                    bearerGet(server, DownloadHttpEndpoint.PATH_PREFIX + "internal.txt", token).startsWith(
+                            "HTTP/1.1 404"
+                    ),
+                    "目录内指向其它文件的符号链接必须 404"
+            );
+            Assertions.assertTrue(
+                    bearerGet(server, DownloadHttpEndpoint.PATH_PREFIX + "real.txt", token).startsWith(
+                            "HTTP/1.1 200 OK"
+                    ),
+                    "普通文件仍可下载"
+            );
+        } finally {
+            session.channel().finishAndReleaseAll();
+            Files.deleteIfExists(outsideDir.resolve("secret.txt"));
+            Files.deleteIfExists(outsideDir);
+        }
+    }
+
     /**
      * 自定义路由服务：内置路由 + 被测路由，无会话监听器
      */
