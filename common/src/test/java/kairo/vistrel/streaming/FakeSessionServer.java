@@ -102,7 +102,6 @@ public class FakeSessionServer implements SessionServer {
     private final Consumer<String> textInput;
     private volatile boolean running = false;
     private volatile boolean accepting = false;
-    private volatile String password = "";
     private volatile int audioBitrate = 0;
 
     /**
@@ -140,15 +139,6 @@ public class FakeSessionServer implements SessionServer {
     @Override
     public boolean isRunning() {
         return running;
-    }
-
-    @Override
-    public void setPassword(String password) {
-        this.password = password;
-    }
-
-    public String getPassword() {
-        return password;
     }
 
     @Override

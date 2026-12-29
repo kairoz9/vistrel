@@ -1,85 +1,76 @@
 package kairo.vistrel.streaming.natives;
 
+import java.util.List;
+import java.util.Objects;
+import java.util.function.Consumer;
 import kairo.vistrel.Constants;
 import kairo.vistrel.config.VistrelConfig;
 import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.ProfileCoordinatorPort;
 import kairo.vistrel.streaming.SessionServer;
-import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
-import kairo.vistrel.streaming.signaling.AccessTokens;
+import kairo.vistrel.streaming.http.EmbeddedHttpServer;
+import kairo.vistrel.streaming.http.ChannelPipelineFactory;
+import kairo.vistrel.streaming.http.HttpRouteTable;
+import kairo.vistrel.streaming.http.endpoints.AccessTokens;
 import kairo.vistrel.streaming.signaling.SignalingDelegate;
 import kairo.vistrel.streaming.signaling.SignalingServer;
 import kairo.vistrel.util.Addresses;
-import java.util.List;
-import java.util.Objects;
-import java.util.function.Consumer;
 
 /**
  * 基于底层 JNI NativeBridge 的 WebRTC 网络与信令服务实现
  */
 public final class NativeSessionServer implements SessionServer {
     private final SignalingServer signalingServer;
-    private volatile String currentPassword = null;
+    private final ChannelPipelineFactory pipelineFactory;
+    private final EmbeddedHttpServer httpServer;
     private volatile boolean running = false;
 
     /**
-     * @param profile          档位协调端口
-     * @param textInput        浏览器文本输入出口
-     * @param httpRoutes       信令 HTTP 路由表
-     * @param sessionListeners 活跃会话生命周期监听器
-     * @param accessTokens     会话访问令牌登记表，与受保护 HTTP 接口共享同一实例
+     * @param profile    档位协调端口
+     * @param textInput  浏览器文本输入出口
+     * @param routeTable HTTP 路由表
      */
-    public NativeSessionServer(
-            ProfileCoordinatorPort profile,
-            Consumer<String> textInput,
-            List<HttpRoute> httpRoutes,
-            List<SignalingServer.SignalingSessionListener> sessionListeners,
-            AccessTokens accessTokens
-    ) {
+    public NativeSessionServer(ProfileCoordinatorPort profile, Consumer<String> textInput, HttpRouteTable routeTable) {
         Objects.requireNonNull(profile, "profile 不能为空");
         Objects.requireNonNull(textInput, "textInput 不能为空");
-        Objects.requireNonNull(httpRoutes, "httpRoutes 不能为空");
-        Objects.requireNonNull(sessionListeners, "sessionListeners 不能为空");
-        Objects.requireNonNull(accessTokens, "accessTokens 不能为空");
-        this.signalingServer = new SignalingServer(
-                new SignalingDelegate() {
-                    @Override
-                    public NativeResult onOffer(
-                            String offerSdpJson,
-                            int width,
-                            int height,
-                            int fps,
-                            double bpp,
-                            String codec,
-                            String backend
-                    ) {
-                        return NativeResult.parse(NativeBridge.negotiateOffer(
-                                offerSdpJson,
-                                width,
-                                height,
-                                fps,
-                                (float) bpp,
-                                codec,
-                                backend
-                        ));
-                    }
+        Objects.requireNonNull(routeTable, "routeTable 不能为空");
+        this.signalingServer = new SignalingServer(new SignalingDelegate() {
+            @Override
+            public NativeResult onOffer(
+                    String offerSdpJson,
+                    int width,
+                    int height,
+                    int fps,
+                    double bpp,
+                    String codec,
+                    String backend
+            ) {
+                return NativeResult.parse(NativeBridge.negotiateOffer(
+                        offerSdpJson,
+                        width,
+                        height,
+                        fps,
+                        (float) bpp,
+                        codec,
+                        backend
+                ));
+            }
 
-                    @Override
-                    public void onIceCandidate(String candidateJson) {
-                        NativeBridge.addIceCandidate(candidateJson);
-                    }
+            @Override
+            public void onIceCandidate(String candidateJson) {
+                NativeBridge.addIceCandidate(candidateJson);
+            }
 
-                    @Override
-                    public void onSessionClosed() {
-                        NativeBridge.closeSession();
-                    }
-                },
-                profile,
-                textInput,
-                httpRoutes,
-                sessionListeners,
-                accessTokens
+            @Override
+            public void onSessionClosed() {
+                NativeBridge.closeSession();
+            }
+        }, profile, textInput, List.of());
+        this.pipelineFactory = new ChannelPipelineFactory(routeTable);
+        this.httpServer = new EmbeddedHttpServer(
+                () -> pipelineFactory.pipeline(signalingServer),
+                signalingServer::closeActiveSession
         );
     }
 
@@ -102,7 +93,7 @@ public final class NativeSessionServer implements SessionServer {
                     mediaBindAddress(address, port),
                     VistrelConfig.current().softwareEncoder()
             );
-            signalingServer.start(address, port, currentPassword);
+            httpServer.start(address, port);
             running = true;
         } catch (Throwable t) {
             Constants.LOG.error("启动 NativeSessionServer 失败: {}", t.getMessage(), t);
@@ -120,7 +111,9 @@ public final class NativeSessionServer implements SessionServer {
             return;
         }
         try {
-            signalingServer.stop();
+            AccessTokens.rotateKey();
+            httpServer.stop();
+            pipelineFactory.shutdown();
             NativeBridge.stopEngine();
         } catch (Throwable t) {
             Constants.LOG.warn("停止 NativeSessionServer 时发生异常: {}", t.getMessage());
@@ -140,7 +133,7 @@ public final class NativeSessionServer implements SessionServer {
     @Override
     public void stopAccepting() {
         if (running) {
-            signalingServer.stopAccepting();
+            httpServer.stopAccepting();
         }
     }
 
@@ -159,12 +152,6 @@ public final class NativeSessionServer implements SessionServer {
             throw new IllegalArgumentException("媒体面绑定地址无法解析: " + address, e);
         }
         return Addresses.socketAddress(resolved, port);
-    }
-
-    @Override
-    public void setPassword(String password) {
-        this.currentPassword = password;
-        signalingServer.setPassword(password);
     }
 
     @Override

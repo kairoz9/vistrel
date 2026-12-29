@@ -39,7 +39,6 @@ public class VistrelServiceTest {
         Assertions.assertTrue(VistrelService.isRunning(), "启动后应处于运行状态");
         Assertions.assertSame(fakeServer, VistrelService.getServer());
         Assertions.assertSame(fakeChannel, VistrelService.getChannel());
-        Assertions.assertEquals("testPassword123", fakeServer.getPassword());
         Assertions.assertEquals(128, fakeServer.getAudioBitrate());
         // 模拟远程客户端连入
         fakeServer.simulateClientConnected(1280, 720, 30);
@@ -146,7 +145,7 @@ public class VistrelServiceTest {
         FakeSessionServer server2 = factory.latest();
         Assertions.assertNotSame(server1, server2, "自愈经工厂重建控制面实例");
         Assertions.assertSame(server2, VistrelService.getServer());
-        Assertions.assertEquals("changedPass456", server2.getPassword(), "重启重读视图，运行期改密不得被写回");
+        Assertions.assertEquals("changedPass456", view.get().password(), "重启重读视图，运行期改密不得被写回");
     }
 
     @Test

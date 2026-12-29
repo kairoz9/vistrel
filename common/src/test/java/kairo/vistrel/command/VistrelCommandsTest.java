@@ -58,7 +58,7 @@ class VistrelCommandsTest {
     }
 
     @Test
-    void testApplyPasswordChangeUpdatesConfigAndRunningServer() {
+    void testApplyPasswordChangeUpdatesConfig() {
         String original = VistrelConfig.current().password();
         VistrelService.stop();
         FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
@@ -68,17 +68,14 @@ class VistrelCommandsTest {
                 new FakeSessionServer.FakeEncoderChannel(),
                 new FakeSessionServer.FakeEncoderChannel()
         );
-        FakeSessionServer fakeServer = factory.latest();
         try {
             String message = VistrelCommands.applyPasswordChange(" new456 ");
             Assertions.assertTrue(message.contains("new456"), "反馈须携带新密码");
             Assertions.assertEquals("new456", VistrelConfig.current().password(), "配置快照必须更新");
-            Assertions.assertEquals("new456", fakeServer.getPassword(), "运行中的 server 必须即时生效");
 
             VistrelService.stop();
             VistrelCommands.applyPasswordChange("quiet789");
             Assertions.assertEquals("quiet789", VistrelConfig.current().password(), "服务停止时仅落配置");
-            Assertions.assertEquals("new456", fakeServer.getPassword(), "服务停止后不得触达 server");
         } finally {
             VistrelService.stop();
             VistrelConfig.update(VistrelConfig.current().withPassword(original));

@@ -111,17 +111,13 @@ public final class VistrelCommands {
     }
 
     /**
-     * 应用密码变更：写入配置并即时生效；服务停止时只改配置，下次启动生效。
+     * 应用密码变更：仅更新配置口令，当前活跃会话不受影响，后续认证按新口令核验。
      * 前提：{@code raw} 已通过 {@link #validatePassword} 校验，trim 只在这里做一次。
      * 返回成功文案
      */
     static String applyPasswordChange(String raw) {
         String newPassword = raw.trim();
         VistrelConfig.update(VistrelConfig.current().withPassword(newPassword));
-        SessionServer server = VistrelService.getServer();
-        if (server != null) {
-            server.setPassword(newPassword);
-        }
         return "§a密码已更新: §b" + newPassword;
     }
 

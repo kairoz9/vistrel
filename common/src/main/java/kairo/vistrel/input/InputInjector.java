@@ -30,6 +30,8 @@ public final class InputInjector {
      * 未消费输入文本的队列上界（32 条 × 8192 字符 ≈ 512KB 堆上界），包私有供测试引用
      */
     static final int MAX_PENDING_TEXTS = 32;
+    // 单条输入文本的传输上限：与正向剪贴板转发的 8192 对称，容纳反向粘贴
+    private static final int MAX_TEXT_INPUT_LENGTH = 8192;
     private static final double CURSOR_COORD_SCALE = 65535.0;
     private final ByteBuffer eventBuffer = ByteBuffer.allocateDirect(EVENT_BUFFER_BYTES).order(ByteOrder.BIG_ENDIAN);
     private final InputEventSource inputSource;
@@ -101,7 +103,7 @@ public final class InputInjector {
     }
 
     /**
-     * 浏览器输入文本入队：信令 WS 线程调用，长度上限由信令层截断保证。
+     * 浏览器输入文本入队：信令 WS 线程调用，超长按上限截断。
      * 未推流直接丢弃——没有画面可注入，空闲期不积压；队列饱和按 Drop-Newest
      * 丢弃（保最旧即保打字顺序），与 native 输入环同策略
      *
@@ -114,7 +116,8 @@ public final class InputInjector {
         if (!streamingProbe.getAsBoolean()) {
             return;
         }
-        if (!pendingText.offer(text)) {
+        String accepted = text.length() > MAX_TEXT_INPUT_LENGTH ? text.substring(0, MAX_TEXT_INPUT_LENGTH) : text;
+        if (!pendingText.offer(accepted)) {
             Constants.LOG.warn("输入文本队列已满（{} 条），丢弃最新文本", MAX_PENDING_TEXTS);
         }
     }

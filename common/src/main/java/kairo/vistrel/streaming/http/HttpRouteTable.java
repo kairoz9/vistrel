@@ -4,8 +4,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
 
 /**
  * 不可变 HTTP 路由表：装配期登记与校验，请求按方法 + 精确 → 前缀 → 兜底顺序匹配
@@ -18,9 +16,8 @@ public final class HttpRouteTable {
     /**
      * HTTP 路由处理器：把已匹配的请求映射为响应
      *
-     * <p>在信令通道事件循环上同步调用，实现不得阻塞；返回值不得为 {@code null}。
-     * 抛出异常由服务端统一记录并回 500。需要磁盘或计算等慢操作的处理器改用
-     * {@link AsyncHttpRouteHandler}，把工作交给自有执行器，事件循环只负责写出结果。
+     * <p>由服务端在 HTTP IO 执行器上同步调用，可阻塞；返回值不得为 {@code null}，
+     * 抛出异常由服务端统一记录并回 500。
      */
     @FunctionalInterface
     public interface HttpRouteHandler {
@@ -34,20 +31,20 @@ public final class HttpRouteTable {
     }
 
     /**
-     * 异步 HTTP 路由处理器：慢操作在自有执行器上完成，返回的 future 在任意线程完成
+     * 路由中间件：在命中路由的处理器之前执行准入检查，可短路返回响应或把请求交给下游
      *
-     * <p>调用本身仍在信令通道事件循环上发生，实现不得在调用线程上阻塞；future 完成后
-     * 由服务端回到事件循环写出响应。future 异常完成或给出 {@code null} 统一记录并回 500。
+     * <p>与路由处理器在同一 HTTP IO 执行器上同步调用。
      */
     @FunctionalInterface
-    public interface AsyncHttpRouteHandler {
+    public interface HttpRouteMiddleware {
         /**
-         * 处理一次路由命中
+         * 对一次路由命中执行前置处理
          *
          * @param request 已规范化的请求视图
-         * @return 非 {@code null}、最终给出非 {@code null} 响应的 future
+         * @param next    下游路由处理器
+         * @return 非 {@code null} 响应
          */
-        CompletionStage<HttpResponse> handle(HttpRequest request);
+        HttpResponse handle(HttpRequest request, HttpRouteHandler next);
     }
 
     /**
@@ -79,9 +76,9 @@ public final class HttpRouteTable {
         private final String method;
         private final Kind kind;
         private final String path;
-        private final AsyncHttpRouteHandler handler;
+        private final HttpRouteHandler handler;
 
-        private HttpRoute(String method, Kind kind, String path, AsyncHttpRouteHandler handler) {
+        private HttpRoute(String method, Kind kind, String path, HttpRouteHandler handler) {
             this.method = Objects.requireNonNull(method, "method").toUpperCase(Locale.ROOT);
             this.kind = Objects.requireNonNull(kind, "kind");
             this.handler = Objects.requireNonNull(handler, "handler");
@@ -117,18 +114,6 @@ public final class HttpRouteTable {
          * @throws IllegalArgumentException 路径非法时抛出
          */
         public static HttpRoute get(String path, HttpRouteHandler handler) {
-            return new HttpRoute("GET", Kind.EXACT, path, completed(handler));
-        }
-
-        /**
-         * 精确路径 GET 路由，处理器异步完成
-         *
-         * @param path    精确请求路径，以 {@code /} 开头且不含查询串
-         * @param handler 异步路由处理器，不得为 {@code null}
-         * @return 路由定义
-         * @throws IllegalArgumentException 路径非法时抛出
-         */
-        public static HttpRoute getAsync(String path, AsyncHttpRouteHandler handler) {
             return new HttpRoute("GET", Kind.EXACT, path, handler);
         }
 
@@ -141,18 +126,6 @@ public final class HttpRouteTable {
          * @throws IllegalArgumentException 路径非法时抛出
          */
         public static HttpRoute post(String path, HttpRouteHandler handler) {
-            return new HttpRoute("POST", Kind.EXACT, path, completed(handler));
-        }
-
-        /**
-         * 精确路径 POST 路由，处理器异步完成
-         *
-         * @param path    精确请求路径，以 {@code /} 开头且不含查询串
-         * @param handler 异步路由处理器，不得为 {@code null}
-         * @return 路由定义
-         * @throws IllegalArgumentException 路径非法时抛出
-         */
-        public static HttpRoute postAsync(String path, AsyncHttpRouteHandler handler) {
             return new HttpRoute("POST", Kind.EXACT, path, handler);
         }
 
@@ -165,7 +138,7 @@ public final class HttpRouteTable {
          * @throws IllegalArgumentException 路径非法时抛出
          */
         public static HttpRoute getPrefix(String pathPrefix, HttpRouteHandler handler) {
-            return new HttpRoute("GET", Kind.PREFIX, pathPrefix, completed(handler));
+            return new HttpRoute("GET", Kind.PREFIX, pathPrefix, handler);
         }
 
         /**
@@ -177,12 +150,18 @@ public final class HttpRouteTable {
          * @return 路由定义
          */
         public static HttpRoute fallback(HttpRouteHandler handler) {
-            return new HttpRoute("GET", Kind.FALLBACK, "", completed(handler));
+            return new HttpRoute("GET", Kind.FALLBACK, "", handler);
         }
 
-        private static AsyncHttpRouteHandler completed(HttpRouteHandler handler) {
-            Objects.requireNonNull(handler, "handler");
-            return request -> CompletableFuture.completedFuture(handler.handle(request));
+        /**
+         * 为当前路由套用中间件，返回保留匹配方式与方法路径的新路由
+         *
+         * @param middleware 路由中间件，不得为 {@code null}
+         * @return 套用中间件后的路由定义
+         */
+        public HttpRoute with(HttpRouteMiddleware middleware) {
+            Objects.requireNonNull(middleware, "middleware");
+            return new HttpRoute(method, kind, path, request -> middleware.handle(request, handler));
         }
 
         /**
@@ -234,9 +213,9 @@ public final class HttpRouteTable {
          * 执行处理器
          *
          * @param request 已规范化的请求视图
-         * @return 最终给出响应的 future；同步处理器在返回时已完成
+         * @return 非 {@code null} 响应
          */
-        public CompletionStage<HttpResponse> handle(HttpRequest request) {
+        public HttpResponse handle(HttpRequest request) {
             return handler.handle(request);
         }
     }

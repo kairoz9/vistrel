@@ -28,11 +28,6 @@ public interface SessionServer {
     boolean isRunning();
 
     /**
-     * 设置访问密码
-     */
-    void setPassword(String password);
-
-    /**
      * 设置音频推流编码码率 (kbps)
      */
     void setAudioBitrate(int bitrateKbps);

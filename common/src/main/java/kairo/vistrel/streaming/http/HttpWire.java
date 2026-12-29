@@ -1,15 +1,20 @@
 package kairo.vistrel.streaming.http;
 
 import com.google.common.base.CharMatcher;
+import com.google.gson.Gson;
+import com.google.gson.JsonObject;
+import io.netty.handler.codec.http.HttpResponseStatus;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.Objects;
 
 /**
- * HTTP 辅助：静态资源 Content-Type 与附件文件名过滤
+ * HTTP 辅助：JSON 响应构造、静态资源 Content-Type 与附件文件名过滤
  */
 public final class HttpWire {
     static final CharMatcher CONTROL_CHARS = CharMatcher.inRange('\0', '\u001F').or(CharMatcher.is('\u007F'));
     private static final CharMatcher UNSAFE_FILENAME_CHARS = CONTROL_CHARS.or(CharMatcher.anyOf("\"\\"));
+    private static final Gson GSON = new Gson();
 
     private HttpWire() {
     }
@@ -28,14 +33,13 @@ public final class HttpWire {
         }
         String ext = path.substring(dot + 1).toLowerCase(Locale.ROOT);
         return switch (ext) {
-            case "html", "htm" -> "text/html; charset=utf-8";
-            case "js", "mjs" -> "application/javascript; charset=utf-8";
-            case "css" -> "text/css; charset=utf-8";
-            case "json" -> "application/json; charset=utf-8";
+            case "html", "htm" -> "text/html";
+            case "js", "mjs" -> "text/javascript";
+            case "css" -> "text/css";
+            case "json" -> "application/json";
             case "svg" -> "image/svg+xml";
             case "png" -> "image/png";
             case "jpg", "jpeg" -> "image/jpeg";
-            case "ico" -> "image/x-icon";
             case "wasm" -> "application/wasm";
             default -> "application/octet-stream";
         };
@@ -54,5 +58,34 @@ public final class HttpWire {
             clean = "vistrel-download.png";
         }
         return "attachment; filename=\"" + clean + "\"";
+    }
+
+    /**
+     * 以 JSON 对象构造 200 或错误状态响应
+     *
+     * @param status 响应状态码与原因短语
+     * @param body   JSON 对象体
+     * @return 响应
+     */
+    public static HttpResponse json(HttpResponseStatus status, JsonObject body) {
+        Objects.requireNonNull(status, "status");
+        Objects.requireNonNull(body, "body");
+        return new HttpResponse.Bytes(status, "application/json", GSON.toJson(body).getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * 构造统一形状的 JSON 错误响应（{@code ok:false}、{@code code}、{@code message}）
+     *
+     * @param status  错误状态码与原因短语
+     * @param code    错误码
+     * @param message 错误文案
+     * @return 错误响应
+     */
+    public static HttpResponse error(HttpResponseStatus status, String code, String message) {
+        JsonObject body = new JsonObject();
+        body.addProperty("ok", false);
+        body.addProperty("code", code);
+        body.addProperty("message", message);
+        return json(status, body);
     }
 }

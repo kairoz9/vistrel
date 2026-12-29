@@ -8,43 +8,31 @@ import com.google.gson.JsonParser;
 /**
  * 信令文本协议编解码：入站消息分型与出站提示帧形状
  */
-final class SignalingMessages {
+public final class SignalingMessages {
+    /**
+     * WebSocket 握手协商的子协议名；会话访问令牌随同一头以逗号分隔的第二项携带
+     */
+    public static final String SUBPROTOCOL = "vistrel";
+    /**
+     * WebSocket 升级路径
+     */
+    public static final String WEBSOCKET_PATH = "/ws";
     private static final Gson GSON = new Gson();
 
     private SignalingMessages() {
     }
 
-    private record TextSignal(String type, String message, Boolean retryable, String token) {}
-
-    /**
-     * 认证成功提示帧 JSON：携带会话访问令牌，供后续 HTTP 受保护接口使用
-     *
-     * @param token 会话访问令牌明文
-     * @return 可直接写入 WS 文本帧的 JSON 文本
-     */
-    static String authOkText(String token) {
-        return GSON.toJson(new TextSignal("auth_ok", null, null, token));
-    }
-
-    /**
-     * 认证失败提示帧 JSON
-     *
-     * @param message 提示文案
-     * @return 可直接写入 WS 文本帧的 JSON 文本
-     */
-    static String authFailedText(String message) {
-        return GSON.toJson(new TextSignal("auth_failed", message, null, null));
-    }
+    private record TextSignal(String type, String message, Boolean retryable) {}
 
     /**
      * 协商错误提示帧 JSON
      *
-     * @param message   错误文案
+     * @param message   提示文案
      * @param retryable 是否可重试
      * @return 可直接写入 WS 文本帧的 JSON 文本
      */
     static String errorText(String message, boolean retryable) {
-        return GSON.toJson(new TextSignal("error", message, retryable, null));
+        return GSON.toJson(new TextSignal("error", message, retryable));
     }
 
     /**
@@ -56,12 +44,10 @@ final class SignalingMessages {
     }
 
     /**
-     * Offer 载荷：密码随 offer 认证；sdp 原样透传；bpp 与 viewport 是串流偏好；
+     * Offer 载荷：sdp 原样透传；bpp 与 viewport 是串流偏好；
      * codec 与 backend 是编码偏好（线上词汇，缺省表示无偏好，能否满足由 Native 决定）
      */
-    record Offer(String password, JsonElement sdp, Double bpp, Viewport viewport, String codec, String backend)
-            implements Inbound
-    {}
+    record Offer(JsonElement sdp, Double bpp, Viewport viewport, String codec, String backend) implements Inbound {}
 
     record Candidate(JsonElement candidate) implements Inbound {}
 

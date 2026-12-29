@@ -9,15 +9,14 @@ import org.junit.jupiter.api.Test;
 class HttpWireTest {
     @Test
     void testContentTypeForPath() {
-        Assertions.assertEquals("text/html; charset=utf-8", HttpWire.contentTypeForPath("index.html"));
-        Assertions.assertEquals("text/html; charset=utf-8", HttpWire.contentTypeForPath("/nested/INDEX.HTM"));
-        Assertions.assertEquals("application/javascript; charset=utf-8", HttpWire.contentTypeForPath("assets/app.js"));
-        Assertions.assertEquals("text/css; charset=utf-8", HttpWire.contentTypeForPath("style.css"));
-        Assertions.assertEquals("application/json; charset=utf-8", HttpWire.contentTypeForPath("probe.json"));
+        Assertions.assertEquals("text/html", HttpWire.contentTypeForPath("index.html"));
+        Assertions.assertEquals("text/html", HttpWire.contentTypeForPath("/nested/INDEX.HTM"));
+        Assertions.assertEquals("text/javascript", HttpWire.contentTypeForPath("assets/app.js"));
+        Assertions.assertEquals("text/css", HttpWire.contentTypeForPath("style.css"));
+        Assertions.assertEquals("application/json", HttpWire.contentTypeForPath("probe.json"));
         Assertions.assertEquals("image/svg+xml", HttpWire.contentTypeForPath("icon.svg"));
         Assertions.assertEquals("image/png", HttpWire.contentTypeForPath("shot.png"));
         Assertions.assertEquals("image/jpeg", HttpWire.contentTypeForPath("photo.JPEG"));
-        Assertions.assertEquals("image/x-icon", HttpWire.contentTypeForPath("favicon.ico"));
         Assertions.assertEquals("application/wasm", HttpWire.contentTypeForPath("module.wasm"));
         Assertions.assertEquals("application/octet-stream", HttpWire.contentTypeForPath("readme.txt"));
         Assertions.assertEquals("application/octet-stream", HttpWire.contentTypeForPath("no-extension"));
