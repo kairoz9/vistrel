@@ -1,12 +1,20 @@
 package kairo.vistrel.streaming.http.endpoints;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
  * 会话访问令牌编解码器的签发、验签与密钥轮换语义
  */
 class AccessTokensTest {
+    @BeforeEach
+    @AfterEach
+    void resetStaticState() {
+        AccessTokens.rotateKey();
+    }
+
     @Test
     void testIssueThenVerify() {
         String sessionId = AccessTokens.newSessionId();

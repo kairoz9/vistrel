@@ -26,7 +26,9 @@ import io.netty.channel.DefaultFileRegion;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.util.ReferenceCountUtil;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import java.io.ByteArrayOutputStream;
@@ -151,9 +153,14 @@ class SignalingServerTest {
     private final AtomicReference<String> password = new AtomicReference<>("");
     private final AuthHttpEndpoint auth = new AuthHttpEndpoint(password::get);
 
+    @BeforeEach
+    @AfterEach
+    void resetStaticTokens() {
+        AccessTokens.rotateKey();
+    }
+
     private void setPassword(String newPassword) {
         password.set(newPassword.trim());
-        AccessTokens.rotateKey();
     }
 
     /**
@@ -1051,7 +1058,7 @@ class SignalingServerTest {
     }
 
     @Test
-    void testDownloadRevokedOnPasswordChange() throws Exception {
+    void testPasswordChangeKeepsActiveSessionAndRequiresNewPassword() throws Exception {
         TestServer server = newTestServer(new RecordingDelegate());
         setPassword("pass123");
         AuthSession session = authenticatedSession(server);
@@ -1061,8 +1068,17 @@ class SignalingServerTest {
             String url = publishAndReadDownloadEvent(server, session.channel(), file).get("url").getAsString();
             Assertions.assertTrue(bearerGet(server, url, session.token()).startsWith("HTTP/1.1 200 OK"), "有效令牌应能下载");
             setPassword("changed");
-            String after = bearerGet(server, url, session.token());
-            Assertions.assertTrue(after.startsWith("HTTP/1.1 401"), "改密后旧令牌必须 401: " + after);
+            Assertions.assertTrue(session.channel().isActive(), "改密不得切断当前活跃 WS 会话");
+            Assertions.assertTrue(
+                    bearerGet(server, url, session.token()).startsWith("HTTP/1.1 200 OK"),
+                    "改密不得使既有会话令牌失效"
+            );
+            sendOffer(session.channel());
+            ByteBuf answer = session.channel().readOutbound();
+            Assertions.assertNotNull(answer, "改密后既有活跃会话仍可协商 offer");
+            answer.release();
+            Assertions.assertTrue(httpRaw(server, authPost("pass123")).startsWith("HTTP/1.1 401"), "旧口令不得再换取令牌");
+            Assertions.assertTrue(httpRaw(server, authPost("changed")).startsWith("HTTP/1.1 200"), "新口令应可换取令牌");
         } finally {
             session.channel().finishAndReleaseAll();
         }
