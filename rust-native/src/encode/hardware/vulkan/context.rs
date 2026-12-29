@@ -7,7 +7,7 @@
 //! 不同族，任何「第一个编码族」的取法都是对某一块卡的过拟合。
 
 use std::ffi::{CString, c_char};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 // `push` 是 `TaggedStructure` trait 的方法，不导入就无法链 pNext
 use ash::vk::{self, TaggedStructure};
@@ -95,11 +95,6 @@ struct InstanceInner {
     /// 销毁次序是硬约束：messenger 派生自 instance，必须先于 instance 销毁。
     /// `InstanceInner::drop` 里显式 `take()`，不依赖字段声明顺序。
     validation: Option<ValidationMessenger>,
-    /// 测试并发闸（见 [`crate::testing`]）：Clone 共享同一闸位。
-    /// 只被持有不被读取，死代码豁免是本字段的常态
-    #[cfg(test)]
-    #[allow(dead_code)]
-    gpu_slot: Arc<crate::testing::GpuSlot>,
 }
 
 /// 校验层的消息通道：加载器与 messenger 必须成对销毁
@@ -181,30 +176,80 @@ unsafe extern "system" fn validation_callback(
     vk::FALSE
 }
 
+/// 进程内不变的 loader 探测结果
+#[derive(Clone)]
+struct VulkanProbe {
+    entry: ash::Entry,
+    available: u32,
+    available_exts: Vec<String>,
+    layer_found: bool,
+}
+
+fn load_probe() -> Result<VulkanProbe, String> {
+    // SAFETY: Entry::load 动态加载系统 loader（Linux libvulkan.so.1 / Windows vulkan-1.dll），
+    // 不引入编译期 SDK 依赖。返回的 Entry 由本结构与每个实例持有，其生命周期覆盖所有派生
+    // 函数指针的调用点，满足「Entry 存活期间才可调用其加载的函数」这一前置条件
+    let entry =
+        unsafe { ash::Entry::load() }.map_err(|e| format!("加载系统 Vulkan loader 失败: {e}"))?;
+    // SAFETY: 仅查询 loader 支持的实例版本，不创建任何对象
+    let available = unsafe { entry.try_enumerate_instance_version() }
+        .map_err(|e| format!("枚举实例版本失败: {e:?}"))?
+        .unwrap_or(vk::API_VERSION_1_0);
+    if available < MIN_API_VERSION {
+        return Err(format!(
+            "需要 Vulkan {} 及以上，当前 loader 仅到 {}",
+            version_text(MIN_API_VERSION),
+            version_text(available)
+        ));
+    }
+    // 一次枚举全部实例扩展：每个名字各查一次会让驱动往返次数随名单长度增长
+    let available_exts = instance_extension_names(&entry)?;
+    let layer_found = instance_layer_available(&entry, VALIDATION_LAYER);
+    Ok(VulkanProbe {
+        entry,
+        available,
+        available_exts,
+        layer_found,
+    })
+}
+
+/// 测试期复用同一份 loader 探测结果，避免每个用例重复枚举扩展与 ICD
+#[cfg(test)]
+fn probe() -> Result<VulkanProbe, String> {
+    static CACHED: OnceLock<Result<VulkanProbe, String>> = OnceLock::new();
+    CACHED.get_or_init(load_probe).clone()
+}
+
+#[cfg(not(test))]
+fn probe() -> Result<VulkanProbe, String> {
+    load_probe()
+}
+
 impl VulkanInstance {
     /// 探测底座构造：动态加载系统 loader → 建 instance → 挑物理设备并快照队列族能力
+    ///
+    /// 进程内共享同一份实例；`VkDevice` 仍由 [`VideoDevice::new`](super::device::VideoDevice::new)
+    /// 按 codec 各自创建。
     ///
     /// loader 或设备低于 1.3 下限、无设备可选即报错（fail-fast，被挡设备逐条列出原因）；
     /// 校验层只在显式设置 `VISTREL_VULKAN_VALIDATION` 时启用，被要求却不可用会告警。
     /// 不创建 `VkDevice`——那是 `VideoDevice::new` 的事
     pub fn new(app_name: &str) -> Result<Self, String> {
-        // SAFETY: Entry::load 动态加载系统 loader（Linux libvulkan.so.1 / Windows vulkan-1.dll），
-        // 不引入编译期 SDK 依赖。返回的 Entry 由本结构持有，其生命周期覆盖所有派生函数指针的调用点，
-        // 满足「Entry 存活期间才可调用其加载的函数」这一前置条件
-        let entry = unsafe { ash::Entry::load() }
-            .map_err(|e| format!("加载系统 Vulkan loader 失败: {e}"))?;
+        static SHARED: OnceLock<Result<VulkanInstance, String>> = OnceLock::new();
+        SHARED.get_or_init(|| Self::create(app_name)).clone()
+    }
 
-        // SAFETY: 仅查询 loader 支持的实例版本，不创建任何对象
-        let available = unsafe { entry.try_enumerate_instance_version() }
-            .map_err(|e| format!("枚举实例版本失败: {e:?}"))?
-            .unwrap_or(vk::API_VERSION_1_0);
-        if available < MIN_API_VERSION {
-            return Err(format!(
-                "需要 Vulkan {} 及以上，当前 loader 仅到 {}",
-                version_text(MIN_API_VERSION),
-                version_text(available)
-            ));
-        }
+    fn create(app_name: &str) -> Result<Self, String> {
+        #[cfg(test)]
+        let _gpu_slot = crate::encode::hardware::testing::GpuSlot::vulkan();
+
+        let VulkanProbe {
+            entry,
+            available,
+            available_exts,
+            layer_found,
+        } = probe()?;
+
         // 不主动索取高于 loader 能力的版本，避免 create_instance 直接失败
         let instance_api_version = available.min(vk::API_VERSION_1_4);
 
@@ -213,8 +258,6 @@ impl VulkanInstance {
             .application_name(&app_name_c)
             .api_version(instance_api_version);
 
-        // 一次枚举全部实例扩展：每个名字各查一次会让驱动往返次数随名单长度增长
-        let available_exts = instance_extension_names(&entry)?;
         let mut ext_names = Vec::new();
         for name in INSTANCE_EXTENSIONS {
             if available_exts.iter().any(|e| e == name) {
@@ -237,7 +280,6 @@ impl VulkanInstance {
         // `VK_LAYER_KHRONOS_validation` 根本不存在。这种情况下必须把原因说出来，
         // 否则「没装」会被误读成「装了但没报错」。
         let requested = std::env::var_os("VISTREL_VULKAN_VALIDATION").is_some();
-        let layer_found = instance_layer_available(&entry, VALIDATION_LAYER);
         let debug_ext_found = available_exts.iter().any(|e| e == DEBUG_UTILS_EXTENSION);
         let want_validation = requested && layer_found && debug_ext_found;
         if want_validation {
@@ -246,7 +288,7 @@ impl VulkanInstance {
             );
             log::info!("Vulkan 校验层已启用（{VALIDATION_LAYER}）");
         } else if requested {
-            // 显式要求了却没能启用，必须说出来 —— 否则「没装」会被误读成「装了但没报错」
+            // 显式要求了却没能启用
             log::warn!(
                 "Vulkan 校验层未启用（层存在={layer_found} / 消息通道扩展={debug_ext_found}）"
             );
@@ -360,9 +402,6 @@ impl VulkanInstance {
                 // 超版本使用。
                 device_api_version: instance_api_version.min(selected.properties.api_version),
                 validation,
-                // 测试并发闸：建实例即占闸，随实例（含 Clone）最后一个引用归还
-                #[cfg(test)]
-                gpu_slot: crate::testing::GpuSlot::acquire(),
             }),
         })
     }

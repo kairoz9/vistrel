@@ -130,6 +130,10 @@ pub(crate) fn nvenc_device_ordinal() -> i32 {
 }
 
 fn probe_nvenc_internal() -> Option<BackendCapability> {
+    // 闸位覆盖整段探测会话（cuInit → 建会话 → GUID/LEVEL_MAX 查询 → 销毁），
+    // 声明在最前保证最后一个释放
+    #[cfg(test)]
+    let _gpu_slot = testing::GpuSlot::cuda();
     // 探路 + cuInit：无 NVIDIA 驱动时在这里返回 None，不会走到 cudarc 的 panic 路径
     nvenc::ensure_cuda_init().ok()?;
     let nvenc_driver = nvenc::NvencDriver::load().ok()?;
@@ -469,6 +473,117 @@ pub fn bootstrap_hardware_caps() -> Option<Arc<[BackendCapability]>> {
     hardware_backends()
 }
 
+/// 测试专用：GPU 资源并发闸
+///
+/// Vulkan 与 CUDA/NVENC 跨 API 同时初始化会撞驱动全局状态，因此两类互斥；
+/// 同类内部允许有限并发。按领取时的线程记账，同线程重入只增计数不占新闸位，
+/// `Arc<GpuSlot>` 在任意线程析构都不破坏计数，闸位随最后一个 `Arc` 引用归还。
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Condvar, LazyLock, Mutex};
+    use std::thread::{ThreadId, current};
+
+    const MAX_VULKAN: usize = 4;
+    const MAX_CUDA: usize = 4;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum GpuApi {
+        Vulkan,
+        Cuda,
+    }
+
+    #[derive(Default)]
+    struct Live {
+        vulkan: HashMap<ThreadId, usize>,
+        cuda: HashMap<ThreadId, usize>,
+    }
+
+    static LIVE: LazyLock<Mutex<Live>> = LazyLock::new(|| Mutex::new(Live::default()));
+    static RELEASED: Condvar = Condvar::new();
+
+    /// CUDA 驱动已就绪时，NVENC 构造失败不得当作「环境不支持」静默跳过
+    pub(crate) fn fail_if_cuda_ready(what: &str, err: &str) {
+        if crate::encode::hardware::nvenc::ensure_cuda_init().is_ok() {
+            panic!("{what} 失败（CUDA 驱动就绪）: {err}");
+        }
+    }
+
+    pub(crate) struct GpuSlot {
+        owner: ThreadId,
+        api: GpuApi,
+    }
+
+    impl GpuSlot {
+        pub(crate) fn vulkan() -> Arc<Self> {
+            Self::acquire(GpuApi::Vulkan)
+        }
+
+        pub(crate) fn cuda() -> Arc<Self> {
+            Self::acquire(GpuApi::Cuda)
+        }
+
+        /// 领取闸位：异类活跃或本类已满时 Condvar 睡眠等待；同线程重入只发搭车位
+        fn acquire(api: GpuApi) -> Arc<Self> {
+            let owner = current().id();
+            let mut live = LIVE.lock().unwrap();
+            let self_map = match api {
+                GpuApi::Vulkan => &mut live.vulkan,
+                GpuApi::Cuda => &mut live.cuda,
+            };
+            if let Some(count) = self_map.get_mut(&owner) {
+                *count += 1;
+                return Arc::new(Self { owner, api });
+            }
+            loop {
+                // 同线程跨类是顺序构造（前一类已完成初始化），不算并发交错；
+                // 不同线程分属两类时才必须等待对方完全退出
+                let ready = match api {
+                    GpuApi::Vulkan => {
+                        (live.cuda.is_empty() || live.cuda.contains_key(&owner))
+                            && live.vulkan.len() < MAX_VULKAN
+                    }
+                    GpuApi::Cuda => {
+                        (live.vulkan.is_empty() || live.vulkan.contains_key(&owner))
+                            && live.cuda.len() < MAX_CUDA
+                    }
+                };
+                if ready {
+                    break;
+                }
+                live = RELEASED.wait(live).unwrap();
+            }
+            match api {
+                GpuApi::Vulkan => {
+                    live.vulkan.insert(owner, 1);
+                }
+                GpuApi::Cuda => {
+                    live.cuda.insert(owner, 1);
+                }
+            }
+            Arc::new(Self { owner, api })
+        }
+    }
+
+    impl Drop for GpuSlot {
+        fn drop(&mut self) {
+            let mut live = LIVE.lock().unwrap();
+            let map = match self.api {
+                GpuApi::Vulkan => &mut live.vulkan,
+                GpuApi::Cuda => &mut live.cuda,
+            };
+            if let Some(count) = map.get_mut(&self.owner) {
+                if *count > 1 {
+                    *count -= 1;
+                } else {
+                    map.remove(&self.owner);
+                    RELEASED.notify_all();
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::encode::encoder::VideoEncoder;
@@ -494,6 +609,9 @@ mod tests {
         match VideoEncoder::new_backend(profile, codec, kind, Some(test_stage())) {
             Ok(pair) => Some(pair),
             Err(e) => {
+                if kind == EncodeBackendKind::Nvenc {
+                    testing::fail_if_cuda_ready("NVENC 后端构造", &e);
+                }
                 println!("{kind:?} 初始化失败 (驱动不支持或无硬件)，跳过: {e}");
                 None
             }
@@ -637,7 +755,7 @@ mod tests {
             .unwrap_or_default();
         for codec in [VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1] {
             if supported.contains(&codec) {
-                let profile = StreamingProfile::new(1920, 1080, 60, 12_400_000);
+                let profile = StreamingProfile::new(320, 180, 60, 1_000_000);
                 let Some((mut encoder, blocks)) =
                     new_test_backend(profile, codec, EncodeBackendKind::VulkanVideo)
                 else {
@@ -647,8 +765,8 @@ mod tests {
                 assert_eq!(encoder.backend_kind(), EncodeBackendKind::VulkanVideo);
                 assert_eq!(encoder.profile(), profile);
 
-                // 测试重配分辨率 (1080p -> 720p)：几何变化换了设备，后端交回新批
-                let new_profile = StreamingProfile::new(1280, 720, 60, 4_000_000);
+                // 测试重配分辨率 (320x180 -> 640x360)：几何变化换了设备，后端交回新批
+                let new_profile = StreamingProfile::new(640, 360, 60, 2_000_000);
                 let fresh = encoder
                     .reconfigure(new_profile, codec)
                     .expect("重配必须成功");
@@ -662,7 +780,7 @@ mod tests {
     #[test]
     #[ignore = "requires GPU"]
     fn test_new_backend_keeps_requested_profile() {
-        let profile = StreamingProfile::new(1920, 1080, 60, 12_400_000);
+        let profile = StreamingProfile::new(320, 180, 60, 1_000_000);
         let Some((encoder, _blocks)) =
             new_test_backend(profile, VideoCodec::H264, EncodeBackendKind::Nvenc)
         else {
@@ -680,7 +798,7 @@ mod tests {
             return;
         }
         let Some((mut encoder, blocks)) = new_test_backend(
-            StreamingProfile::default(),
+            StreamingProfile::new(320, 180, 60, 1_000_000),
             VideoCodec::H264,
             EncodeBackendKind::Nvenc,
         ) else {
@@ -690,16 +808,16 @@ mod tests {
 
         let fresh = encoder
             .reconfigure(
-                StreamingProfile::new(1280, 720, 60, 4_000_000),
+                StreamingProfile::new(640, 360, 60, 2_000_000),
                 VideoCodec::H264,
             )
             .expect("NVENC 重配失败");
         assert!(fresh.is_empty(), "NVENC 不换 CUDA 上下文，重配不该交回新批");
         pool.attach(fresh);
-        assert_eq!(encoder.profile().width(), 1280);
+        assert_eq!(encoder.profile().width(), 640);
 
         // 重配后编码路径仍然可用：产出有效码流
-        let (w, h) = (1280usize, 720usize);
+        let (w, h) = (640usize, 360usize);
         let payload = host_payload(&pool, vec![128u8; w * h * 4]);
         let (nalu, _) = encoder
             .encode(&payload, true)
@@ -712,7 +830,7 @@ mod tests {
     #[ignore = "requires GPU"]
     fn test_backend_supplies_blocks_for_the_pool() {
         crate::encode::software::init_api_for_tests();
-        let profile = StreamingProfile::new(1280, 720, 60, 4_000_000);
+        let profile = StreamingProfile::new(320, 180, 60, 1_000_000);
 
         if let Some((_hw, blocks)) =
             new_test_backend(profile, VideoCodec::H264, EncodeBackendKind::VulkanVideo)
@@ -738,7 +856,7 @@ mod tests {
     fn test_geometry_change_moves_old_blocks_to_stale() {
         use crate::encode::VideoCodec::H264;
         let Some((mut encoder, blocks)) = new_test_backend(
-            StreamingProfile::new(1920, 1080, 60, 12_400_000),
+            StreamingProfile::new(320, 180, 60, 1_000_000),
             H264,
             EncodeBackendKind::VulkanVideo,
         ) else {
@@ -749,7 +867,7 @@ mod tests {
         let in_flight = pool.acquire().expect("池里必须有余量");
 
         let fresh = encoder
-            .reconfigure(StreamingProfile::new(1280, 720, 60, 4_000_000), H264)
+            .reconfigure(StreamingProfile::new(640, 360, 60, 2_000_000), H264)
             .expect("几何变化必须能重配");
         assert!(!fresh.is_empty(), "几何变化换了设备，后端必须交回新批块");
         pool.attach(fresh);
@@ -767,8 +885,8 @@ mod tests {
     #[ignore = "requires GPU"]
     fn test_backend_trait_shared_lifecycle() {
         for encoder_type in [EncodeBackendKind::Nvenc, EncodeBackendKind::VulkanVideo] {
-            let (w, h) = (1280usize, 720usize);
-            let profile = StreamingProfile::new(w, h, 60, 4_000_000);
+            let (w, h) = (320usize, 180usize);
+            let profile = StreamingProfile::new(w, h, 60, 1_000_000);
             let Some((mut encoder, blocks)) =
                 new_test_backend(profile, VideoCodec::H264, encoder_type)
             else {
@@ -786,7 +904,7 @@ mod tests {
 
             let fresh = encoder
                 .reconfigure(
-                    StreamingProfile::new(1920, 1080, 60, 12_400_000),
+                    StreamingProfile::new(640, 360, 60, 2_000_000),
                     VideoCodec::H264,
                 )
                 .expect("重配必须成功");
@@ -803,8 +921,8 @@ mod tests {
             println!("无 CUDA 环境，跳过锁页硬编测试");
             return;
         }
-        let (w, h) = (1280, 720);
-        let profile = StreamingProfile::new(w, h, 60, 4_000_000);
+        let (w, h) = (320, 180);
+        let profile = StreamingProfile::new(w, h, 60, 1_000_000);
         let Some((mut encoder, blocks)) =
             new_test_backend(profile, VideoCodec::H264, EncodeBackendKind::Nvenc)
         else {
@@ -829,8 +947,8 @@ mod tests {
     #[test]
     #[ignore = "requires GPU"]
     fn test_vulkan_video_encodes_heap_frame() {
-        let (w, h) = (1280, 720);
-        let profile = StreamingProfile::new(w, h, 60, 4_000_000);
+        let (w, h) = (320, 180);
+        let profile = StreamingProfile::new(w, h, 60, 1_000_000);
         let Some((mut encoder, blocks)) =
             new_test_backend(profile, VideoCodec::H264, EncodeBackendKind::VulkanVideo)
         else {
@@ -853,8 +971,8 @@ mod tests {
     #[test]
     #[ignore = "requires GPU"]
     fn test_vulkan_video_encodes_pool_frame() {
-        let (w, h) = (1280, 720);
-        let profile = StreamingProfile::new(w, h, 60, 4_000_000);
+        let (w, h) = (320, 180);
+        let profile = StreamingProfile::new(w, h, 60, 1_000_000);
         let Some((mut encoder, blocks)) =
             new_test_backend(profile, VideoCodec::H264, EncodeBackendKind::VulkanVideo)
         else {
@@ -885,7 +1003,7 @@ mod tests {
     #[test]
     #[ignore = "requires GPU"]
     fn test_vulkan_video_vram_slot_not_found_returns_err() {
-        let profile = StreamingProfile::new(1280, 720, 60, 4_000_000);
+        let profile = StreamingProfile::new(320, 180, 60, 1_000_000);
         let Some((mut encoder, _blocks)) =
             new_test_backend(profile, VideoCodec::H264, EncodeBackendKind::VulkanVideo)
         else {

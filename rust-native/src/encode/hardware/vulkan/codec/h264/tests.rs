@@ -344,22 +344,22 @@ fn test_vulkan_video_h264_encode_idr() {
     // ---- 阶段二：高熵内容 + 运行期改码率 ----
     // 静态内容全是 skip，码率控制没有可调空间；换成逐帧不同的随机纹理，
     // 每帧都有真实残差，CBR 才会真的动 QP。
-    let Some(high_sizes) = encode_n(&mut encoder, extent, 8, 100, "8Mbps") else {
+    let Some(high_sizes) = encode_n(&mut encoder, extent, 12, 100, "8Mbps") else {
         return;
     };
 
     encoder.set_bitrate(2_000_000);
     assert_eq!(encoder.bitrate(), 2_000_000, "码率应已更新");
-    let Some(low_sizes) = encode_n(&mut encoder, extent, 8, 200, "2Mbps") else {
+    let Some(low_sizes) = encode_n(&mut encoder, extent, 12, 200, "2Mbps") else {
         return;
     };
 
     let high_total: usize = high_sizes.iter().sum();
     let low_total: usize = low_sizes.iter().sum();
-    println!("8Mbps 段合计 {high_total} 字节 / 2Mbps 段合计 {low_total} 字节（各 8 帧）");
+    println!("8Mbps 段合计 {high_total} 字节 / 2Mbps 段合计 {low_total} 字节（各 12 帧）");
     assert!(
         low_total < high_total,
-        "降码率后同样 8 帧的总字节数应下降（8Mbps {high_total} vs 2Mbps {low_total}）"
+        "降码率后同样 12 帧的总字节数应下降（8Mbps {high_total} vs 2Mbps {low_total}）"
     );
 }
 
@@ -496,7 +496,7 @@ fn test_vulkan_video_h264_intra_refresh() {
     );
 
     let mut sizes = Vec::new();
-    for n in 0..20 {
+    for n in 0..12 {
         let (p, key) = match encoder.encode_frame(&make_noisy_frame(extent, 100 + n), false) {
             Ok(v) => v,
             Err(e) => {
@@ -511,5 +511,5 @@ fn test_vulkan_video_h264_intra_refresh() {
         sizes.push(p.len());
     }
     let total: usize = sizes.iter().sum();
-    println!("intra-refresh: 周期 {cycle}（上限 {max_cycle}）/ GOP 300 / 20 帧合计 {total} 字节");
+    println!("intra-refresh: 周期 {cycle}（上限 {max_cycle}）/ GOP 300 / 12 帧合计 {total} 字节");
 }

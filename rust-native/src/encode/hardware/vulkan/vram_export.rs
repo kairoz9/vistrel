@@ -41,10 +41,6 @@ const SEM_HANDLE_TYPE: vk::ExternalSemaphoreHandleTypeFlags =
 const SEM_HANDLE_TYPE: vk::ExternalSemaphoreHandleTypeFlags =
     vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_WIN32;
 
-/// 故障注入：下一次 `build_slot` 在 image/memory 登记之后失败（仅测试）
-#[cfg(test)]
-static FAIL_AFTER_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// 导出槽位的生产者替身
 ///
 /// 持有独立的 instance（随 [`VideoDevice`] 存活）与全部导出资源。析构不影响编码器
@@ -72,14 +68,15 @@ impl VramSlotProducer {
     /// 逐槽建造，任一失败时半成品析构，由 [`Drop`](Self::drop) 逆序回收已建槽位。
     pub(crate) fn new(contents: &[Vec<u8>], width: u32, height: u32) -> Result<Self, String> {
         assert_eq!(contents.len(), Self::SLOT_COUNT, "内容份数必须与槽数一致");
-        let mut producer = Self::open(width, height)?;
+        let mut producer = Self::open(width, height, false)?;
         for (idx, content) in contents.iter().enumerate() {
             producer.fill(idx, content)?;
         }
         Ok(producer)
     }
 
-    fn open(width: u32, height: u32) -> Result<Self, String> {
+    /// `fail_after_memory` 仅用于首个槽位的故障注入，按实例隔离，不跨线程共享状态
+    fn open(width: u32, height: u32, fail_after_memory: bool) -> Result<Self, String> {
         let instance = VulkanInstance::new("Vistrel-Perf-Producer")?;
         let device = VideoDevice::new(&instance, VideoCodec::H264)?;
         let mut producer = Self {
@@ -92,7 +89,7 @@ impl VramSlotProducer {
             slot_sizes: vec![0; Self::SLOT_COUNT],
         };
         for idx in 0..Self::SLOT_COUNT {
-            producer.build_slot(idx)?;
+            producer.build_slot(idx, fail_after_memory && idx == 0)?;
         }
         Ok(producer)
     }
@@ -101,7 +98,7 @@ impl VramSlotProducer {
     ///
     /// 句柄一建成就写进字段：本槽后续任一步失败时，已建资源随 [`Drop`](Self::drop)
     /// 统一回收，不会留下未登记的半成品。
-    fn build_slot(&mut self, idx: usize) -> Result<(), String> {
+    fn build_slot(&mut self, idx: usize, fail_after_memory: bool) -> Result<(), String> {
         let (width, height) = (self.width, self.height);
         let device = self.device.device();
 
@@ -161,8 +158,7 @@ impl VramSlotProducer {
             .map_err(|e| format!("槽位 {idx} 导出显存绑定失败: {e:?}"))?;
 
         // 故障注入点：image 与 memory 已登记，信号量尚未创建
-        #[cfg(test)]
-        if FAIL_AFTER_MEMORY.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        if fail_after_memory {
             return Err("测试注入：绑定后失败".to_string());
         }
 
@@ -446,7 +442,6 @@ impl Drop for VramSlotProducer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::Ordering;
 
     /// 建造中途失败不得留下半成品：已登记的 image/memory 由 Drop 各回收一次
     ///
@@ -455,10 +450,8 @@ mod tests {
     #[test]
     #[ignore = "requires GPU"]
     fn test_build_slot_failure_reclaims_partial_resources() {
-        FAIL_AFTER_MEMORY.store(true, Ordering::Relaxed);
-        let failed = VramSlotProducer::open(64, 64);
-        FAIL_AFTER_MEMORY.store(false, Ordering::Relaxed);
+        let failed = VramSlotProducer::open(64, 64, true);
         assert!(failed.is_err(), "注入的失败必须上抛");
-        VramSlotProducer::open(64, 64).expect("失败清理后设备必须仍可用");
+        VramSlotProducer::open(64, 64, false).expect("失败清理后设备必须仍可用");
     }
 }

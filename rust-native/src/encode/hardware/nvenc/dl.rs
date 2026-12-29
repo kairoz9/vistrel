@@ -87,18 +87,22 @@ pub(crate) fn probe_cuda() -> Result<(), String> {
 /// `cuInit` 必须先于其它 Driver API 调用，而 `enumerate_devices` 在建上下文之前
 /// 就要用到它。
 pub(crate) fn ensure_cuda_init() -> Result<(), String> {
-    static INIT: OnceLock<Result<(), String>> = OnceLock::new();
-    INIT.get_or_init(|| {
-        probe_cuda()?;
-        // SAFETY: 库已由 `probe_cuda` 确认可加载，cudarc 的 sys 不会走
-        // `panic_no_lib_found`；`cuInit` 本身无前置条件
-        let res = unsafe { cuInit(0) };
-        if res != CUresult::CUDA_SUCCESS {
-            return Err(format!("cuInit failed: {res:?}"));
-        }
-        Ok(())
-    })
-    .clone()
+    // 只缓存成功，失败不锁死后续调用
+    static INIT: OnceLock<()> = OnceLock::new();
+    if INIT.get().is_some() {
+        return Ok(());
+    }
+    #[cfg(test)]
+    let _gpu_slot = crate::encode::hardware::testing::GpuSlot::cuda();
+    probe_cuda()?;
+    // SAFETY: 库已由 `probe_cuda` 确认可加载，cudarc 的 sys 不会走
+    // `panic_no_lib_found`；`cuInit` 本身无前置条件、可重复调用
+    let res = unsafe { cuInit(0) };
+    if res != CUresult::CUDA_SUCCESS {
+        return Err(format!("cuInit failed: {res:?}"));
+    }
+    let _ = INIT.set(());
+    Ok(())
 }
 
 // ============================================================================

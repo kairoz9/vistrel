@@ -54,6 +54,16 @@ pub(crate) fn release_cuda_context() {
 pub(crate) fn new_cuda_context(ordinal: i32) -> Result<Arc<CudaContext>, String> {
     ensure_cuda_init()?;
     let idx = usize::try_from(ordinal).map_err(|_| format!("CUDA 设备序号非法: {ordinal}"))?;
+    // 锚未命中时才需首次 retain；闸位须在 CUDA_CONTEXT 锁之前领取，避免持锁等闸与
+    // 持闸等锁的线程互锁
+    #[cfg(test)]
+    let _gpu_slot = {
+        let cached = {
+            let anchor = CUDA_CONTEXT.lock().unwrap_or_else(|e| e.into_inner());
+            matches!(anchor.as_ref(), Some((cached, _)) if *cached == ordinal)
+        };
+        (!cached).then(crate::encode::hardware::testing::GpuSlot::cuda)
+    };
     // cudarc 的 `new` 走 `cuDevicePrimaryCtxRetain`（进程级共享 + 引用计数），
     // 首次 retain 会初始化整套驱动上下文；锚定后每次只需克隆 Arc
     let ctx = {

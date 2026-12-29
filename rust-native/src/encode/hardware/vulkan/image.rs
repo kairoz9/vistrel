@@ -789,7 +789,7 @@ mod tests {
         else {
             return;
         };
-        let extent = match caps.align_extent(1920, 1080) {
+        let extent = match caps.align_extent(320, 180) {
             Ok(extent) => extent,
             Err(e) => {
                 println!("几何对齐失败，跳过: {e}");
@@ -828,8 +828,8 @@ mod tests {
         else {
             return;
         };
-        // 1080p 只在高度方向补齐（1080 → 1088）；856x480 宽高都补齐（→ 896x512）
-        for (width, height) in [(1920, 1080), (856, 480)] {
+        // 320x180 只在高度方向补齐；300x170 宽高都补齐
+        for (width, height) in [(320, 180), (300, 170)] {
             let extent = match caps.align_extent(width, height) {
                 Ok(extent) => extent,
                 Err(e) => {

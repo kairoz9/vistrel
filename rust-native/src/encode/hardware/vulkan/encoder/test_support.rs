@@ -10,10 +10,10 @@ use crate::encode::hardware::vulkan::codec::config::{
 };
 use crate::encode::hardware::vulkan::device::VideoDevice;
 
-/// 测试档位：1080p60，显式 8 Mbps（绕开动态码率公式，让断言的输入确定）。
+/// 测试档位：320x180@60，显式 2 Mbps（绕开动态码率公式，让断言的输入确定）。
 /// codec 不在档位里，由各用例按能力快照单独构造会话配置
 pub(in crate::encode::hardware::vulkan) fn test_profile() -> StreamingProfile {
-    StreamingProfile::new(1920, 1080, 60, 8_000_000)
+    StreamingProfile::new(320, 180, 60, 2_000_000)
 }
 
 /// 测试用静态会话配置：策略可指定，档位固定为 [`test_profile`]

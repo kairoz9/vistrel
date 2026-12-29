@@ -88,6 +88,10 @@ struct DeviceInner {
     /// 时间戳每 tick 的纳秒数（`VkPhysicalDeviceLimits::timestampPeriod`）
     #[cfg(test)]
     timestamp_period_ns: f32,
+    /// 测试并发闸：`DeviceInner::drop` 先销毁 `VkDevice`，字段析构时才归还闸位
+    #[cfg(test)]
+    #[allow(dead_code)]
+    gpu_slot: Arc<crate::encode::hardware::testing::GpuSlot>,
 }
 
 impl Drop for DeviceInner {
@@ -115,6 +119,8 @@ impl VideoDevice {
     /// 位缺失不阻断（告警后由上层决定是否降级 NVENC）。Clone 共享同一设备句柄，
     /// 销毁随最后一个 Arc 引用发生
     pub fn new(instance: &VulkanInstance, codec: VideoCodec) -> Result<Self, String> {
+        #[cfg(test)]
+        let gpu_slot = crate::encode::hardware::testing::GpuSlot::vulkan();
         let pd = instance.physical_device();
 
         // 1. 队列族按 codec 查。同一个族也可能同时带 COMPUTE，那就只建一条队列
@@ -350,6 +356,8 @@ impl VideoDevice {
                 timestamp_valid_bits,
                 #[cfg(test)]
                 timestamp_period_ns,
+                #[cfg(test)]
+                gpu_slot,
             }),
         })
     }

@@ -164,6 +164,8 @@ pub(crate) struct VulkanVideoBackend {
     profile: StreamingProfile,
     /// 当前 codec
     codec: VideoCodec,
+    /// 该 codec 的能力快照：同 codec 重配时直接复用设备与能力，不重建底座
+    caps: CodecCaps,
     slots: SlotTable<VramSlot>,
     /// 编码阻塞阶段出口：本后端只写阶段码，心跳由编码循环推进
     stage: Arc<StageCell>,
@@ -190,18 +192,28 @@ impl VulkanVideoBackend {
         codec: VideoCodec,
         stage: Arc<StageCell>,
     ) -> Result<(Self, Vec<HostBlock>), String> {
-        let width = profile.width();
-        let height = profile.height();
-        let fps = profile.fps() as u32;
-
         // 1. instance → 能力快照 → 设备。顺序是硬性的：设备要按 codec 选队列族，
         //    会话要该 codec 的能力快照。
         let instance = VulkanInstance::new("Vistrel")?;
         let caps: CodecCaps = codec::caps::probe_codec(&instance, codec)?;
         let device = VideoDevice::new(&instance, codec)?;
+        Self::with_device(device, caps, profile, codec, stage)
+    }
 
-        // 2. 把能力、档位与策略煮成静态会话配置；intra-refresh 还需设备 feature 位，
-        //    GOP 与码控初值随之确定。
+    /// 在已有设备上建编码器会话与帧块；同 codec 重配复用设备走这里
+    fn with_device(
+        device: VideoDevice,
+        caps: CodecCaps,
+        profile: StreamingProfile,
+        codec: VideoCodec,
+        stage: Arc<StageCell>,
+    ) -> Result<(Self, Vec<HostBlock>), String> {
+        let width = profile.width();
+        let height = profile.height();
+        let fps = profile.fps() as u32;
+
+        // 把能力、档位与策略煮成静态会话配置；intra-refresh 还需设备 feature 位，
+        // GOP 与码控初值随之确定。
         let policy = EncodePolicy::default();
         let config =
             SessionConfig::build(&caps, &profile, &policy, device.supports_intra_refresh())?;
@@ -223,6 +235,7 @@ impl VulkanVideoBackend {
         );
         // 帧块必须建在本后端自己的设备上：分配失败即整体构造失败，块随构造交回给帧池
         let blocks = allocate_host_frames(&device)?;
+        let coded_align = caps.coded_granularity();
 
         Ok((
             Self {
@@ -230,9 +243,10 @@ impl VulkanVideoBackend {
                 encoder,
                 profile,
                 codec,
+                caps,
                 slots: SlotTable::new(),
                 stage,
-                coded_align: caps.coded_granularity(),
+                coded_align,
             },
             blocks,
         ))
@@ -349,9 +363,19 @@ impl VideoEncodeBackend for VulkanVideoBackend {
             return Ok(Vec::new());
         }
 
-        // 先建新后端再替换：新建失败时旧后端仍然可用。新后端带在自己的新设备上分配的帧块，
-        // 由调用方装进帧池——池里旧域的块会落进 `stale`，由编码线程取走释放
-        let (new_backend, blocks) = Self::new(new_profile, new_codec, Arc::clone(&self.stage))?;
+        // 先建新后端再替换：新建失败时旧后端仍然可用。同 codec 复用设备与能力，
+        // 只重建编码会话；换 codec 才按新队列族建设备
+        let (new_backend, blocks) = if new_codec == self.codec {
+            Self::with_device(
+                self.device.clone(),
+                self.caps.clone(),
+                new_profile,
+                new_codec,
+                Arc::clone(&self.stage),
+            )?
+        } else {
+            Self::new(new_profile, new_codec, Arc::clone(&self.stage))?
+        };
         *self = new_backend;
         Ok(blocks)
     }

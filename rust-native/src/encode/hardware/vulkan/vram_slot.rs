@@ -486,7 +486,7 @@ mod tests {
         }
     }
 
-    /// 非法句柄必须被立刻拦下，且句柄所有权已被接管（不会 double-close）
+    /// 非法句柄必须在接管前被拦下，所有权仍归描述符由其 Drop 关闭（不会 double-close）
     #[test]
     #[ignore = "requires GPU"]
     fn test_vulkan_video_slot_import_invalid_handles() {
@@ -499,7 +499,7 @@ mod tests {
         let mut desc = descriptor(-1, -1);
         let res = import(&device, &mut desc);
         assert!(res.is_err(), "非法句柄必须被优雅拦截");
-        assert!(desc.handles_taken, "句柄所有权必须已被接管");
+        assert!(!desc.handles_taken, "校验失败时描述符仍是句柄所有者");
     }
 
     /// 句柄「合法但无效」：外部图像创建成功、导入失败，守卫必须干净回收

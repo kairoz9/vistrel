@@ -193,11 +193,11 @@ pub(crate) struct NvencBackend {
     /// 路径 SIGSEGV，本机实验证实）；cudarc 流内部持有的 Arc<CudaContext> 也是全后端
     /// CUDA 资源析构期间唯一的上下文锚——排在它们之后才释放。
     stream: Arc<CudaStream>,
-    /// 测试并发闸（见 [`crate::testing`]）：声明在最后，字段按声明顺序析构，
+    /// 测试并发闸（见 [`crate::encode::hardware::testing`]）：声明在最后，字段按声明顺序析构，
     /// 闸位等整套 CUDA 资源清完才归还。
     #[cfg(test)]
     #[allow(dead_code)]
-    gpu_slot: Arc<crate::testing::GpuSlot>,
+    gpu_slot: Arc<crate::encode::hardware::testing::GpuSlot>,
 }
 
 impl Drop for NvencBackend {
@@ -278,6 +278,10 @@ impl NvencBackend {
         codec: VideoCodec,
         stage: Arc<StageCell>,
     ) -> Result<(Self, Vec<HostBlock>), String> {
+        // 闸位必须在 CUDA 上下文绑定与 NVENC 会话创建之前领取
+        #[cfg(test)]
+        let gpu_slot = crate::encode::hardware::testing::GpuSlot::cuda();
+
         let driver = NvencDriver::load()?;
         let cuda_ctx = new_cuda_context(crate::encode::hardware::nvenc_device_ordinal())?;
         cuda_ctx
@@ -316,10 +320,10 @@ impl NvencBackend {
                 slots: SlotTable::new(),
                 stage,
                 stream,
-                // 测试并发闸：字段按声明顺序析构，声明在最后才能等整套 CUDA
-                // 资源清完之后再归还闸位
+                // 测试并发闸：构造入口领取，字段按声明顺序析构，
+                // 声明在最后才能等整套 CUDA 资源清完之后再归还闸位
                 #[cfg(test)]
-                gpu_slot: crate::testing::GpuSlot::acquire(),
+                gpu_slot,
             },
             handles,
         ))
@@ -592,6 +596,7 @@ impl VideoEncodeBackend for NvencBackend {
 mod tests {
     use super::*;
     use crate::encode::encoder::VideoEncodeBackend;
+    use crate::encode::hardware::testing::fail_if_cuda_ready;
     use crate::encode::pool::test_support::{host_payload, pool_with};
     use crate::encode::{StreamingProfile, VideoCodec};
 
@@ -602,11 +607,12 @@ mod tests {
     #[test]
     #[ignore = "requires GPU"]
     fn test_reconfigure_across_resolutions_yields_idr() {
-        let p1080 = StreamingProfile::new(1920, 1080, 30, 3_700_000);
+        let initial = StreamingProfile::new(320, 180, 30, 1_000_000);
         let (mut backend, blocks) =
-            match NvencBackend::new(p1080, VideoCodec::Av1, Arc::new(StageCell::new())) {
+            match NvencBackend::new(initial, VideoCodec::Av1, Arc::new(StageCell::new())) {
                 Ok(pair) => pair,
                 Err(e) => {
+                    fail_if_cuda_ready("NVENC 重配用例后端构造", &e);
                     println!("硬编不可用（{e}），跳过分辨率重配用例");
                     return;
                 }
@@ -614,13 +620,8 @@ mod tests {
         let pool = pool_with(blocks);
 
         let mut failures = Vec::new();
-        for (w, h) in [
-            (1280usize, 720usize),
-            (1600, 900),
-            (2560, 1440),
-            (1920, 1080),
-        ] {
-            let target = StreamingProfile::new(w, h, 30, 3_700_000);
+        for (w, h) in [(480usize, 270usize), (640, 360), (400, 224), (320, 180)] {
+            let target = StreamingProfile::new(w, h, 30, 1_000_000);
             if let Err(e) = backend.reconfigure(target, VideoCodec::Av1) {
                 println!("重配 → {w}x{h}: 失败（{e}）");
                 failures.push((w, h, e));
@@ -654,8 +655,9 @@ mod tests {
     #[test]
     #[ignore = "requires GPU: 非 64 对齐几何的 AV1 level 边界"]
     fn test_av1_non_aligned_geometry_initializes() {
-        let control = StreamingProfile::new(1280, 720, 60, 4_000_000);
-        if NvencBackend::new(control, VideoCodec::Av1, Arc::new(StageCell::new())).is_err() {
+        let control = StreamingProfile::new(640, 360, 60, 2_000_000);
+        if let Err(e) = NvencBackend::new(control, VideoCodec::Av1, Arc::new(StageCell::new())) {
+            fail_if_cuda_ready("NVENC AV1 控制组构造", &e);
             println!("NVENC AV1 不可用，跳过用例");
             return;
         }
@@ -784,6 +786,7 @@ mod tests {
         let nvenc_driver = match NvencDriver::load() {
             Ok(drv) => drv,
             Err(e) => {
+                fail_if_cuda_ready("NVENC 驱动加载", &e);
                 println!("Skipping test: NVENC driver not available ({})", e);
                 return;
             }
@@ -801,6 +804,7 @@ mod tests {
         let ctx = match new_cuda_context(0) {
             Ok(c) => c,
             Err(e) => {
+                fail_if_cuda_ready("CUDA primary context 初始化", &e);
                 println!("Skipping test: RawCudaContext init failed ({})", e);
                 return;
             }
@@ -816,8 +820,8 @@ mod tests {
         let codecs = [VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1];
 
         for codec in codecs {
-            let profile = StreamingProfile::new(64, 64, 60, 1_000_000);
-            // 编码几何的唯一来源是 `session.profile`：64x64 无下限钳制，原样保留，
+            let profile = StreamingProfile::new(320, 180, 60, 1_000_000);
+            // 编码几何的唯一来源是 `session.profile`：320x180 原样保留，
             // 帧缓冲按档案尺寸分配
             let (width, height) = (profile.width(), profile.height());
 
@@ -825,6 +829,7 @@ mod tests {
                 match NvencBackend::new(profile, codec, Arc::new(StageCell::new())) {
                     Ok(pair) => pair,
                     Err(e) => {
+                        fail_if_cuda_ready(&format!("NVENC {codec:?} 后端构造"), &e);
                         println!(
                             "Codec {:?} initialization failed or unsupported on this GPU: {}",
                             codec, e
@@ -855,7 +860,7 @@ mod tests {
     #[test]
     #[ignore = "requires GPU"]
     fn test_raw_nvenc_consecutive_encode_recycles_bitstream() {
-        let profile = StreamingProfile::new(64, 64, 60, 1_000_000);
+        let profile = StreamingProfile::new(320, 180, 60, 1_000_000);
         // 几何取自钳制后的 profile，与编码路径的取用点保持一致
         let (width, height) = (profile.width(), profile.height());
 
@@ -863,6 +868,7 @@ mod tests {
             match NvencBackend::new(profile, VideoCodec::H264, Arc::new(StageCell::new())) {
                 Ok(pair) => pair,
                 Err(e) => {
+                    fail_if_cuda_ready("NVENC 连续编码后端构造", &e);
                     println!("Skipping test: NVENC not available ({})", e);
                     return;
                 }

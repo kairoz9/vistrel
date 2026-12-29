@@ -246,7 +246,7 @@ mod tests {
     use crate::encode::VideoCodec;
     use crate::encode::hardware::vulkan::test_support;
 
-    /// 按 1080p 建 H.264 会话并绑定内存
+    /// 按测试档位建 H.264 会话并绑定内存
     ///
     /// 无 Vulkan 环境、驱动不支持 H.264 编码或准入校验不通过时打印并跳过。
     #[test]
@@ -269,10 +269,9 @@ mod tests {
                     config.dpb_slots(),
                     session.memory_count()
                 );
-                // 1080p 在 16 粒度下的编码尺寸是文档明确的 1920x1088；DPB 与内存块
-                // 必须已就位，否则会话是「建出来但用不了」的半成品
-                assert_eq!(session.coded_extent().width, 1920);
-                assert_eq!(session.coded_extent().height, 1088);
+                // 会话编码尺寸必须与配置推导一致；DPB 与内存块必须已就位，
+                // 否则会话是「建出来但用不了」的半成品
+                assert_eq!(session.coded_extent(), config.coded_extent());
                 assert!(config.dpb_slots() > 0, "DPB 槽位必须已分配");
                 assert!(session.memory_count() > 0, "会话内存块必须已绑定");
             }

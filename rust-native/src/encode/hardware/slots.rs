@@ -410,7 +410,11 @@ mod tests {
         assert!(VramSlotDescriptor::parse_batch(&[1, 2, 3]).is_none());
 
         let flat = vec![0, 10, 20, 1920, 1080, 3110400, 0];
-        let batch = VramSlotDescriptor::parse_batch(&flat).expect("必须成功解析");
+        let mut batch = VramSlotDescriptor::parse_batch(&flat).expect("必须成功解析");
+        // 假句柄不属于本进程，禁止 Drop 关闭真实 fd
+        for desc in &mut batch {
+            desc.handles_taken = true;
+        }
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].slot_idx, 0);
         assert_eq!(batch[0].mem_handle, 10);
@@ -628,7 +632,10 @@ mod tests {
                     d.offset as i64,
                 ]);
             }
-            let parsed = VramSlotDescriptor::parse_batch(&flat).expect("整步长形状必须解析成功");
+            let mut parsed = VramSlotDescriptor::parse_batch(&flat).expect("整步长形状必须解析成功");
+            for d in &mut parsed {
+                d.handles_taken = true;
+            }
             prop_assert_eq!(parsed.len(), slots.len());
             for (parsed, expected) in parsed.iter().zip(&slots) {
                 prop_assert_eq!(parsed.slot_idx, expected.slot_idx);

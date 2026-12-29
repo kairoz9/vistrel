@@ -714,13 +714,13 @@ mod tests {
         ] {
             let profile = StreamingProfile::new(w, h, 60, bitrate);
             let mut enc = SoftwareBackend::new(profile, crate::encode::VideoCodec::H264)
-                .expect(&format!("Should create {label} encoder"));
+                .unwrap_or_else(|_| panic!("Should create {label} encoder"));
             assert_eq!(enc.width(), w);
             assert_eq!(enc.height(), h);
             let dummy = vec![128u8; w * h * 3 / 2];
             let (nalu, is_keyframe) = enc
                 .encode_nv12(&dummy)
-                .expect(&format!("Should encode {label} frame"));
+                .unwrap_or_else(|_| panic!("Should encode {label} frame"));
             assert!(!nalu.is_empty(), "Encoded NALU should not be empty");
             assert!(is_keyframe, "OpenH264 首帧必须是 IDR 关键帧");
         }

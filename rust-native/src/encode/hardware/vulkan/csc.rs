@@ -845,13 +845,16 @@ mod tests {
                 depth: 1,
             });
         let raw = device.device();
+        // 只把 Copy 的 vk::Buffer 移入闭包；`staging` 本体必须活到 `run_oneshot`
+        // 等待 fence 完成之后，否则录制期闭包析构会提前释放 GPU 正在读取的缓冲
+        let staging_buffer = staging.buffer();
         // SAFETY: 屏障与拷贝仅引用本测试创建的源图与暂存缓冲；命令缓冲的生命周期
         // 由 `run_oneshot` 全权管理，提交与等待都在它内部完成
         if let Err(e) = run_oneshot(device, None, move |cmd| unsafe {
             record_image_barriers(raw, cmd, &[upload_to_dst]);
             raw.cmd_copy_buffer_to_image(
                 cmd,
-                staging.buffer(),
+                staging_buffer,
                 source_image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &[region],
@@ -878,7 +881,7 @@ mod tests {
         else {
             return;
         };
-        let extent = match caps.align_extent(1920, 1080) {
+        let extent = match caps.align_extent(320, 180) {
             Ok(extent) => extent,
             Err(e) => {
                 println!("几何对齐失败，跳过: {e}");
@@ -970,8 +973,8 @@ mod tests {
         else {
             return;
         };
-        // 采集 1920x1080 → 编码（对齐后）更大；无对齐则无事可测
-        let coded = match caps.align_extent(1920, 1080) {
+        // 采集尺寸小于编码尺寸（对齐后）；无对齐则无事可测
+        let coded = match caps.align_extent(320, 180) {
             Ok(extent) => extent,
             Err(e) => {
                 println!("几何对齐失败，跳过: {e}");
@@ -979,11 +982,11 @@ mod tests {
             }
         };
         let display = vk::Extent2D {
-            width: 1920,
-            height: 1080,
+            width: 194,
+            height: 106,
         };
         if coded == display {
-            println!("驱动不对齐 1920x1080，补齐路径无可测，跳过");
+            println!("采集尺寸已等于编码尺寸，补齐路径无可测，跳过");
             return;
         }
         let mut converter = match ColorConverter::new(&device, coded) {
