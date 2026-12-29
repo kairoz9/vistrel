@@ -1922,4 +1922,41 @@ class SignalingServerTest {
             ch.finishAndReleaseAll();
         }
     }
+
+    /**
+     * 绑定失败必须回收 boss / worker 线程组，不得随重启次数泄漏线程
+     */
+    @Test
+    void testBindFailureReleasesNettyThreadGroups() throws Exception {
+        EmbeddedHttpServer occupied = new EmbeddedHttpServer(() -> new ChannelHandler[0], () -> {});
+        occupied.start("127.0.0.1", 0);
+        int port = occupied.boundPort();
+        try {
+            int before = nettyThreadCount();
+            for (int i = 0; i < 3; i++) {
+                EmbeddedHttpServer failed = new EmbeddedHttpServer(() -> new ChannelHandler[0], () -> {});
+                Assertions.assertThrows(Exception.class, () -> failed.start("127.0.0.1", port), "占用端口必须绑定失败");
+                Assertions.assertFalse(failed.isRunning());
+                Assertions.assertEquals(-1, failed.boundPort());
+            }
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            int after = nettyThreadCount();
+            while (after > before && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+                after = nettyThreadCount();
+            }
+            Assertions.assertEquals(before, after, "绑定失败不得泄漏 Netty 事件循环线程");
+        } finally {
+            occupied.stop();
+        }
+    }
+
+    private static int nettyThreadCount() {
+        return (int) Thread
+            .getAllStackTraces()
+            .keySet()
+            .stream()
+            .filter(t -> t.getName().startsWith("nioEventLoopGroup-"))
+            .count();
+    }
 }

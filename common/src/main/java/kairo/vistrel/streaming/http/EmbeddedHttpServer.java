@@ -62,22 +62,27 @@ public final class EmbeddedHttpServer {
         bossGroup = new NioEventLoopGroup(1);
         // 同步 SDP 协商占住一个 worker，留出余量处理其它连接
         workerGroup = new NioEventLoopGroup(4);
-        ServerBootstrap b = new ServerBootstrap();
-        b
-            .group(bossGroup, workerGroup)
-            .channel(NioServerSocketChannel.class)
-            .childOption(ChannelOption.TCP_NODELAY, true)
-            .childOption(ChannelOption.SO_KEEPALIVE, true)
-            .childHandler(new ChannelInitializer<SocketChannel>() {
-                @Override
-                protected void initChannel(SocketChannel ch) {
-                    channels.add(ch);
-                    ch.pipeline().addLast(handlerFactory.get());
-                }
-            });
+        try {
+            ServerBootstrap b = new ServerBootstrap();
+            b
+                .group(bossGroup, workerGroup)
+                .channel(NioServerSocketChannel.class)
+                .childOption(ChannelOption.TCP_NODELAY, true)
+                .childOption(ChannelOption.SO_KEEPALIVE, true)
+                .childHandler(new ChannelInitializer<SocketChannel>() {
+                    @Override
+                    protected void initChannel(SocketChannel ch) {
+                        channels.add(ch);
+                        ch.pipeline().addLast(handlerFactory.get());
+                    }
+                });
 
-        serverChannel = b.bind(new InetSocketAddress(bindTo, port)).sync().channel();
-        running = true;
+            serverChannel = b.bind(new InetSocketAddress(bindTo, port)).sync().channel();
+            running = true;
+        } catch (Throwable t) {
+            stop();
+            throw t;
+        }
     }
 
     /**
@@ -107,10 +112,10 @@ public final class EmbeddedHttpServer {
     }
 
     /**
-     * 完整停机：先停止接客，再依序关闭 boss / worker 线程组；未运行时直接返回，幂等
+     * 完整停机：先停止接客，再依序关闭 boss / worker 线程组；未监听且无线程组时直接返回，幂等
      */
     public synchronized void stop() {
-        if (!running) {
+        if (!running && bossGroup == null && workerGroup == null) {
             return;
         }
         stopAccepting();
