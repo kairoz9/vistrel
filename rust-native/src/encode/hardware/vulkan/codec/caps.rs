@@ -66,13 +66,24 @@ pub struct IntraRefreshCaps {
 }
 
 impl IntraRefreshCaps {
-    /// 三项同时成立才真正可用
+    /// 选出本实现可用的 intra-refresh 模式
     ///
-    /// `modes` 非空、`max_cycle_duration >= 2`，且 `max_active_reference_pictures != 0`
-    /// （规范中 0 表示不支持）。漏掉最后一项会让驱动静默忽略 intra-refresh，而 GOP
-    /// 仍按渐进刷新选超长值，解码错误长期不恢复。
+    /// 单 slice 编码只能用块类模式：`PER_PICTURE_PARTITION` 要求
+    /// `naluSliceEntryCount == intraRefreshCycleDuration`（VUID-10846 / 10852），
+    /// 而本实现每帧固定 1 个 slice 且周期 ≥ 2，故不能选它。
+    pub fn mode(&self) -> Option<vk::VideoEncodeIntraRefreshModeFlagsKHR> {
+        [
+            vk::VideoEncodeIntraRefreshModeFlagsKHR::BLOCK_BASED,
+            vk::VideoEncodeIntraRefreshModeFlagsKHR::BLOCK_ROW_BASED,
+            vk::VideoEncodeIntraRefreshModeFlagsKHR::BLOCK_COLUMN_BASED,
+        ]
+        .into_iter()
+        .find(|mode| self.modes.contains(*mode))
+    }
+
+    /// 有可用模式、周期 ≥ 2 且活跃参考上限非零时才真正可用
     pub fn supported(&self) -> bool {
-        !self.modes.is_empty()
+        self.mode().is_some()
             && self.max_cycle_duration >= 2
             && self.max_active_reference_pictures != 0
     }
@@ -508,11 +519,23 @@ mod tests {
     #[test]
     fn test_intra_refresh_requires_all_three_capabilities() {
         let ok = IntraRefreshCaps {
-            modes: vk::VideoEncodeIntraRefreshModeFlagsKHR::PER_PICTURE_PARTITION,
+            modes: vk::VideoEncodeIntraRefreshModeFlagsKHR::BLOCK_BASED,
             max_cycle_duration: 2,
             max_active_reference_pictures: 1,
         };
         assert!(ok.supported());
+        assert_eq!(
+            ok.mode(),
+            Some(vk::VideoEncodeIntraRefreshModeFlagsKHR::BLOCK_BASED)
+        );
+        assert!(
+            !IntraRefreshCaps {
+                modes: vk::VideoEncodeIntraRefreshModeFlagsKHR::PER_PICTURE_PARTITION,
+                ..ok.clone()
+            }
+            .supported(),
+            "单 slice 编码不能选 PER_PICTURE_PARTITION"
+        );
 
         let no_modes = IntraRefreshCaps {
             modes: vk::VideoEncodeIntraRefreshModeFlagsKHR::empty(),

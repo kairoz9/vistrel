@@ -12,7 +12,7 @@
 //! 1. GUID 常量——头文件里是 `static const GUID X = { ... };`，bindgen 无法对
 //!    结构体字面量求值，会退化成 `extern "C" { pub static X: GUID }`，链接期才炸；
 //! 2. 结构体版本号——`NVENCAPI_STRUCT_VERSION(8)` 是函数式宏且含强制转换，求不出值；
-//! 3. `CUDA_EXTERNAL_MEMORY_HANDLE_DESC` 的等价布局（cudarc 的版本不可用，见下）。
+//! 3. `CUDA_EXTERNAL_MEMORY_HANDLE_DESC` 的等价布局（跨平台 `type_` 用 `u32`，见下）。
 
 use std::ffi::c_void;
 
@@ -31,16 +31,12 @@ pub use cudarc::driver::sys::*;
 
 /// `CUDA_EXTERNAL_MEMORY_HANDLE_DESC` 的手写等价布局
 ///
-/// **为什么不用 cudarc 的同名结构体**：它的 `type_` 字段是 rustified enum
-/// `CUexternalMemoryHandleType`，而 CUDA 头里
-/// `CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD = 1` 与 `..._OPAQUE_WIN32 = 1` **同值**，
-/// bindgen 的 rustify 模式会丢掉重复值变体。实测 cudarc 0.19.10 的这个枚举只剩
-/// D3D11 / D3D12 / DMABUF_FD / NVSCIBUF 六个变体，**没有 `OPAQUE_FD`** ——
-/// Linux 下导入 dma-buf 用的正是它。枚举字段也没法直接赋字面值，
-/// `mem::zeroed()` 更会造出不在变体表里的值（UB）。
+/// `type_` 用 `u32` 表达，使同一结构能在各平台按 `cuda.h` 的句柄类型常量填充，
+/// 无需受 cudarc 的 rustified enum 变体集合约束。cudarc 0.19.10（cuda-12040）
+/// 的 `CUexternalMemoryHandleType` 含 `OPAQUE_FD = 1`、`OPAQUE_WIN32 = 2` 等变体，
+/// 下方常量与枚举判别值由编译期断言绑定。
 ///
-/// 于是这里按 `cuda.h` 的字段顺序手写同布局结构，`type_` 用 `u32` 表达，由调用方
-/// 写字面值。字段顺序与宽度逐项对应：
+/// 字段顺序与宽度逐项对应：
 ///
 /// ```c
 /// typedef struct CUDA_EXTERNAL_MEMORY_HANDLE_DESC_st {
@@ -56,11 +52,35 @@ pub use cudarc::driver::sys::*;
 ///
 /// 传给 `cuImportExternalMemory` 时按指针 cast：两边都是 `#[repr(C)]` 且逐字段同宽，
 /// 布局一致。
+
+/// Linux 下导入 dma-buf 的 `CUexternalMemoryHandleType` 值
+pub const CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD: u32 = 1;
+/// Windows 下导入共享 HANDLE 的 `CUexternalMemoryHandleType` 值
+pub const CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32: u32 = 2;
+
+const _: () = {
+    assert!(
+        CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD
+            == CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD as u32
+    );
+    assert!(
+        CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32
+            == CUexternalMemoryHandleType::CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32 as u32
+    );
+    assert!(
+        std::mem::size_of::<ExternalMemoryHandleDesc>()
+            == std::mem::size_of::<CUDA_EXTERNAL_MEMORY_HANDLE_DESC>()
+    );
+    assert!(
+        std::mem::align_of::<ExternalMemoryHandleDesc>()
+            == std::mem::align_of::<CUDA_EXTERNAL_MEMORY_HANDLE_DESC>()
+    );
+};
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ExternalMemoryHandleDesc {
-    /// `CUexternalMemoryHandleType`。用字面值：`1` = `OPAQUE_FD`（Linux dma-buf）
-    /// 也等于 `OPAQUE_WIN32`（Windows 共享句柄）——两者在 CUDA 头里就是同一个值
+    /// `CUexternalMemoryHandleType`：`OPAQUE_FD`（Unix）或 `OPAQUE_WIN32`（Windows）
     pub type_: u32,
     pub handle: ExternalMemoryHandleUnion,
     pub size: u64,
@@ -82,10 +102,8 @@ pub union ExternalMemoryHandleUnion {
 /// 手写等价布局中 `handle` 联合的 Win32 成员（对应 `cuda.h` 的
 /// `struct { void *handle; const void *name; } win32`）
 ///
-/// 模块文档所称「唯一的例外」即本文件手写的 `CUDA_EXTERNAL_MEMORY_HANDLE_DESC`
-/// 等价布局（见 [`ExternalMemoryHandleDesc`]），本类型是其联合成员之一：cudarc 的
-/// rustified enum 丢弃了同值的 `OPAQUE_WIN32` 变体，Windows 导入共享句柄只能走
-/// 这份手写结构。字段顺序与宽度逐项对应 C 定义，`name` 为 `LPCWSTR` 语义
+/// 本类型是 [`ExternalMemoryHandleDesc`] 中 `handle` 联合的 Win32 成员，
+/// 字段顺序与宽度逐项对应 C 定义，`name` 为 `LPCWSTR` 语义
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ExternalMemoryWin32Handle {

@@ -198,8 +198,11 @@ impl Drop for OwnedImage {
         // 析构可能落在任意线程：先等设备空闲，再逆序销毁
         let device = self.device.device();
         unsafe {
-            // SAFETY: 各句柄均由本结构在 new 中创建且尚未销毁，此处各销毁一次
-            let _ = device.device_wait_idle();
+            // SAFETY: 各句柄均由本结构在 new 中创建且尚未销毁；设备毒化时跳过
+            // 无超时等待，此处各销毁一次
+            if !self.device.is_poisoned() {
+                let _ = device.device_wait_idle();
+            }
             device.destroy_image_view(self.view, None);
             device.destroy_image(self.image, None);
             device.free_memory(self.memory, None);
@@ -377,13 +380,13 @@ impl Nv12Image {
                 &regions,
             );
 
-            // 目标阶段保守取 ALL_COMMANDS：它同时覆盖视频编码的 `VIDEO_ENCODE_KHR`
-            // 与跨队列握手，先把「写完之后任何人都能读」做对，收紧留到有性能数据时
+            // dst 必须声明 VIDEO_ENCODE_READ：否则上传的 TRANSFER_WRITE 与编码读之间
+            // 没有内存依赖，空 access 只同步执行顺序不保证可见性
             let to_encode = self.barrier(
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 vk::ImageLayout::VIDEO_ENCODE_SRC_KHR,
                 StageAccess::transfer_write(),
-                StageAccess::all_commands(),
+                StageAccess::video_encode_read(),
             );
             record_image_barriers(self.device.device(), cmd, &[to_encode]);
         }
@@ -473,7 +476,7 @@ impl Nv12Image {
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 vk::ImageLayout::VIDEO_ENCODE_SRC_KHR,
                 StageAccess::transfer_write(),
-                StageAccess::all_commands(),
+                StageAccess::video_encode_read(),
             );
             record_image_barriers(self.device.device(), cmd, &[to_encode]);
         }
@@ -494,7 +497,7 @@ impl Nv12Image {
             let to_src = self.barrier(
                 self.layout.current(),
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                StageAccess::all_commands(),
+                StageAccess::transfer_write(),
                 StageAccess::transfer_read(),
             );
             record_image_barriers(self.device.device(), cmd, &[to_src]);
@@ -511,7 +514,7 @@ impl Nv12Image {
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 vk::ImageLayout::VIDEO_ENCODE_SRC_KHR,
                 StageAccess::transfer_read(),
-                StageAccess::all_commands(),
+                StageAccess::video_encode_read(),
             );
             record_image_barriers(self.device.device(), cmd, &[back_to_encode]);
         }

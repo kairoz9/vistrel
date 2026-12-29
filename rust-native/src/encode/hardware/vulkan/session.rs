@@ -8,7 +8,7 @@
 
 use std::ptr;
 
-use ash::vk;
+use ash::vk::{self, TaggedStructure};
 
 use super::codec::config::SessionConfig;
 use super::device::VideoDevice;
@@ -53,7 +53,12 @@ impl VideoSession {
         let mut profile_part = super::codec::ProfilePart::new(config.codec());
         let video_profile = profile_part.attach(super::codec::base_profile(config.codec()));
 
-        let create_info = vk::VideoSessionCreateInfoKHR::default()
+        // intra-refresh 模式在会话创建时固定；不链此结构则会话模式为 NONE，
+        // 后续带 INTRA_REFRESH 标志的编码命令违反 VUID-vkCmdEncodeVideoKHR-pEncodeInfo-10837
+        let mut intra_create = config.intra_refresh_mode().map(|mode| {
+            vk::VideoEncodeSessionIntraRefreshCreateInfoKHR::default().intra_refresh_mode(mode)
+        });
+        let mut create_info = vk::VideoSessionCreateInfoKHR::default()
             .queue_family_index(device.video_queue_family())
             .video_profile(&video_profile)
             .picture_format(config.picture_format())
@@ -62,8 +67,11 @@ impl VideoSession {
             .max_dpb_slots(dpb_slots)
             .max_active_reference_pictures(active_references)
             .std_header_version(config.std_header_version());
+        if let Some(intra) = intra_create.as_mut() {
+            create_info = create_info.push(intra);
+        }
 
-        // SAFETY: create_info 及其引用的 profile 链、std 头版本在调用期间均存活；
+        // SAFETY: create_info 及其引用的 profile 链、intra_create、std 头版本在调用期间均存活；
         // 返回的 session 由 guard 接管，失败路径不会泄漏
         let session = unsafe {
             device

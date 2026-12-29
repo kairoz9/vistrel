@@ -283,10 +283,13 @@ impl VulkanEncoder {
 
 impl Drop for VulkanEncoder {
     fn drop(&mut self) {
-        // SAFETY: 先等设备空闲再逆序销毁；各句柄均由本结构创建且只销毁一次
+        // SAFETY: 未毒化时先等设备空闲再逆序销毁；毒化时跳过无超时等待，各句柄
+        // 均由本结构创建且只销毁一次
         let device = self.device.device();
         unsafe {
-            let _ = device.device_wait_idle();
+            if !self.device.is_poisoned() {
+                let _ = device.device_wait_idle();
+            }
             device.destroy_semaphore(self.timeline_sem, None);
             device.destroy_command_pool(self.pool, None);
             device.destroy_query_pool(self.query_pool, None);

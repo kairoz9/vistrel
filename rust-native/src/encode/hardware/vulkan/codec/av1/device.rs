@@ -31,18 +31,17 @@ impl Features {
         chain.push(&mut self.features)
     }
 
-    /// 查询后的收敛：缺 feature 位只告警，不阻断
-    ///
-    /// 上层看到告警后可自行降级 NVENC；静默继续就是「已知的未知行为」。
-    pub(in crate::encode::hardware::vulkan) fn finish(&mut self) {
+    /// 查询后的收敛与准入：缺 feature 位即 fail-closed，阻断 AV1 会话/图像/查询池创建
+    pub(in crate::encode::hardware::vulkan) fn finish(&mut self) -> Result<(), String> {
         self.supported = self.features.video_encode_av1 == vk::TRUE;
         if !self.supported {
-            log::warn!("设备未声明 AV1 编码 feature 位，Vulkan AV1 编码行为未定义");
+            return Err(
+                "设备未声明 videoEncodeAV1 feature 位，不能创建 AV1 会话/图像/查询池".to_string(),
+            );
         }
         self.features = vk::PhysicalDeviceVideoEncodeAV1FeaturesKHR::default();
-        if self.supported {
-            self.features.video_encode_av1 = vk::TRUE;
-        }
+        self.features.video_encode_av1 = vk::TRUE;
+        Ok(())
     }
 
     /// 把已确认支持的 feature 位挂进设备创建链；不支持时原样返回

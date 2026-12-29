@@ -298,6 +298,9 @@ impl VideoEncodeBackend for VulkanVideoBackend {
 
     /// 批量导入外部显存槽位并导入为 Vulkan Image/ImageView 与时间线信号量
     fn import_vram_slots(&mut self, descriptors: &mut [VramSlotDescriptor]) -> Result<(), String> {
+        if self.device.is_poisoned() {
+            return Err("设备因等待超时毒化，须整体重建后再导入显存槽位".to_string());
+        }
         // 槽位可以是编码尺寸，也可以是采集尺寸（CSC 按源尺寸夹取，把补齐边复制出来）。
         // 其余尺寸没有这套保证，注册期一次拦下，让采集侧直接降级到 CPU 回读，而不是逐帧
         // 失败 30 次后被断路器踢掉——后者会让第一秒的画面白丢
@@ -315,6 +318,9 @@ impl VideoEncodeBackend for VulkanVideoBackend {
 
     /// 清空显存槽位表并释放底层显存资源
     fn clear_vram_slots(&mut self) {
+        if self.device.is_poisoned() {
+            return;
+        }
         self.slots.clear();
     }
 
@@ -335,8 +341,8 @@ impl VideoEncodeBackend for VulkanVideoBackend {
     /// 不在这里 `device_wait_idle`：毒化时那会阻塞到那个卡住的提交有个结果（设备已
     /// lost 时可能就是不返回），代价比保留资源更大。
     fn drain(&mut self) -> Result<(), String> {
-        if self.encoder.is_poisoned() {
-            return Err("编码器因等待超时毒化：仍有在途命令缓冲".to_string());
+        if self.device.is_poisoned() || self.encoder.is_poisoned() {
+            return Err("设备因等待超时毒化：仍有在途命令缓冲，须整体重建".to_string());
         }
         Ok(())
     }
@@ -346,6 +352,9 @@ impl VideoEncodeBackend for VulkanVideoBackend {
         new_profile: StreamingProfile,
         new_codec: VideoCodec,
     ) -> Result<Vec<HostBlock>, String> {
+        if self.device.is_poisoned() {
+            return Err("设备因等待超时毒化，须整体重建后端后再重配".to_string());
+        }
         // 几何与 codec 都没变：coded extent、DPB、SPS 全部仍然有效，只有码控参数要更新。
         //
         // **绝不能重建会话**。重建会清空显存槽位表，而采集侧在尺寸不变时不会重建

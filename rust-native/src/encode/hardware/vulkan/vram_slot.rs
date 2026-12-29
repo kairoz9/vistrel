@@ -75,8 +75,11 @@ impl Drop for VramSlot {
     fn drop(&mut self) {
         let device = self.device.device();
         unsafe {
-            // SAFETY: 句柄均由本结构在 import 中创建且尚未销毁，此处各销毁一次
-            let _ = device.device_wait_idle();
+            // SAFETY: 句柄均由本结构在 import 中创建且尚未销毁；设备毒化时跳过
+            // 无超时等待，避免关停挂起，各处各销毁一次
+            if !self.device.is_poisoned() {
+                let _ = device.device_wait_idle();
+            }
             if self.semaphore != vk::Semaphore::null() {
                 device.destroy_semaphore(self.semaphore, None);
             }
@@ -243,11 +246,26 @@ pub fn import(device: &VideoDevice, desc: &mut VramSlotDescriptor) -> Result<Vra
         .map_err(|e| format!("槽位 {slot_idx} 创建外部图像失败: {e:?}"))?;
     guard.image = Some(image);
 
+    // SAFETY: image 为上方刚创建成功的本设备图像句柄，已被守卫接管、尚未销毁
+    let requirements = unsafe { raw.get_image_memory_requirements(image) };
+    // 专用外部显存的大小与偏移由生产侧决定：小于驱动需求或带偏移都说明句柄与图像
+    // 不匹配，直接拒绝而不是静默放大 allocationSize
+    if (desc.size_bytes as u64) < requirements.size {
+        return Err(format!(
+            "槽位 {slot_idx} 外部显存大小 {} 小于图像需求 {}：拒绝导入",
+            desc.size_bytes, requirements.size
+        ));
+    }
+    if desc.offset != 0 {
+        return Err(format!(
+            "槽位 {slot_idx} 专用外部显存偏移必须为 0，收到 {}",
+            desc.offset
+        ));
+    }
+
     // 4. 导入外部显存
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: image 为上方刚创建成功的本设备图像句柄，已被守卫接管、尚未销毁
-        let requirements = unsafe { raw.get_image_memory_requirements(image) };
         let memory_type = device
             .find_memory_type(
                 requirements.memory_type_bits,
@@ -264,9 +282,8 @@ pub fn import(device: &VideoDevice, desc: &mut VramSlotDescriptor) -> Result<Vra
             .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD)
             .fd(mem_handle as i32);
         let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-        let alloc_size = (desc.size_bytes as u64).max(requirements.size);
         let alloc_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(alloc_size)
+            .allocation_size(desc.size_bytes as u64)
             .memory_type_index(memory_type)
             .push(&mut import_info)
             .push(&mut dedicated);
@@ -307,15 +324,12 @@ pub fn import(device: &VideoDevice, desc: &mut VramSlotDescriptor) -> Result<Vra
                 )
             })?;
 
-        // SAFETY: image 为本函数上方刚创建成功的图像句柄，已被守卫接管、尚未销毁
-        let requirements = unsafe { raw.get_image_memory_requirements(image) };
         let mut import_info = vk::ImportMemoryWin32HandleInfoKHR::default()
             .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32)
             .handle(mem_handle as vk::HANDLE);
         let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-        let alloc_size = (desc.size_bytes as u64).max(requirements.size);
         let alloc_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(alloc_size)
+            .allocation_size(desc.size_bytes as u64)
             .memory_type_index(memory_type)
             .push(&mut import_info)
             .push(&mut dedicated);

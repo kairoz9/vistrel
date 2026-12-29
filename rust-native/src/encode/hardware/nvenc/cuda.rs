@@ -17,7 +17,7 @@ use super::ffi::*;
 
 use crate::encode::hardware::slots::{VramSlotDescriptor, close_raw_handle};
 
-const COLOR_NUM_CHANNELS_RGBA: u32 = 4;
+pub(super) const COLOR_NUM_CHANNELS_RGBA: u32 = 4;
 
 // ============================================================================
 // CUDA 上下文(CUDA Context)
@@ -233,8 +233,10 @@ impl PinnedHost {
 /// 跨进程时间线信号量三者成套
 ///
 /// 句柄所有权：导入成功即归本结构独占，`Drop` 逆序销毁（信号量 → 数组 → 外部
-/// 显存）；原始系统句柄（fd / Win32 HANDLE）在驱动接管后即刻关闭。CUDA 调用只
-/// 发生在上下文已绑定的编码 actor 线程，`Send` 仅服务一次性所有权移交
+/// 显存）。Unix 的 OPAQUE_FD / TIMELINE_SEMAPHORE_FD 在导入成功时由驱动接管 fd，
+/// 之后不得再关闭；Windows 的 Win32 HANDLE 不转移所有权，导入成功后仍由本侧
+/// `CloseHandle` 关闭。CUDA 调用只发生在上下文已绑定的编码 actor 线程，`Send`
+/// 仅服务一次性所有权移交
 pub(crate) struct VramSlot {
     ext_mem: NonNull<CUextMemory_st>,
     mipmap_array: NonNull<CUmipmappedArray_st>,
@@ -253,7 +255,8 @@ unsafe impl Send for VramSlot {}
 impl Drop for VramSlot {
     fn drop(&mut self) {
         // SAFETY: 只在编码 actor 线程析构，CUDA 上下文已绑定；三个句柄均由导入
-        // 成功时刻起归本结构独占（失败路径由 SlotImportGuard 收尾），且尚未销毁
+        // 成功时刻起归本结构独占（失败路径由 SlotImportGuard 收尾），且尚未销毁；
+        // 调用方须确保本流在途等待已 drain（见 NvencBackend::clear_vram_slots）
         unsafe {
             let _ = cuDestroyExternalSemaphore(self.ext_sem.as_ptr());
             let _ = cuMipmappedArrayDestroy(self.mipmap_array.as_ptr());
@@ -311,8 +314,9 @@ impl SlotImportGuard {
 impl Drop for SlotImportGuard {
     fn drop(&mut self) {
         // SAFETY: 只在编码 actor 线程析构，上下文已绑定；守卫登记的句柄归本守卫
-        // 独占——mem_handle/sem_handle 是尚未接管的原始系统句柄（close_raw_handle
-        // 自带正值守卫），ext_* 是导入成功后取得的 CUDA 句柄，销毁前未重复销毁
+        // 独占——mem_handle/sem_handle 是导入失败的原始系统句柄（Unix fd 未转移、
+        // Windows HANDLE 由本侧关闭，close_raw_handle 自带正值守卫），ext_* 是导入
+        // 成功后取得的 CUDA 句柄，销毁前未重复销毁
         unsafe {
             if let Some(h) = self.sem_handle.take() {
                 close_raw_handle(h);
@@ -333,13 +337,12 @@ impl Drop for SlotImportGuard {
     }
 }
 
-/// 把一枚显存槽位描述符整体导入 CUDA 侧：校验 → 接管句柄 → 导入外部显存并关闭
-/// 原始 fd/HANDLE → 映射 RGBA8 数组（取 level 0）→ 导入时间线信号量
+/// 把一枚显存槽位描述符整体导入 CUDA 侧：校验 → 接管句柄 → 导入外部显存 →
+/// 映射 RGBA8 数组（取 level 0）→ 导入时间线信号量
 ///
-/// 全成全败：任一步失败由 `SlotImportGuard` 逆序回滚并报错；校验先于接管，
-/// 校验失败时描述符仍是句柄所有者、由它自己的 Drop 收尾。成功则返回的
-/// [`VramSlot`] 独占全部 CUDA 句柄，原始句柄的关闭责任随 `take_handles`
-/// 一并移交，全链路恰好多对一，不存在双重关闭
+/// 全成全败：任一步失败由 `SlotImportGuard` 逆序回滚并关闭未成功导入的句柄；
+/// 校验先于接管，校验失败时描述符仍是句柄所有者、由它自己的 Drop 收尾。
+/// Unix 下导入成功的 fd 所有权归驱动，Windows 下导入成功后仍由本侧关闭 HANDLE
 pub(crate) fn import_cuda_slot(slot: &mut VramSlotDescriptor) -> Result<VramSlot, String> {
     let width = slot.width;
     let height = slot.height;
@@ -357,13 +360,9 @@ pub(crate) fn import_cuda_slot(slot: &mut VramSlotDescriptor) -> Result<VramSlot
     let mut guard = SlotImportGuard::new(mem_handle, sem_handle);
 
     // 1. 导入外部显存 (Linux: dma-buf fd, Windows: Win32 HANDLE)
-    //
-    // `type_` 用字面值：`CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD` 与
-    // `..._OPAQUE_WIN32` 在 CUDA 头里都是 **1**，cudarc 的 rustified enum 因同值把这两个
-    // 变体都丢了，所以这里走本地等价布局 `ExternalMemoryHandleDesc`
     #[cfg(unix)]
     let mem_desc = ExternalMemoryHandleDesc {
-        type_: 1,
+        type_: CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
         handle: ExternalMemoryHandleUnion {
             fd: mem_handle as i32,
         },
@@ -375,7 +374,7 @@ pub(crate) fn import_cuda_slot(slot: &mut VramSlotDescriptor) -> Result<VramSlot
 
     #[cfg(windows)]
     let mem_desc = ExternalMemoryHandleDesc {
-        type_: 1,
+        type_: CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32,
         handle: ExternalMemoryHandleUnion {
             win32: ExternalMemoryWin32Handle {
                 handle: mem_handle as *mut c_void,
@@ -405,15 +404,23 @@ pub(crate) fn import_cuda_slot(slot: &mut VramSlotDescriptor) -> Result<VramSlot
     }
     guard.ext_mem = NonNull::new(ext_mem);
 
-    // SAFETY: 导入成功后驱动全权接管该 fd 的生命周期（见上方导入调用），原始
-    // 系统句柄此刻归调用方所有且尚未关闭；close_raw_handle 自带正值守卫
+    // Unix: cuImportExternalMemory 成功即接管 OPAQUE_FD 所有权（CUDA §6.18），
+    // 之后 close 是 UB；Windows: HANDLE 不转移，仍由本侧关闭
+    #[cfg(windows)]
     if let Some(h) = guard.mem_handle.take() {
         unsafe {
+            // SAFETY: Win32 HANDLE 不随导入转移所有权，此刻仍归本守卫且尚未关闭
             close_raw_handle(h);
         }
     }
+    #[cfg(unix)]
+    let _ = guard.mem_handle.take();
 
     // 2. 映射为 CUDA 2D 纹理数组 (CUmipmappedArray -> CUarray)
+    //
+    // SURFACE_LDST 是 NV_ENC_INPUT_RESOURCE_TYPE_CUDAARRAY 的硬性要求；
+    // 不叠加 VIDEO_ENCODE_DECODE：Vulkan 导出图未声明 VIDEO_ENCODE_SRC 用法，
+    // 叠加会破坏 COLOR_ATTACHMENT 的兼容性
     let mipmap_desc = CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC {
         offset: slot.offset,
         arrayDesc: CUDA_ARRAY3D_DESCRIPTOR {
@@ -422,7 +429,7 @@ pub(crate) fn import_cuda_slot(slot: &mut VramSlotDescriptor) -> Result<VramSlot
             Depth: 0,
             Format: CUarray_format::CU_AD_FORMAT_UNSIGNED_INT8,
             NumChannels: COLOR_NUM_CHANNELS_RGBA,
-            Flags: CUDA_ARRAY3D_COLOR_ATTACHMENT,
+            Flags: CUDA_ARRAY3D_COLOR_ATTACHMENT | CUDA_ARRAY3D_SURFACE_LDST,
         },
         numLevels: 1,
         reserved: [0; 16],
@@ -492,13 +499,17 @@ pub(crate) fn import_cuda_slot(slot: &mut VramSlotDescriptor) -> Result<VramSlot
     }
     guard.ext_sem = NonNull::new(ext_sem);
 
-    // SAFETY: 同显存句柄——导入成功后驱动接管信号量生命周期，原始系统句柄归
-    // 调用方所有且尚未关闭
+    // Unix: TIMELINE_SEMAPHORE_FD 导入成功即由驱动接管（CUDA §6.18）；
+    // Windows: Win32 HANDLE 仍由本侧关闭
+    #[cfg(windows)]
     if let Some(h) = guard.sem_handle.take() {
         unsafe {
+            // SAFETY: Win32 HANDLE 不随导入转移所有权，此刻仍归本守卫且尚未关闭
             close_raw_handle(h);
         }
     }
+    #[cfg(unix)]
+    let _ = guard.sem_handle.take();
 
     guard.finish(cu_array, width, height)
 }

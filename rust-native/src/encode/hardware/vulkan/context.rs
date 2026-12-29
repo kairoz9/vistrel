@@ -59,9 +59,15 @@ impl QueueFamilyInfo {
             && !self.video_codec_operations.is_empty()
     }
 
-    /// 该族是否支持指定的编码 codec
+    /// 该族是否支持指定的编码 codec，且可执行上传拷贝与 `COPY` 阶段提交等待
+    ///
+    /// 编码命令缓冲内会录制 `cmd_copy_buffer_to_image` / `cmd_copy_image`，
+    /// 提交时还以 `COPY` 阶段等待 CSC 信号量；这两项都要求队列族带 `TRANSFER`
+    /// （VUID-vkCmdCopyImage-commandBuffer-cmdpool / VUID-vkQueueSubmit2-stageMask-03870）。
     pub fn supports_encode_of(&self, operation: vk::VideoCodecOperationFlagsKHR) -> bool {
-        self.supports_video_encode() && self.video_codec_operations.contains(operation)
+        self.supports_video_encode()
+            && self.flags.contains(vk::QueueFlags::TRANSFER)
+            && self.video_codec_operations.contains(operation)
     }
 }
 
@@ -434,7 +440,7 @@ impl VulkanInstance {
         device_name_of(&self.inner.properties)
     }
 
-    /// 支持指定编码 codec 的队列族；`None` 表示该设备无法编码这种 codec
+    /// 支持指定编码 codec、且带 `TRANSFER` 的队列族；`None` 表示该设备无法编码这种 codec
     pub fn video_encode_family(&self, operation: vk::VideoCodecOperationFlagsKHR) -> Option<u32> {
         self.inner
             .queue_families

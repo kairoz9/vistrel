@@ -87,6 +87,7 @@ pub struct SessionConfig {
     bitrate_bps: u64,
     gop_length: u32,
     intra_refresh_cycle: Option<u32>,
+    intra_refresh_mode: Option<vk::VideoEncodeIntraRefreshModeFlagsKHR>,
     gop_remaining_frames: bool,
     feedback_has_overrides: bool,
     std_header_version: vk::ExtensionProperties,
@@ -118,6 +119,7 @@ impl SessionConfig {
             active_references,
         };
 
+        let available_mode = caps.intra_refresh.mode();
         let intra_refresh_cycle = match policy.intra_refresh {
             IntraRefreshPolicy::Disable => None,
             IntraRefreshPolicy::Prefer => {
@@ -128,7 +130,10 @@ impl SessionConfig {
                 }
             }
             IntraRefreshPolicy::Fixed(cycle) => {
-                if !caps.supports_intra_refresh() || !device_supports_intra_refresh {
+                if available_mode.is_none()
+                    || !caps.supports_intra_refresh()
+                    || !device_supports_intra_refresh
+                {
                     return Err(
                         "驱动未提供 intra-refresh（能力查询或设备 feature 位不成立），不能启用"
                             .to_string(),
@@ -143,6 +148,7 @@ impl SessionConfig {
                 Some(cycle)
             }
         };
+        let intra_refresh_mode = intra_refresh_cycle.and(available_mode);
 
         let gop_length = match policy.gop {
             GopPolicy::Fixed(gop) if gop >= 2 => gop,
@@ -227,6 +233,7 @@ impl SessionConfig {
             bitrate_bps,
             gop_length,
             intra_refresh_cycle,
+            intra_refresh_mode,
             gop_remaining_frames: caps.wants_gop_remaining_frames(),
             feedback_has_overrides: caps
                 .feedback_flags
@@ -277,6 +284,10 @@ impl SessionConfig {
 
     pub fn intra_refresh_cycle(&self) -> Option<u32> {
         self.intra_refresh_cycle
+    }
+
+    pub fn intra_refresh_mode(&self) -> Option<vk::VideoEncodeIntraRefreshModeFlagsKHR> {
+        self.intra_refresh_mode
     }
 
     pub fn gop_remaining_frames(&self) -> bool {
@@ -349,7 +360,7 @@ mod tests {
 
     fn with_intra_refresh(mut caps: CodecCaps) -> CodecCaps {
         caps.intra_refresh = IntraRefreshCaps {
-            modes: vk::VideoEncodeIntraRefreshModeFlagsKHR::PER_PICTURE_PARTITION,
+            modes: vk::VideoEncodeIntraRefreshModeFlagsKHR::BLOCK_BASED,
             max_cycle_duration: 120,
             max_active_reference_pictures: 1,
         };
@@ -411,6 +422,10 @@ mod tests {
 
         let with_feature = build(&caps, &policy, true).expect("配置应成立");
         assert_eq!(with_feature.intra_refresh_cycle(), Some(30), "周期取 fps/2");
+        assert_eq!(
+            with_feature.intra_refresh_mode(),
+            Some(vk::VideoEncodeIntraRefreshModeFlagsKHR::BLOCK_BASED)
+        );
         assert_eq!(with_feature.gop_length(), INTRA_REFRESH_GOP);
     }
 

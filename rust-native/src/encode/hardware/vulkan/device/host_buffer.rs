@@ -264,7 +264,9 @@ impl Drop for HostBuffer {
         // 释放显存之前——`vkFreeMemory` 虽会隐式解映射，但那样指针的失效时机就只
         // 写在规范里，不写在代码里
         unsafe {
-            let _ = device.device_wait_idle();
+            if !self.device.is_poisoned() {
+                let _ = device.device_wait_idle();
+            }
             device.unmap_memory(self.memory);
             device.destroy_buffer(self.buffer, None);
             device.free_memory(self.memory, None);

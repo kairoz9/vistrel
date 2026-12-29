@@ -48,20 +48,47 @@ pub(in crate::encode::hardware::vulkan) fn picture_resource(
         .image_view_binding(view)
 }
 
-/// 本帧的 intra-refresh 参数；`None` 表示未启用
+/// 本帧的 intra-refresh 标志与参数
 ///
-/// KEY / IDR 帧全帧内，索引固定为 0；其余帧按周期推进（见 `finish_frame`）。
-/// 周期必须与建会话时选定的一致，否则驱动按它切分条带、我们按另一个周期推进，
-/// 会有区域永远轮不到刷新。
-pub(in crate::encode::hardware::vulkan) fn intra_refresh_info<'a>(
-    cycle: Option<u32>,
-    index: u32,
-) -> Option<vk::VideoEncodeIntraRefreshInfoKHR<'a>> {
-    cycle.map(|cycle| {
-        vk::VideoEncodeIntraRefreshInfoKHR::default()
-            .intra_refresh_cycle_duration(cycle)
-            .intra_refresh_index(index)
-    })
+/// IDR / KEY 帧全帧内，既不置 `INTRA_REFRESH` 标志也不挂 `VideoEncodeIntraRefreshInfoKHR`；
+/// 其余帧按周期推进（见 `finish_frame`）。周期必须与建会话时选定的一致。
+pub(in crate::encode::hardware::vulkan) struct IntraRefresh {
+    info: Option<vk::VideoEncodeIntraRefreshInfoKHR<'static>>,
+    flags: vk::VideoEncodeFlagsKHR,
+}
+
+impl IntraRefresh {
+    pub(in crate::encode::hardware::vulkan) fn new(
+        cycle: Option<u32>,
+        index: u32,
+        is_idr: bool,
+    ) -> Self {
+        let info = if is_idr {
+            None
+        } else {
+            cycle.map(|cycle| {
+                vk::VideoEncodeIntraRefreshInfoKHR::default()
+                    .intra_refresh_cycle_duration(cycle)
+                    .intra_refresh_index(index)
+            })
+        };
+        let flags = if info.is_some() {
+            vk::VideoEncodeFlagsKHR::INTRA_REFRESH
+        } else {
+            vk::VideoEncodeFlagsKHR::empty()
+        };
+        Self { info, flags }
+    }
+
+    pub(in crate::encode::hardware::vulkan) fn flags(&self) -> vk::VideoEncodeFlagsKHR {
+        self.flags
+    }
+
+    pub(in crate::encode::hardware::vulkan) fn info_mut(
+        &mut self,
+    ) -> Option<&mut vk::VideoEncodeIntraRefreshInfoKHR<'static>> {
+        self.info.as_mut()
+    }
 }
 
 /// 组装 begin 作用域的槽位列表：历史参考槽按真实槽号在前，setup 槽以 -1 追加

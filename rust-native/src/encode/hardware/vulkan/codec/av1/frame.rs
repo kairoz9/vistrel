@@ -16,7 +16,7 @@ use ash::vk::{self, TaggedStructure};
 
 use crate::encode::hardware::vulkan::codec::CodecRateControl;
 use crate::encode::hardware::vulkan::encoder::{
-    VulkanEncoder, begin_scope, intra_refresh_info, picture_resource,
+    IntraRefresh, VulkanEncoder, begin_scope, picture_resource,
 };
 
 /// `STD_VIDEO_AV1_REFS_PER_FRAME`
@@ -404,20 +404,20 @@ impl VulkanEncoder {
         let ref_slots = [ref_slot];
 
         let src_resource = picture_resource(self.image.view(), extent, 0);
+        let mut intra =
+            IntraRefresh::new(self.intra_refresh_cycle, self.intra_refresh_index, is_key);
         let mut encode_info = vk::VideoEncodeInfoKHR::default()
             .dst_buffer(self.bitstream.buffer())
             .dst_buffer_offset(0)
             .dst_buffer_range(self.bitstream.size())
             .src_picture_resource(src_resource)
             .setup_reference_slot(&setup_slot)
+            .flags(intra.flags())
             .push(&mut picture_info);
         if !is_key {
             encode_info = encode_info.reference_slots(&ref_slots);
         }
-
-        let intra_cycle = self.intra_refresh_cycle;
-        let mut intra_info = intra_refresh_info(intra_cycle, self.intra_refresh_index);
-        if let Some(info) = intra_info.as_mut() {
+        if let Some(info) = intra.info_mut() {
             encode_info = encode_info.push(info);
         }
 

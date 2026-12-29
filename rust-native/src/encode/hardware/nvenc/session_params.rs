@@ -21,11 +21,11 @@ const DEFAULT_DAR_HEIGHT: u32 = 9;
 
 /// Intra-Refresh 波次：约 0.5s 刷新一轮，波次在整轮内平铺
 ///
-/// `cnt = period - 1` 让每帧只刷少量宏块行；集中在前 1/3 周期刷完会在周期开头堆出
-/// 尖峰，CBR 下表现为每 0.5s 一次的 QP 脉动。
+/// `cnt = period - 1` 让每帧只刷少量宏块行，且始终满足 `intraRefreshCnt < intraRefreshPeriod`；
+/// `period >= 2` 保证低帧率下依然合法。
 fn intra_refresh_timing(fps: u32) -> (u32, u32) {
-    let period = (fps / 2).max(1);
-    (period, (period - 1).max(1))
+    let period = (fps / 2).max(2);
+    (period, period - 1)
 }
 
 /// 把随档位重算的 Intra-Refresh 波次与显式 Level 写入对应 codec 的配置
@@ -202,10 +202,54 @@ pub(crate) fn query_level_max(
     Ok(value as u32)
 }
 
-/// 编码配置的总装配：核验 `input_format` 在驱动标称支持之列（不支持即 fail-closed
-/// 报错并附支持列表，禁静默妥协）→ 取 P4 超低延迟预设 → 定制 CBR（无 B 帧、无限
-/// GOP、按 codec 的 minQP/AQ、VBV=单帧比特、BT.709 VUI、Intra-Refresh 周期）→
-/// `nvEncInitializeEncoder` 初始化编码器
+/// 枚举驱动在 `codec_guid` 上支持的 preset 或 profile GUID
+fn enumerate_guids(
+    encoder: &EncoderHandle,
+    codec_guid: GUID,
+    get_count: unsafe extern "C" fn(*mut c_void, GUID, *mut u32) -> NVENCSTATUS,
+    get_guids: unsafe extern "C" fn(*mut c_void, GUID, *mut GUID, u32, *mut u32) -> NVENCSTATUS,
+    kind: &str,
+) -> Result<Vec<GUID>, String> {
+    let mut count = 0u32;
+    unsafe {
+        // SAFETY: encoder 为有效会话句柄；codec_guid 为官方静态 GUID；count 为合法 u32 出参槽位
+        let res = get_count(encoder.as_raw(), codec_guid, &mut count);
+        if res != NVENCSTATUS::NV_ENC_SUCCESS || count == 0 {
+            return Err(format!(
+                "nvEncGet{kind}GUIDCount failed for {codec_guid:?}: {res:?}"
+            ));
+        }
+    }
+    let fetch = count.min(64);
+    let mut guids = vec![GUID::default(); fetch as usize];
+    let mut actual = 0u32;
+    unsafe {
+        // SAFETY: guids 已按 fetch 预填合法值且容量匹配；actual 为合法 u32 出参槽位；
+        // encoder 由调用方持有且存活
+        let res = get_guids(
+            encoder.as_raw(),
+            codec_guid,
+            guids.as_mut_ptr(),
+            fetch,
+            &mut actual,
+        );
+        if res != NVENCSTATUS::NV_ENC_SUCCESS {
+            return Err(format!(
+                "nvEncGet{kind}GUIDs failed for {codec_guid:?}: {res:?}"
+            ));
+        }
+    }
+    guids.truncate(actual as usize);
+    if guids.is_empty() {
+        return Err(format!("NVENC 未返回任何 {kind} GUID"));
+    }
+    Ok(guids)
+}
+
+/// 编码配置的总装配：核验 `input_format`（主机 NV12 或显存 ABGR）、profile 与 P4
+/// 预设均在驱动标称支持之列（不支持即 fail-closed 报错并附支持列表，禁静默妥协）→ 取 P4
+/// 超低延迟预设 → 定制 CBR（无 B 帧、无限 GOP、按 codec 的 minQP/AQ、VBV=单帧比特、
+/// BT.709 VUI、Intra-Refresh 周期）→ `nvEncInitializeEncoder` 初始化编码器
 ///
 /// 输入约束：`profile` 须满足 `StreamingProfile` 不变量（fps/码率裸转 u32 不截断）；
 /// 返回的 `Box` 钉死配置地址且 `init_params.encodeConfig` 指向它，两者必须成对
@@ -277,7 +321,31 @@ pub(super) fn build_encoder_config(
         ));
     }
 
-    // 2. 查询预设配置并定制超低延迟 CBR 参数
+    // 2. 枚举并校验 profile 与 P4 预设 GUID，随后查询预设配置并定制超低延迟 CBR 参数
+    let profiles = enumerate_guids(
+        encoder,
+        codec_guid,
+        nvfn!(driver, nvEncGetEncodeProfileGUIDCount),
+        nvfn!(driver, nvEncGetEncodeProfileGUIDs),
+        "EncodeProfile",
+    )?;
+    if !profiles.contains(&profile_guid) {
+        return Err(format!(
+            "NVENC 不支持 {codec:?} 的 profile GUID {profile_guid:?}，支持列表: {profiles:?}"
+        ));
+    }
+    let presets = enumerate_guids(
+        encoder,
+        codec_guid,
+        nvfn!(driver, nvEncGetEncodePresetCount),
+        nvfn!(driver, nvEncGetEncodePresetGUIDs),
+        "EncodePreset",
+    )?;
+    if !presets.contains(&NV_ENC_PRESET_P4_GUID) {
+        return Err(format!(
+            "NVENC 不支持 {codec:?} 的 P4 超低延迟预设，支持列表: {presets:?}"
+        ));
+    }
     //
     // `NV_ENC_CONFIG.frameFieldMode` 的 C 枚举从 1 开始编号、**没有 0 值**，直接
     // `zeroed::<NV_ENC_PRESET_CONFIG>()` 会构造出非法判别值（debug 下 panic，
@@ -460,6 +528,7 @@ pub(super) fn build_pic_params(
     pic_params.version = NV_ENC_PIC_PARAMS_VER;
     pic_params.inputWidth = spec.width as u32;
     pic_params.inputHeight = spec.height as u32;
+    // 未知行距时应设为 inputWidth；调用方按输入形态给出 width（NV12）或 width * 4（CUDAARRAY）
     pic_params.inputPitch = spec.pitch as u32;
     pic_params.inputBuffer = input_buffer;
     pic_params.bufferFmt = spec.buffer_format;
@@ -471,4 +540,22 @@ pub(super) fn build_pic_params(
         pic_params.pictureType = NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_IDR;
     }
     pic_params
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_intra_refresh_timing_always_satisfies_cnt_lt_period() {
+        for (fps, expected) in [(1, 2), (2, 2), (3, 2), (4, 2), (30, 15), (60, 30)] {
+            let (period, cnt) = intra_refresh_timing(fps);
+            assert_eq!(period, expected, "fps={fps} 的波次周期");
+            assert_eq!(cnt, period - 1, "fps={fps} 的波次帧数");
+            assert!(
+                cnt < period,
+                "fps={fps} 必须满足 intraRefreshCnt < intraRefreshPeriod"
+            );
+        }
+    }
 }

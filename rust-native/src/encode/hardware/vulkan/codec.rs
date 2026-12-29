@@ -59,10 +59,11 @@ impl DeviceFeatures {
     }
 
     /// 查询后的收敛与准入判定
-    pub(in crate::encode::hardware::vulkan) fn finish(&mut self) {
+    pub(in crate::encode::hardware::vulkan) fn finish(&mut self) -> Result<(), String> {
         if let Self::Av1(features) = self {
-            features.finish();
+            features.finish()?;
         }
+        Ok(())
     }
 
     /// 把真正支持的 feature 位挂进设备创建链

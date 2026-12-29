@@ -753,9 +753,11 @@ impl Drop for ColorConverter {
     fn drop(&mut self) {
         let device = self.device.device();
         unsafe {
-            // SAFETY: 各句柄均由本结构在 new 中创建且尚未销毁，此处各销毁一次；
-            // OwnedImage 的 Drop 会再各自销毁图像与显存
-            let _ = device.device_wait_idle();
+            // SAFETY: 各句柄均由本结构在 new 中创建且尚未销毁；设备毒化时跳过
+            // 无超时等待，此处各销毁一次；OwnedImage 的 Drop 会再销毁图像与显存
+            if !self.device.is_poisoned() {
+                let _ = device.device_wait_idle();
+            }
             device.destroy_semaphore(self.semaphore, None);
             device.destroy_command_pool(self.pool, None);
             device.destroy_pipeline(self.pipeline, None);

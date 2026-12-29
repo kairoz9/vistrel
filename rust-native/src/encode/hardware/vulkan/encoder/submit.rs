@@ -6,15 +6,16 @@
 //! [`VulkanEncoder::finish_frame`] 读回码流、推进逐帧状态、给 IDR 拼参数集。
 //!
 //! **等待超时与永久毒化**：提交已落地但时间线等待超时（`InFlight`）时，命令缓冲
-//! 仍在途且绝不可复用——对在途命令缓冲 reset 是规范违规。编码器自此永久毒化：
-//! 后续录制在入口短路拒绝，排空（`drain`）直接报错。毒化后的资源回收仍有
-//! `device_wait_idle` 阻塞风险；在所有权边界确定前，游戏侧不得销毁在途命令缓冲
-//! 引用的显存。
+//! 仍在途且绝不可复用——对在途命令缓冲 reset 是规范违规。编码器与设备自此永久毒化：
+//! 后续录制在入口短路拒绝，排空（`drain`）直接报错，析构跳过无超时的
+//! `device_wait_idle`（§7.8 会挂起关停）。设备须整体重建，不得归还/复用外部显存槽。
 
 use ash::vk::{self, TaggedStructure};
 
 use super::{PendingUpload, Scope, VulkanEncoder};
 use crate::encode::hardware::vulkan::codec::{CodecGopRemaining, CodecRateControl};
+#[cfg(test)]
+use crate::encode::hardware::vulkan::sync::VIDEO_ENCODE_STAGE;
 
 // ---- 执行管线：录制、提交、读回 ----
 
@@ -214,12 +215,31 @@ impl VulkanEncoder {
                 self.pending_upload = None;
                 self.image.abort();
                 self.dpb.abort();
+                // 已提交的 CSC 二值信号量必须收束，否则 pending 永真再次 signal 违反 §7.4.2
+                if self
+                    .csc
+                    .as_ref()
+                    .is_ok_and(|c| c.pending_semaphore().is_some())
+                {
+                    // SAFETY: compute_queue 由本设备持有；等待已提交的 CSC 命令完成以使
+                    // 二值信号量回到未触发态，不涉及编码在途命令
+                    let waited = unsafe {
+                        self.device
+                            .device()
+                            .queue_wait_idle(self.device.compute_queue())
+                    };
+                    if let Err(wait_err) = waited {
+                        log::error!("收束 CSC 提交失败: {wait_err:?}（原始错误: {e}）");
+                    } else if let Ok(csc) = self.csc.as_mut() {
+                        csc.finish();
+                    }
+                }
                 return Err(e);
             }
             Err(SubmitFailure::InFlight(e)) => {
-                // 提交已落地：布局转换仍在途，回滚等于谎报状态；毒化后编码器不再
-                // 被复用，命令缓冲与 DPB 的最终命运交给关停时的 device_wait_idle
+                // 提交已落地：布局转换仍在途，回滚等于谎报状态；设备须整体重建
                 self.poisoned = true;
+                self.device.mark_poisoned();
                 return Err(e);
             }
         }
@@ -286,23 +306,21 @@ impl VulkanEncoder {
 
     /// 写入一个 GPU 时间戳边界点
     ///
-    /// 阶段取 `ALL_COMMANDS`。时间戳的第一同步范围只覆盖**指定阶段**：取最宽阶段才能
-    /// 保证「此前录制的命令都已执行完」对上传拷贝、图像屏障与编码命令同时成立；
-    /// `VIDEO_ENCODE_KHR` 只覆盖编码命令，把上传未完的时间也会算进来。
+    /// `stage` 必须是单一阶段且属于命令池所在队列族（VUID-03859 / 03860）：
+    /// 时间戳的第一同步范围只覆盖该阶段，因此上传之后取 `TRANSFER`、编码前后取
+    /// `VIDEO_ENCODE_BIT_KHR`，不能用 `ALL_COMMANDS`。
     #[cfg(test)]
-    fn write_timestamp(&self, query: u32) {
+    fn write_timestamp(&self, query: u32, stage: vk::PipelineStageFlags2) {
         let Some(pool) = self.ts_pool else {
             return;
         };
         // SAFETY: 命令缓冲处于录制态且由本结构独占；pool 由本结构创建并在整个
-        // 结构存活期内有效；query 由五个 `TS_*` 常量给出，均 < TS_COUNT
+        // 结构存活期内有效；query 由五个 `TS_*` 常量给出，均 < TS_COUNT；
+        // stage 为调用点指定的单阶段，队列族已在设备准入时校验
         unsafe {
-            self.device.device().cmd_write_timestamp2(
-                self.cmd,
-                vk::PipelineStageFlags2::ALL_COMMANDS,
-                pool,
-                query,
-            );
+            self.device
+                .device()
+                .cmd_write_timestamp2(self.cmd, stage, pool, query);
         }
     }
 
@@ -472,9 +490,9 @@ impl VulkanEncoder {
             if let Some(ts_pool) = self.ts_pool {
                 device.cmd_reset_query_pool(self.cmd, ts_pool, 0, TS_COUNT);
             }
-            // 全程起点：上传拷贝、CSC 与 DPB 屏障都在此后，故本对齐点覆盖整帧 GPU 工作
+            // 全程起点：本提交中还没有前置命令
             #[cfg(test)]
-            self.write_timestamp(TS_FRAME_START);
+            self.write_timestamp(TS_FRAME_START, VIDEO_ENCODE_STAGE);
 
             // 1. 本帧的输入图上传。与编码同处一次提交，拷贝完 GPU 直接进编码，
             //    中间没有「提交 → 等栅栏 → 再提交」的 CPU 往返
@@ -493,9 +511,9 @@ impl VulkanEncoder {
 
             device.cmd_reset_query_pool(self.cmd, self.query_pool, 0, 1);
 
-            // 作用域起点：此刻上传拷贝与 DPB 屏障都已被 `ALL_COMMANDS` 收进同步范围
+            // 作用域起点：上传拷贝在 TRANSFER 阶段完成
             #[cfg(test)]
-            self.write_timestamp(TS_SCOPE_START);
+            self.write_timestamp(TS_SCOPE_START, vk::PipelineStageFlags2::TRANSFER);
 
             self.device
                 .video_queue_table()
@@ -526,14 +544,14 @@ impl VulkanEncoder {
             // 只夹住 `vkCmdEncodeVideoKHR` 本身：feedback 查询的 begin/end 落在两个
             // 时间戳之外，省的把它们几微秒的录制开销算进编码时间
             #[cfg(test)]
-            self.write_timestamp(TS_ENCODE_START);
+            self.write_timestamp(TS_ENCODE_START, VIDEO_ENCODE_STAGE);
 
             self.device
                 .video_encode_queue_table()
                 .cmd_encode_video(self.cmd, encode_info);
 
             #[cfg(test)]
-            self.write_timestamp(TS_ENCODE_END);
+            self.write_timestamp(TS_ENCODE_END, VIDEO_ENCODE_STAGE);
 
             device.cmd_end_query(self.cmd, self.query_pool, 0);
 
@@ -543,7 +561,7 @@ impl VulkanEncoder {
 
             // 作用域终点：与 Nsight 的「Video Coding」范围同一口径
             #[cfg(test)]
-            self.write_timestamp(TS_SCOPE_END);
+            self.write_timestamp(TS_SCOPE_END, VIDEO_ENCODE_STAGE);
 
             device
                 .end_command_buffer(self.cmd)

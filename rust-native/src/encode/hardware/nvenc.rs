@@ -47,7 +47,7 @@ use crate::encode::pool::{HOST_SLOT_BYTES, HostBlock, POOL_DEPTH};
 use crate::encode::{EncodeStage, FramePayload, StageCell, StreamingProfile, VideoCodec};
 
 pub(crate) use cuda::new_cuda_context;
-use cuda::{PinnedHost, VramSlot, import_cuda_slot, wait_timeline_sem};
+use cuda::{COLOR_NUM_CHANNELS_RGBA, PinnedHost, VramSlot, import_cuda_slot, wait_timeline_sem};
 pub(crate) use dl::{NvencDriver, ensure_cuda_init, probe_cuda};
 use ffi::*;
 use session::NvencSession;
@@ -60,7 +60,7 @@ use session::NvencSession;
 pub(crate) struct InputSpec {
     pub(crate) width: usize,
     pub(crate) height: usize,
-    /// 主机行距；CUDA 数组输入不吃它（驱动按数组尺寸取）
+    /// 输入行距：主机 NV12 为 width，CUDA 数组为 width * 4（与 register_resource 一致）
     pub(crate) pitch: usize,
     pub(crate) buffer_format: ffi::NV_ENC_BUFFER_FORMAT,
 }
@@ -367,7 +367,7 @@ impl NvencBackend {
         let spec = InputSpec {
             width: slot_width as usize,
             height: slot_height as usize,
-            pitch: 0,
+            pitch: (slot_width * COLOR_NUM_CHANNELS_RGBA) as usize,
             buffer_format: NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ABGR,
         };
         // 直接拆字段借用：`session` 与 `stage` 互不相交，走 `session_mut()` 会整借 `self`
@@ -435,7 +435,7 @@ impl VideoEncodeBackend for NvencBackend {
                 slot.cu_array.as_ptr().cast(),
                 slot.width,
                 slot.height,
-                0,
+                slot.width * COLOR_NUM_CHANNELS_RGBA,
                 NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ABGR,
             ) {
                 Ok(handle) => registered.push((slot_idx, handle)),
@@ -467,10 +467,17 @@ impl VideoEncodeBackend for NvencBackend {
 
     /// 清空槽位表并释放底层显存句柄
     ///
-    /// 先解注册再释放 CUarray，否则驱动会拿着已销毁的显存去注销。
+    /// 释放外部信号量前先有界 drain 本流：所有 `wait_timeline_sem` 都入队于此，
+    /// 事件完成即代表在途 wait 已结束，避免 `cuDestroyExternalSemaphore` 竞态。
+    /// drain 失败时弃置 CUDA 句柄（上下文不可信，销毁可能同样挂死）。
+    /// 随后先解注册再释放 CUarray，否则驱动会拿着已销毁的显存去注销。
     /// 只清槽位：系统内存输入缓冲是持久句柄，不挂注册表，原样保留。
     /// 无会话时句柄已随旧会话失效，只丢包装，不再触碰驱动。
     fn clear_vram_slots(&mut self) {
+        let drained = self.slots.iter().next().is_none() || self.drain().is_ok();
+        if !drained {
+            log::error!("释放显存槽位前排空失败，弃置 CUDA 句柄");
+        }
         if let Some(session) = &self.session {
             for entry in self.slots.values_mut() {
                 if let Some(registered) = entry.registered.take() {
@@ -478,7 +485,11 @@ impl VideoEncodeBackend for NvencBackend {
                 }
             }
         }
-        self.slots.clear();
+        if drained {
+            self.slots.clear();
+        } else {
+            std::mem::forget(std::mem::take(&mut self.slots));
+        }
     }
 
     /// 提前拆掉 NVENC 会话与显存槽位，保留锁页块本体

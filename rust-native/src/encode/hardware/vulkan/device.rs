@@ -12,6 +12,7 @@
 
 use std::ffi::{CString, c_char};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // `push` 是 `TaggedStructure` trait 的方法，不导入就无法链 pNext
 use ash::vk::{self, TaggedStructure};
@@ -80,6 +81,8 @@ struct DeviceInner {
     /// 走哪条通路下发 push descriptor
     push_descriptor: PushDescriptor,
     enabled_extensions: Vec<&'static str>,
+    /// 等待超时后存在在途命令缓冲：禁止 device_wait_idle 与设备复用
+    poisoned: AtomicBool,
     /// 视频编码队列族的时间戳有效位数；0 表示该族不能写时间戳
     ///
     /// 只在测试构建里采集：GPU 时间戳探针是性能剖析设施，生产路径不发查询。
@@ -115,9 +118,8 @@ impl VideoDevice {
     /// `synchronization2` feature 位，可选能力（外部内存/信号量、intra-refresh、
     /// push descriptor）只在驱动声明时启用
     ///
-    /// codec 无编码队列族、缺必需扩展或 synchronization2 缺位即报错；AV1 feature
-    /// 位缺失不阻断（告警后由上层决定是否降级 NVENC）。Clone 共享同一设备句柄，
-    /// 销毁随最后一个 Arc 引用发生
+    /// codec 无可用编码队列族、缺必需扩展、synchronization2 缺位或 AV1 feature
+    /// 位缺失即报错，由上层降级。Clone 共享同一设备句柄，销毁随最后一个 Arc 引用发生
     pub fn new(instance: &VulkanInstance, codec: VideoCodec) -> Result<Self, String> {
         #[cfg(test)]
         let gpu_slot = crate::encode::hardware::testing::GpuSlot::vulkan();
@@ -126,7 +128,7 @@ impl VideoDevice {
         // 1. 队列族按 codec 查。同一个族也可能同时带 COMPUTE，那就只建一条队列
         let video_family = instance
             .video_encode_family(codec_encode_operation(codec))
-            .ok_or_else(|| format!("{codec:?} 没有可用的编码队列族"))?;
+            .ok_or_else(|| format!("{codec:?} 没有同时支持 TRANSFER 的可用编码队列族"))?;
         let compute_family = instance
             .compute_family()
             .ok_or_else(|| "没有可用的计算队列族".to_string())?;
@@ -220,8 +222,8 @@ impl VideoDevice {
             intra_features.video_encode_intra_refresh = vk::TRUE;
         }
 
-        // 驱动声明支持才启用；缺失时只告警，由上层决定是否降级
-        codec_features.finish();
+        // AV1 extension 已声明但 feature 位为假时 fail-closed；H.264/H.265 无额外 feature
+        codec_features.finish()?;
 
         // 3. 每个用到的队列族各取一条队列
         let mut families = vec![video_family];
@@ -352,6 +354,7 @@ impl VideoDevice {
                 max_push_descriptors,
                 push_descriptor,
                 enabled_extensions: extensions,
+                poisoned: AtomicBool::new(false),
                 #[cfg(test)]
                 timestamp_valid_bits,
                 #[cfg(test)]
@@ -613,6 +616,16 @@ impl VideoDevice {
     /// 为假时**绝不能**往编码命令里挂 `VkVideoEncodeIntraRefreshInfoKHR`。
     pub fn supports_intra_refresh(&self) -> bool {
         self.inner.intra_refresh
+    }
+
+    /// 标记本设备存在在途超时提交，须整体重建而非复用
+    pub(crate) fn mark_poisoned(&self) {
+        self.inner.poisoned.store(true, Ordering::Release);
+    }
+
+    /// 设备是否已因等待超时毒化；为真时禁止 `device_wait_idle` 与复用
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.inner.poisoned.load(Ordering::Acquire)
     }
 
     /// 按 requirements 的 type bits 与属性要求选内存类型
