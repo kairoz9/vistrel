@@ -74,6 +74,16 @@ function isValidGeometry(width, height) {
     return Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0;
 }
 
+/** 尽力读取认证响应 JSON；非 JSON（如代理纯文本）返回 null */
+async function authResponseJson(response) {
+    try {
+        const data = await response.json();
+        return data && typeof data === "object" ? data : null;
+    } catch {
+        return null;
+    }
+}
+
 /**
  * Vistrel 浏览器侧串流会话：信令协商、PeerConnection 生命周期与统计轮询
  */
@@ -215,19 +225,13 @@ export class StreamingSession {
 
         this.setStatus(ConnectStatus.CONNECTING);
 
+        let response;
         try {
-            const response = await fetch("/api/auth", {
+            response = await fetch("/api/auth", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ password: password || "" }),
             });
-            const data = await response.json();
-            if (!response.ok || !data || typeof data.token !== "string" || !data.token) {
-                this.failAuth(data && data.message ? data.message : "认证失败，请重新输入");
-                return;
-            }
-            if (startId !== this.startId) return;
-            this.authToken = data.token;
         } catch {
             if (startId !== this.startId) return;
             this.authToken = null;
@@ -235,6 +239,27 @@ export class StreamingSession {
             this.scheduleReconnect();
             return;
         }
+        if (response.status === 429) {
+            if (startId !== this.startId) return;
+            const data = await authResponseJson(response);
+            const message =
+                data && typeof data.message === "string" && data.message
+                    ? data.message
+                    : "认证请求过于频繁，请稍后重试";
+            this.setStatus(ConnectStatus.DISCONNECTED);
+            this.emit(SESSION_EVENTS.ERROR, message);
+            this.scheduleReconnect();
+            return;
+        }
+        const data = await authResponseJson(response);
+        if (!response.ok || !data || typeof data.token !== "string" || !data.token) {
+            this.failAuth(
+                data && typeof data.message === "string" && data.message ? data.message : "认证失败，请重新输入",
+            );
+            return;
+        }
+        if (startId !== this.startId) return;
+        this.authToken = data.token;
 
         const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
         const ws = new WebSocket(`${wsProtocol}//${location.host}/ws`, ["vistrel", this.authToken]);

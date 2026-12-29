@@ -90,6 +90,7 @@ function installStubs() {
             if (url === "/api/auth" && init?.method === "POST") {
                 const { password } = JSON.parse(init.body);
                 const result = await authHandler(password || "");
+                if (result && result.response) return result.response;
                 return { ok: result.ok !== false, json: async () => result };
             }
             return { ok: true, json: async () => ({}) };
@@ -643,6 +644,43 @@ describe("重连闭环", () => {
         expect(FakeWebSocket.instances).toHaveLength(1);
         expect(FakeWebSocket.instances[0].protocols).toEqual(["vistrel", "tok-1"]);
         expect(statuses.at(-1)).toBe(ConnectStatus.CONNECTING);
+    });
+
+    it("429 限流展示原因并按常规退避，不报认证失败也不清口令", async () => {
+        const { session } = makeSession();
+        const errors = [];
+        const statuses = [];
+        session.on("error", (message) => errors.push(message));
+        session.on("status", (status) => statuses.push(status));
+        let calls = 0;
+        setAuthHandler(async () => {
+            if (++calls === 1) {
+                return {
+                    response: {
+                        ok: false,
+                        status: 429,
+                        json: async () => ({
+                            ok: false,
+                            code: "too_many_requests",
+                            message: "认证请求过于频繁，请稍后重试",
+                        }),
+                    },
+                };
+            }
+            return { ok: true, token: "tok-1" };
+        });
+        await session.start("pw");
+        expect(errors).toEqual(["认证请求过于频繁，请稍后重试"]);
+        expect(statuses.at(-1)).toBe(ConnectStatus.DISCONNECTED);
+        expect(session.isAuthFailed).toBe(false);
+        expect(session.currentPassword).toBe("pw");
+        expect(FakeWebSocket.instances).toHaveLength(0);
+        await vi.advanceTimersByTimeAsync(2999);
+        expect(FakeWebSocket.instances).toHaveLength(0);
+        await vi.advanceTimersByTimeAsync(1);
+        await flushMicrotasks();
+        expect(FakeWebSocket.instances).toHaveLength(1);
+        expect(FakeWebSocket.instances[0].protocols).toEqual(["vistrel", "tok-1"]);
     });
 });
 

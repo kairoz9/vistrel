@@ -309,6 +309,10 @@ class SignalingServerTest {
         }
         String banned = httpRaw(server, request);
         Assertions.assertTrue(banned.startsWith("HTTP/1.1 429"), "连续失败后必须进入冷却: " + banned);
+        Assertions.assertTrue(hasHeader(banned, "Content-Type: application/json"), "429 必须返回 JSON: " + banned);
+        Assertions.assertTrue(banned.contains("\"code\":\"too_many_requests\""), "429 必须带结构化错误码: " + banned);
+        String decoded = new String(banned.getBytes(StandardCharsets.ISO_8859_1), StandardCharsets.UTF_8);
+        Assertions.assertTrue(decoded.contains("认证请求过于频繁"), "429 必须携带限流文案: " + decoded);
     }
 
     @Test
