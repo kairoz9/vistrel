@@ -224,28 +224,6 @@ class OpenH264HttpEndpointTest {
     }
 
     @Test
-    void testLibraryWorkCompletesOnInjectedExecutor() {
-        AuthHttpEndpoint auth = new AuthHttpEndpoint(() -> "");
-        String token = auth.issueToken();
-        FakeLibrary library = new FakeLibrary();
-        library.status = status(false, false);
-        io.netty.util.concurrent.DefaultEventExecutorGroup executor =
-                new io.netty.util.concurrent.DefaultEventExecutorGroup(1);
-        try {
-            OpenH264HttpEndpoint endpoint = new OpenH264HttpEndpoint(library, executor.next());
-            HttpRoute statusRoute = route(endpoint, "GET", OpenH264HttpEndpoint.STATUS_PATH);
-
-            HttpResponse response =
-                    statusRoute.handle(request("GET", OpenH264HttpEndpoint.STATUS_PATH, "Bearer " + token, new byte[0]));
-
-            Assertions.assertEquals(HttpResponseStatus.OK, ((HttpResponse.Bytes) response).status());
-            Assertions.assertEquals(1, library.statusCalls);
-        } finally {
-            executor.shutdownGracefully(0, 2, java.util.concurrent.TimeUnit.SECONDS).awaitUninterruptibly();
-        }
-    }
-
-    @Test
     void testTokenRevocationImmediatelyRejectsRequests() {
         AuthHttpEndpoint auth = new AuthHttpEndpoint(() -> "");
         String token = auth.issueToken();

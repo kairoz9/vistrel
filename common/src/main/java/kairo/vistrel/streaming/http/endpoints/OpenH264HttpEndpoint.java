@@ -2,9 +2,6 @@ package kairo.vistrel.streaming.http.endpoints;
 
 import com.google.gson.JsonObject;
 import io.netty.handler.codec.http.HttpResponseStatus;
-import io.netty.util.concurrent.DefaultEventExecutorGroup;
-import io.netty.util.concurrent.EventExecutor;
-import io.netty.util.concurrent.ImmediateEventExecutor;
 import java.util.List;
 import java.util.Objects;
 import kairo.vistrel.streaming.http.HttpRequest;
@@ -17,7 +14,8 @@ import kairo.vistrel.streaming.natives.OpenH264Loader;
  * OpenH264 软件编码库的管理 HTTP 端点：状态查询与文件导入安装
  *
  * <p>
- * 上传文件只经 {@link OpenH264Loader} 的 SHA-256 白名单校验后原子落盘，端点不发起任何网络请求。
+ * 状态查询与安装按端点实例串行；上传文件只经 {@link OpenH264Loader} 的 SHA-256 白名单校验后原子落盘，
+ * 端点不发起任何网络请求。
  */
 public final class OpenH264HttpEndpoint {
     /**
@@ -38,17 +36,7 @@ public final class OpenH264HttpEndpoint {
         OpenH264Loader.InstallResult install(byte[] data);
     }
 
-    /**
-     * 库操作的串行执行器：哈希与落盘是阻塞 I/O，绝不占用信令事件循环；
-     * 单线程让状态查询与安装互不交错，守护线程不阻止 JVM 退出
-     */
-    private static final DefaultEventExecutorGroup WORKER = new DefaultEventExecutorGroup(1, runnable -> {
-        Thread thread = new Thread(runnable, "vistrel-openh264-http");
-        thread.setDaemon(true);
-        return thread;
-    });
     private final Library library;
-    private final EventExecutor executor;
 
     /**
      * 以系统 OpenH264 安装器构造端点
@@ -64,16 +52,11 @@ public final class OpenH264HttpEndpoint {
             public OpenH264Loader.InstallResult install(byte[] data) {
                 return OpenH264Loader.install(data);
             }
-        }, WORKER.next());
+        });
     }
 
     OpenH264HttpEndpoint(Library library) {
-        this(library, ImmediateEventExecutor.INSTANCE);
-    }
-
-    OpenH264HttpEndpoint(Library library, EventExecutor executor) {
         this.library = Objects.requireNonNull(library, "library");
-        this.executor = Objects.requireNonNull(executor, "executor");
     }
 
     /**
@@ -88,11 +71,8 @@ public final class OpenH264HttpEndpoint {
         );
     }
 
-    private HttpResponse handleStatus(HttpRequest request) {
-        return executor
-            .submit(() -> statusResponse(library.status()))
-            .awaitUninterruptibly()
-            .getNow();
+    private synchronized HttpResponse handleStatus(HttpRequest request) {
+        return statusResponse(library.status());
     }
 
     private static HttpResponse statusResponse(OpenH264Loader.Status status) {
@@ -108,17 +88,13 @@ public final class OpenH264HttpEndpoint {
         return HttpWire.json(HttpResponseStatus.OK, body);
     }
 
-    private HttpResponse handleInstall(HttpRequest request) {
-        // 作用域内借用请求体：哈希与落盘是阻塞 I/O，整体挪到 worker 执行器
-        return executor
-            .submit(() -> request.withBody(data -> {
-                if (data.length == 0) {
-                    return HttpWire.error(HttpResponseStatus.BAD_REQUEST, "empty_body", "请求体为空");
-                }
-                return installResponse(library.install(data));
-            }))
-            .awaitUninterruptibly()
-            .getNow();
+    private synchronized HttpResponse handleInstall(HttpRequest request) {
+        return request.withBody(data -> {
+            if (data.length == 0) {
+                return HttpWire.error(HttpResponseStatus.BAD_REQUEST, "empty_body", "请求体为空");
+            }
+            return installResponse(library.install(data));
+        });
     }
 
     private HttpResponse installResponse(OpenH264Loader.InstallResult result) {
