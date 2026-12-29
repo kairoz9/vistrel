@@ -100,8 +100,9 @@ struct SlotImportGuard {
     memory: Option<vk::DeviceMemory>,
     view: Option<vk::ImageView>,
     semaphore: Option<vk::Semaphore>,
-    /// 尚未被驱动接管的系统句柄；`None` 表示所有权已移交
+    /// 尚未关闭的原始显存句柄；`None` 表示已由守卫关闭或 Linux fd 已随导入移交驱动
     mem_handle: Option<i64>,
+    /// 尚未关闭的原始信号量句柄；`None` 表示已由守卫关闭或 Linux fd 已随导入移交驱动
     sem_handle: Option<i64>,
 }
 
@@ -118,10 +119,18 @@ impl SlotImportGuard {
         }
     }
 
-    /// 驱动未接管时关闭并摘除原始信号量句柄；已接管时为空操作
+    /// 关闭并摘除原始显存句柄；句柄已移交驱动或已关闭时为空操作
+    fn close_mem_handle(&mut self) {
+        if let Some(h) = self.mem_handle.take() {
+            // SAFETY: 句柄仍归本守卫唯一所有，由本进程关闭一次
+            unsafe { close_raw_handle(h) };
+        }
+    }
+
+    /// 关闭并摘除原始信号量句柄；句柄已移交驱动或已关闭时为空操作
     fn close_sem_handle(&mut self) {
         if let Some(h) = self.sem_handle.take() {
-            // SAFETY: 句柄仍归本守卫所有，说明驱动未接管；由本进程关闭一次
+            // SAFETY: 句柄仍归本守卫唯一所有，由本进程关闭一次
             unsafe { close_raw_handle(h) };
         }
     }
@@ -132,15 +141,9 @@ impl SlotImportGuard {
         let view = self.view.take().expect("视图已创建");
         // 信号量是可选的：生产侧可能没给，或导入失败后降级为无同步直通
         let semaphore = self.semaphore.take().unwrap_or(vk::Semaphore::null());
-        // 走到 finish 说明导入已成功；仍留在守卫里的句柄表示驱动未接管
-        // （信号量降级），必须在移交前关闭。
-        //
-        // SAFETY: 这些句柄从未交给驱动，由本结构唯一持有。
-        unsafe {
-            if let Some(h) = self.mem_handle.take() {
-                close_raw_handle(h);
-            }
-        }
+        // 走到 finish 说明导入已成功；仍留在守卫里的句柄表示从未被驱动接管
+        // （如创建 Vulkan 信号量失败），必须在移交前关闭。
+        self.close_mem_handle();
         self.close_sem_handle();
 
         VramSlot {
@@ -298,29 +301,17 @@ pub fn import(device: &VideoDevice, desc: &mut VramSlotDescriptor) -> Result<Vra
 
     #[cfg(target_os = "windows")]
     {
-        // 扩展已在上面的 `has_extension` 守卫里确认启用，表里的指针必然有效
-        let table =
-            ash::khr::external_memory_win32::Device::load(device.instance(), device.device());
-        let mut win32_props = vk::MemoryWin32HandlePropertiesKHR::default();
-        // SAFETY: mem_handle 已校验为正；属性结构在栈上
-        unsafe {
-            table.get_memory_win32_handle_properties(
-                vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32,
-                mem_handle as vk::HANDLE,
-                &mut win32_props,
-            )
-        }
-        .map_err(|e| format!("槽位 {slot_idx} 获取外部内存 Win32 句柄属性失败: {e:?}"))?;
-
+        // OPAQUE_WIN32 句柄禁止调用 vkGetMemoryWin32HandlePropertiesKHR（VUID-00666）：
+        // 显存类型位直接取自图像内存需求
         let memory_type = device
             .find_memory_type(
-                win32_props.memory_type_bits,
+                requirements.memory_type_bits,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
             )
             .ok_or_else(|| {
                 format!(
                     "槽位 {slot_idx} 找不到匹配的 DEVICE_LOCAL 显存类型 (bits: {:#x})",
-                    win32_props.memory_type_bits
+                    requirements.memory_type_bits
                 )
             })?;
 
@@ -334,12 +325,14 @@ pub fn import(device: &VideoDevice, desc: &mut VramSlotDescriptor) -> Result<Vra
             .push(&mut import_info)
             .push(&mut dedicated);
 
-        // SAFETY: 导入成功后驱动接管该 HANDLE，因此立刻放弃本地所有权
+        // SAFETY: import_info 与 dedicated 在调用期间存活，mem_handle 由守卫唯一持有
         guard.memory = Some(
             unsafe { raw.allocate_memory(&alloc_info, None) }
                 .map_err(|e| format!("槽位 {slot_idx} 导入外部显存 (Win32) 失败: {e:?}"))?,
         );
-        guard.mem_handle = None;
+        // Win32 导入不转移句柄所有权：导入对象已持有 payload 引用，立即关闭守卫
+        // 持有的原始句柄；失败路径由守卫 Drop 关闭
+        guard.close_mem_handle();
     }
 
     // 5. 绑定
@@ -376,8 +369,9 @@ pub fn import(device: &VideoDevice, desc: &mut VramSlotDescriptor) -> Result<Vra
 /// 降级是**有意**的：生产侧可能来自不支持信号量导出的 API（例如部分 GL 路径），
 /// 此时只能靠帧间顺序保证，画面可能撕裂但不会崩。调用方通过 `semaphore()` 判断。
 ///
-/// 成功时把句柄登记进 `guard`；失败时不登记 Vulkan 信号量，创建成功的信号量就地
-/// 销毁，原始系统句柄留给 `finish` 或守卫 `Drop` 关闭。
+/// 成功时把句柄登记进 `guard`（Linux fd 随导入移交驱动，Windows 句柄由守卫立即
+/// 关闭）；失败时不登记 Vulkan 信号量，创建成功的信号量就地销毁，原始系统句柄留给
+/// `finish` 或守卫 `Drop` 关闭。
 fn import_semaphore(
     device: &VideoDevice,
     guard: &mut SlotImportGuard,
@@ -472,7 +466,8 @@ fn import_semaphore(
             guard.semaphore = None;
             return;
         }
-        guard.sem_handle = None;
+        // Win32 导入不转移句柄所有权：信号量已持有 payload 引用，立即关闭原始句柄
+        guard.close_sem_handle();
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
