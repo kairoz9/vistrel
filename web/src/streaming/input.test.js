@@ -31,16 +31,20 @@ function mouseEvent(type, { x = 0, y = 0, movementX = 0, movementY = 0, button =
     return e;
 }
 
-function touchEvent(type, { pointerId = 1, x = 0, y = 0 } = {}) {
-    const e = new PointerEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId });
-    Object.defineProperty(e, "pointerType", { value: "touch" });
+function pointerEvent(type, { pointerType = "touch", pointerId = 1, x = 0, y = 0 } = {}) {
+    const e = new PointerEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        clientX: x,
+        clientY: y,
+        ...(pointerType === "touch" ? { pointerId } : {}),
+    });
+    Object.defineProperty(e, "pointerType", { value: pointerType });
     return e;
 }
 
-function mousePointerEvent(type, { x = 0, y = 0 } = {}) {
-    const e = new PointerEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y });
-    Object.defineProperty(e, "pointerType", { value: "mouse" });
-    return e;
+function pointer(type, { pointerId = 1, x = 100, y = 100, ...rest } = {}) {
+    target.dispatchEvent(pointerEvent(type, { pointerId, x, y, ...rest }));
 }
 
 function keyEvent(type, { code, key = "", repeat = false, ctrlKey = false, altKey = false, metaKey = false } = {}) {
@@ -78,7 +82,7 @@ let textSpy;
 let hintSpy;
 
 /** 构造控制器：DOM 结构贴近 index.html（#game-surface > #videoViewport > video + imeCollector） */
-function setup() {
+function setup({ locked = false } = {}) {
     document.body.innerHTML = `
         <div id="game-surface">
             <div id="videoViewport"><video id="fakeVideo"></video></div>
@@ -103,6 +107,7 @@ function setup() {
     });
     document.exitPointerLock = vi.fn();
     target.requestPointerLock = vi.fn();
+    if (locked) setLocked(true);
     return controller;
 }
 
@@ -139,7 +144,6 @@ beforeEach(() => {
 
 afterEach(() => {
     vi.useRealTimers();
-    vi.restoreAllMocks();
 });
 
 // ---------- 编码器字节面 ----------
@@ -192,8 +196,7 @@ describe("输入帧编码", () => {
     });
 
     it("releaseAllPressedKeys 按下发顺序成对补发抬起", () => {
-        setup();
-        setLocked(true);
+        setup({ locked: true });
         document.body.dispatchEvent(keyEvent("keydown", { code: "KeyW", key: "w" }));
         document.body.dispatchEvent(keyEvent("keydown", { code: "KeyA", key: "a" }));
         packets.length = 0;
@@ -209,29 +212,25 @@ describe("输入帧编码", () => {
 
 describe("鼠标管线", () => {
     it("锁定态位移转相对帧", () => {
-        setup();
-        setLocked(true);
+        setup({ locked: true });
         target.dispatchEvent(mouseEvent("mousemove", { movementX: 5, movementY: 7 }));
         expect(packets).toEqual([{ type: 1, dx: 5, dy: 7 }]);
     });
 
     it("零位移不下发", () => {
-        setup();
-        setLocked(true);
+        setup({ locked: true });
         target.dispatchEvent(mouseEvent("mousemove", {}));
         expect(packets).toHaveLength(0);
     });
 
     it("位移钳制到 Int16 边界", () => {
-        setup();
-        setLocked(true);
+        setup({ locked: true });
         target.dispatchEvent(mouseEvent("mousemove", { movementX: 40_000, movementY: -40_000 }));
         expect(packets).toEqual([{ type: 1, dx: 32_767, dy: -32_768 }]);
     });
 
     it("锁定态汇聚点外位移不下发", () => {
-        setup();
-        setLocked(true);
+        setup({ locked: true });
         document.body.dispatchEvent(mouseEvent("mousemove", { movementX: 5, movementY: 5 }));
         expect(packets).toHaveLength(0);
     });
@@ -272,8 +271,7 @@ describe("鼠标管线", () => {
     });
 
     it("锁定态按下/抬起成对下发，键值随事件", () => {
-        setup();
-        setLocked(true);
+        setup({ locked: true });
         target.dispatchEvent(mouseEvent("mousedown", { button: 2 }));
         target.dispatchEvent(mouseEvent("mouseup", { button: 2 }));
         expect(packets).toEqual([
@@ -283,8 +281,7 @@ describe("鼠标管线", () => {
     });
 
     it("起点落在 UI 上：整个拖拽周期不透传", () => {
-        setup();
-        setLocked(true);
+        setup({ locked: true });
         document.body.dispatchEvent(mouseEvent("mousedown"));
         expect(packets).toHaveLength(0);
         target.dispatchEvent(mouseEvent("mousemove", { movementX: 5, movementY: 5 }));
@@ -304,8 +301,7 @@ describe("鼠标管线", () => {
     });
 
     it("滚轮方向随 deltaY", () => {
-        setup();
-        setLocked(true);
+        setup({ locked: true });
         target.dispatchEvent(wheelEvent({ deltaY: -120 }));
         expect(packets).toEqual([{ type: 4, sy: 1 }]);
         target.dispatchEvent(wheelEvent({ deltaY: 120 }));
@@ -324,8 +320,7 @@ describe("鼠标管线", () => {
 
 describe("键盘管线", () => {
     it("锁定态键码直通，按下/抬起与自动重复语义齐全", () => {
-        setup();
-        setLocked(true);
+        setup({ locked: true });
         document.body.dispatchEvent(keyEvent("keydown", { code: "KeyW", key: "w" }));
         expect(packets).toEqual([{ type: 3, code: 26, state: 1 }]);
         document.body.dispatchEvent(keyEvent("keydown", { code: "KeyW", key: "w", repeat: true }));
@@ -335,8 +330,7 @@ describe("键盘管线", () => {
     });
 
     it("未映射键码不下发", () => {
-        setup();
-        setLocked(true);
+        setup({ locked: true });
         const e = keyEvent("keydown", { code: "F13", key: "F13" });
         document.body.dispatchEvent(e);
         expect(packets).toHaveLength(0);
@@ -344,8 +338,7 @@ describe("键盘管线", () => {
     });
 
     it("F11 归浏览器：不拦截也不下发", () => {
-        setup();
-        setLocked(true);
+        setup({ locked: true });
         const e = keyEvent("keydown", { code: "F11", key: "F11" });
         document.body.dispatchEvent(e);
         expect(packets).toHaveLength(0);
@@ -360,8 +353,7 @@ describe("键盘管线", () => {
     });
 
     it("弹窗打开时键码全静默", () => {
-        setup();
-        setLocked(true);
+        setup({ locked: true });
         controller.setModalOpen(true);
         document.body.dispatchEvent(keyEvent("keydown", { code: "KeyW", key: "w" }));
         document.body.dispatchEvent(keyEvent("keyup", { code: "KeyW", key: "w" }));
@@ -393,25 +385,22 @@ describe("键盘管线", () => {
     });
 
     it("锁定态 Ctrl+V 照常透传键码", () => {
-        setup();
-        setLocked(true);
+        setup({ locked: true });
         document.body.dispatchEvent(keyEvent("keydown", { code: "KeyV", key: "v", ctrlKey: true }));
         expect(packets).toEqual([{ type: 3, code: 25, state: 1 }]);
     });
 
     it("ESC 自动重复只认首次按下", () => {
-        setup();
-        setLocked(true);
+        setup({ locked: true });
         document.body.dispatchEvent(keyEvent("keydown", { code: "Escape", key: "Escape" }));
         document.body.dispatchEvent(keyEvent("keydown", { code: "Escape", key: "Escape", repeat: true }));
         expect(packets).toEqual([{ type: 3, code: 41, state: 1 }]);
     });
 
     it("窗口失焦释放全部按下键并清空手势", () => {
-        setup();
-        setLocked(true);
+        setup({ locked: true });
         document.body.dispatchEvent(keyEvent("keydown", { code: "KeyW", key: "w" }));
-        target.dispatchEvent(touchEvent("pointerdown", { pointerId: 1, x: 100, y: 100 }));
+        pointer("pointerdown");
         packets.length = 0;
         window.dispatchEvent(new Event("blur"));
         expect(packets).toEqual([{ type: 3, code: 26, state: 0 }]);
@@ -443,8 +432,7 @@ describe("键盘管线", () => {
     });
 
     it("IME 组合中抑制键码，确认文本经文本通道注入后清空收集器", () => {
-        setup();
-        setLocked(true);
+        setup({ locked: true });
         imeCollector.dispatchEvent(new Event("compositionstart"));
         document.body.dispatchEvent(keyEvent("keydown", { code: "KeyW", key: "w" }));
         expect(packets).toHaveLength(0);
@@ -461,8 +449,7 @@ describe("键盘管线", () => {
 
 describe("指针锁状态机", () => {
     it("锁定/解锁事件通知订阅者，浏览器侧退锁补发 ESC", () => {
-        setup();
-        setLocked(true);
+        setup({ locked: true });
         expect(lockSpy).toHaveBeenLastCalledWith(true);
         setLocked(false);
         expect(lockSpy).toHaveBeenLastCalledWith(false);
@@ -476,8 +463,7 @@ describe("指针锁状态机", () => {
     });
 
     it("主动退锁（GUI 打开）不补发 ESC", () => {
-        setup();
-        setLocked(true);
+        setup({ locked: true });
         controller.releaseLock();
         expect(document.exitPointerLock).toHaveBeenCalledTimes(1);
         setLocked(false);
@@ -553,9 +539,9 @@ describe("指针锁状态机", () => {
 
     it("触摸轻点合成的 click 在 500ms 窗口内不触发锁定", () => {
         setup();
-        target.dispatchEvent(touchEvent("pointerdown", { pointerId: 1, x: 100, y: 100 }));
+        pointer("pointerdown");
         vi.advanceTimersByTime(100);
-        target.dispatchEvent(touchEvent("pointerup", { pointerId: 1, x: 100, y: 100 }));
+        pointer("pointerup");
         target.dispatchEvent(mouseEvent("click", { x: 100, y: 100 }));
         expect(target.requestPointerLock).not.toHaveBeenCalled();
         vi.advanceTimersByTime(600);
@@ -574,10 +560,10 @@ describe("指针锁状态机", () => {
 describe("触摸手势状态机", () => {
     it("游戏态单指拖拽逐帧下发相对位移", () => {
         setup();
-        target.dispatchEvent(touchEvent("pointerdown", { pointerId: 1, x: 100, y: 100 }));
-        target.dispatchEvent(touchEvent("pointermove", { pointerId: 1, x: 110, y: 105 }));
-        target.dispatchEvent(touchEvent("pointermove", { pointerId: 1, x: 120, y: 115 }));
-        target.dispatchEvent(touchEvent("pointerup", { pointerId: 1, x: 120, y: 115 }));
+        pointer("pointerdown");
+        pointer("pointermove", { x: 110, y: 105 });
+        pointer("pointermove", { x: 120, y: 115 });
+        pointer("pointerup", { x: 120, y: 115 });
         expect(packets).toEqual([
             { type: 1, dx: 10, dy: 5 },
             { type: 1, dx: 10, dy: 10 },
@@ -586,9 +572,9 @@ describe("触摸手势状态机", () => {
 
     it("轻点下发左键对", () => {
         setup();
-        target.dispatchEvent(touchEvent("pointerdown", { pointerId: 1, x: 100, y: 100 }));
+        pointer("pointerdown");
         vi.advanceTimersByTime(100);
-        target.dispatchEvent(touchEvent("pointerup", { pointerId: 1, x: 100, y: 100 }));
+        pointer("pointerup");
         expect(packets).toEqual([
             { type: 2, button: 0, state: 1 },
             { type: 2, button: 0, state: 0 },
@@ -597,61 +583,52 @@ describe("触摸手势状态机", () => {
 
     it("超时轻点不算轻点", () => {
         setup();
-        target.dispatchEvent(touchEvent("pointerdown", { pointerId: 1, x: 100, y: 100 }));
+        pointer("pointerdown");
         vi.advanceTimersByTime(260);
-        target.dispatchEvent(touchEvent("pointerup", { pointerId: 1, x: 100, y: 100 }));
+        pointer("pointerup");
         expect(packets).toHaveLength(0);
     });
 
     it("超出位移阈值的快速滑动不算轻点", () => {
         setup();
-        target.dispatchEvent(touchEvent("pointerdown", { pointerId: 1, x: 100, y: 100 }));
-        target.dispatchEvent(touchEvent("pointermove", { pointerId: 1, x: 130, y: 100 }));
-        target.dispatchEvent(touchEvent("pointerup", { pointerId: 1, x: 130, y: 100 }));
+        pointer("pointerdown");
+        pointer("pointermove", { x: 130, y: 100 });
+        pointer("pointerup", { x: 130, y: 100 });
         expect(packets.every((p) => p.type !== 2)).toBe(true);
         expect(packets.some((p) => p.type === 1)).toBe(true);
     });
 
-    it("双指上滑按中点位移步进滚轮上滚，不产生视角位移", () => {
+    it.each([
+        { name: "上滑按中点位移步进滚轮上滚，不产生视角位移", step: -20, sy: 1, noViewMove: true },
+        { name: "下滑产生滚轮下滚", step: 20, sy: -1, noViewMove: false },
+    ])("双指$name", ({ step, sy, noViewMove }) => {
         setup();
-        target.dispatchEvent(touchEvent("pointerdown", { pointerId: 1, x: 100, y: 100 }));
-        target.dispatchEvent(touchEvent("pointerdown", { pointerId: 2, x: 100, y: 100 }));
-        target.dispatchEvent(touchEvent("pointermove", { pointerId: 1, x: 100, y: 80 }));
-        target.dispatchEvent(touchEvent("pointermove", { pointerId: 2, x: 100, y: 80 }));
-        target.dispatchEvent(touchEvent("pointermove", { pointerId: 1, x: 100, y: 60 }));
-        target.dispatchEvent(touchEvent("pointermove", { pointerId: 2, x: 100, y: 60 }));
+        pointer("pointerdown");
+        pointer("pointerdown", { pointerId: 2 });
+        pointer("pointermove", { y: 100 + step });
+        pointer("pointermove", { pointerId: 2, y: 100 + step });
+        pointer("pointermove", { y: 100 + 2 * step });
+        pointer("pointermove", { pointerId: 2, y: 100 + 2 * step });
         const wheels = packets.filter((p) => p.type === 4);
-        expect(wheels).toEqual([{ type: 4, sy: 1 }]);
-        expect(packets.some((p) => p.type === 1)).toBe(false);
-    });
-
-    it("双指下滑产生滚轮下滚", () => {
-        setup();
-        target.dispatchEvent(touchEvent("pointerdown", { pointerId: 1, x: 100, y: 100 }));
-        target.dispatchEvent(touchEvent("pointerdown", { pointerId: 2, x: 100, y: 100 }));
-        target.dispatchEvent(touchEvent("pointermove", { pointerId: 1, x: 100, y: 120 }));
-        target.dispatchEvent(touchEvent("pointermove", { pointerId: 2, x: 100, y: 120 }));
-        target.dispatchEvent(touchEvent("pointermove", { pointerId: 1, x: 100, y: 140 }));
-        target.dispatchEvent(touchEvent("pointermove", { pointerId: 2, x: 100, y: 140 }));
-        const wheels = packets.filter((p) => p.type === 4);
-        expect(wheels).toEqual([{ type: 4, sy: -1 }]);
+        expect(wheels).toEqual([{ type: 4, sy }]);
+        if (noViewMove) expect(packets.some((p) => p.type === 1)).toBe(false);
     });
 
     it("抬起一指即终结滚轮模式", () => {
         setup();
-        target.dispatchEvent(touchEvent("pointerdown", { pointerId: 1, x: 100, y: 100 }));
-        target.dispatchEvent(touchEvent("pointerdown", { pointerId: 2, x: 100, y: 100 }));
-        target.dispatchEvent(touchEvent("pointerup", { pointerId: 2, x: 100, y: 100 }));
+        pointer("pointerdown");
+        pointer("pointerdown", { pointerId: 2 });
+        pointer("pointerup", { pointerId: 2 });
         expect(controller.touchWheel).toBeNull();
-        target.dispatchEvent(touchEvent("pointermove", { pointerId: 1, x: 100, y: 60 }));
+        pointer("pointermove", { y: 60 });
         expect(packets).toHaveLength(0);
     });
 
     it("pointercancel 不算轻点且清场", () => {
         setup();
-        target.dispatchEvent(touchEvent("pointerdown", { pointerId: 1, x: 100, y: 100 }));
-        target.dispatchEvent(touchEvent("pointermove", { pointerId: 1, x: 105, y: 105 }));
-        target.dispatchEvent(touchEvent("pointercancel", { pointerId: 1, x: 105, y: 105 }));
+        pointer("pointerdown");
+        pointer("pointermove", { x: 105, y: 105 });
+        pointer("pointercancel", { x: 105, y: 105 });
         expect(packets.every((p) => p.type !== 2)).toBe(true);
         expect(controller.touchGesture).toBeNull();
         expect(controller.touchWheel).toBeNull();
@@ -659,9 +636,9 @@ describe("触摸手势状态机", () => {
 
     it("弹窗中途打开时抬起强制清场", () => {
         setup();
-        target.dispatchEvent(touchEvent("pointerdown", { pointerId: 1, x: 100, y: 100 }));
+        pointer("pointerdown");
         controller.setModalOpen(true);
-        target.dispatchEvent(touchEvent("pointerup", { pointerId: 1, x: 100, y: 100 }));
+        pointer("pointerup");
         expect(controller.touchGesture).toBeNull();
         expect(packets).toHaveLength(0);
     });
@@ -669,7 +646,7 @@ describe("触摸手势状态机", () => {
     it("弹窗打开期间忽略触摸按下", () => {
         setup();
         controller.setModalOpen(true);
-        target.dispatchEvent(touchEvent("pointerdown", { pointerId: 1, x: 100, y: 100 }));
+        pointer("pointerdown");
         expect(controller.touchGesture).toBeNull();
         expect(packets).toHaveLength(0);
     });
@@ -678,24 +655,24 @@ describe("触摸手势状态机", () => {
         setup();
         setViewportRect();
         enterGuiMode();
-        target.dispatchEvent(touchEvent("pointerdown", { pointerId: 1, x: 100, y: 165 }));
+        pointer("pointerdown", { y: 165 });
         expect(packets).toEqual([{ type: 5, x: 8192, y: 13107 }]);
-        target.dispatchEvent(touchEvent("pointermove", { pointerId: 1, x: 110, y: 165 }));
+        pointer("pointermove", { x: 110, y: 165 });
         expect(packets.at(-1)).toEqual({ type: 5, x: 9011, y: 13107 });
         expect(packets.every((p) => p.type !== 1)).toBe(true);
     });
 
     it("非触摸指针事件不进手势状态机", () => {
         setup();
-        target.dispatchEvent(mousePointerEvent("pointerdown", { x: 100, y: 100 }));
-        target.dispatchEvent(mousePointerEvent("pointermove", { x: 110, y: 110 }));
+        target.dispatchEvent(pointerEvent("pointerdown", { pointerType: "mouse", x: 100, y: 100 }));
+        target.dispatchEvent(pointerEvent("pointermove", { pointerType: "mouse", x: 110, y: 110 }));
         expect(controller.touchGesture).toBeNull();
         expect(packets).toHaveLength(0);
     });
 
     it("汇聚点外的触摸按下被忽略", () => {
         setup();
-        document.body.dispatchEvent(touchEvent("pointerdown", { pointerId: 1, x: 100, y: 100 }));
+        document.body.dispatchEvent(pointerEvent("pointerdown", { pointerId: 1, x: 100, y: 100 }));
         expect(controller.touchGesture).toBeNull();
         expect(packets).toHaveLength(0);
     });
@@ -727,15 +704,14 @@ describe("解锁提示", () => {
 
     it("出现过触摸即永久豁免", () => {
         setup();
-        target.dispatchEvent(touchEvent("pointerdown", { pointerId: 1, x: 100, y: 100 }));
-        target.dispatchEvent(touchEvent("pointerup", { pointerId: 1, x: 100, y: 100 }));
+        pointer("pointerdown");
+        pointer("pointerup");
         vi.advanceTimersByTime(1000);
         expect(hintSpy).not.toHaveBeenCalled();
     });
 
     it("锁定态静默，解锁后重新起表", () => {
-        setup();
-        setLocked(true);
+        setup({ locked: true });
         vi.advanceTimersByTime(1000);
         expect(hintSpy).not.toHaveBeenCalled();
         setLocked(false);

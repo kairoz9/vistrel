@@ -471,8 +471,7 @@ fn import_semaphore(
 mod tests {
     use super::*;
     use crate::encode::VideoCodec;
-    use crate::encode::hardware::vulkan::codec::caps;
-    use crate::encode::hardware::vulkan::context::VulkanInstance;
+    use crate::encode::hardware::vulkan::test_support;
 
     fn descriptor(mem_handle: i64, sem_handle: i64) -> VramSlotDescriptor {
         VramSlotDescriptor {
@@ -491,16 +490,11 @@ mod tests {
     #[test]
     #[ignore = "requires GPU"]
     fn test_vulkan_video_slot_import_invalid_handles() {
-        let Ok(ctx) = VulkanInstance::new("Vistrel-S3") else {
-            println!("Vulkan 不可用，跳过");
+        let Some(ctx) = test_support::context("Vistrel-S3") else {
             return;
         };
-        let device = match VideoDevice::new(&ctx, VideoCodec::H264) {
-            Ok(d) => d,
-            Err(e) => {
-                println!("设备创建失败，跳过: {e}");
-                return;
-            }
+        let Some(device) = test_support::device(&ctx, VideoCodec::H264) else {
+            return;
         };
         let mut desc = descriptor(-1, -1);
         let res = import(&device, &mut desc);
@@ -515,20 +509,10 @@ mod tests {
     #[test]
     #[ignore = "requires GPU"]
     fn test_vulkan_video_slot_import_bad_fd() {
-        let Ok(ctx) = VulkanInstance::new("Vistrel-S3") else {
-            println!("Vulkan 不可用，跳过");
+        let Some((_ctx, _caps, device)) =
+            test_support::setup("Vistrel-S3", VideoCodec::H264, "H.264")
+        else {
             return;
-        };
-        let Ok(_caps) = caps::probe_codec(&ctx, VideoCodec::H264) else {
-            println!("H.264 能力探测失败，跳过");
-            return;
-        };
-        let device = match VideoDevice::new(&ctx, VideoCodec::H264) {
-            Ok(d) => d,
-            Err(e) => {
-                println!("设备创建失败，跳过: {e}");
-                return;
-            }
         };
         println!("已启用扩展: {:?}", device.enabled_extensions());
 
@@ -562,12 +546,10 @@ mod tests {
             println!("外部内存导出不可用，跳过");
             return;
         };
-        let Ok(ctx) = VulkanInstance::new("Vistrel-S3") else {
-            println!("Vulkan 不可用，跳过");
+        let Some(ctx) = test_support::context("Vistrel-S3") else {
             return;
         };
-        let Ok(device) = VideoDevice::new(&ctx, VideoCodec::H264) else {
-            println!("设备创建失败，跳过");
+        let Some(device) = test_support::device(&ctx, VideoCodec::H264) else {
             return;
         };
 

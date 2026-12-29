@@ -101,7 +101,7 @@ function installStubs() {
     vi.stubGlobal("MediaStream", FakeMediaStream);
 }
 
-function makeSession({ preferences, getViewport } = {}) {
+function makeSession({ preferences, getViewport, peer = false } = {}) {
     const video = document.createElement("video");
     const audio = document.createElement("audio");
     for (const element of [video, audio]) {
@@ -120,6 +120,7 @@ function makeSession({ preferences, getViewport } = {}) {
         }),
         getViewport: getViewport === undefined ? () => ({ width: 1920, height: 1080 }) : getViewport,
     });
+    if (peer) session.pc = new FakeRTCPeerConnection({});
     return { session, video, audio };
 }
 
@@ -137,6 +138,26 @@ async function startSession(sessionOptions = {}) {
 const flushMicrotasks = async () => {
     for (let i = 0; i < 20; i++) await Promise.resolve();
 };
+
+function collect(session, event) {
+    const events = [];
+    session.on(event, (value) => events.push(value));
+    return events;
+}
+
+function sendSignal(session, message) {
+    return session.handleSignalingMessage(JSON.stringify(message));
+}
+
+async function startOpenSession(session) {
+    await session.start("");
+    session.ws.readyState = FakeWebSocket.OPEN;
+    return session.ws;
+}
+
+function sendError(session, message, retryable) {
+    return sendSignal(session, { type: "error", message, retryable });
+}
 
 beforeEach(() => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
@@ -159,8 +180,7 @@ afterEach(() => {
 describe("会话启动", () => {
     it("start 建立 CONNECTING 状态并按 location 推导信令地址", async () => {
         const { session } = makeSession();
-        const statuses = [];
-        session.on("status", (status) => statuses.push(status));
+        const statuses = collect(session, "status");
         await session.start("");
         expect(statuses).toEqual([ConnectStatus.CONNECTING]);
         expect(session.ws.url).toMatch(/^ws:\/\/[^/]+\/ws$/);
@@ -194,7 +214,7 @@ describe("会话启动", () => {
         expect(JSON.parse(autoWs.sent[0])).not.toHaveProperty("codec");
     });
 
-    it("SDP 载荷序不再承载偏好：不调用 setCodecPreferences", async () => {
+    it("SDP 载荷序不承载偏好：不调用 setCodecPreferences", async () => {
         vi.stubGlobal("RTCRtpReceiver", {
             getCapabilities: () => ({
                 codecs: [{ mimeType: "video/H264" }, { mimeType: "video/AV1" }, { mimeType: "video/H265" }],
@@ -210,65 +230,50 @@ describe("会话启动", () => {
 
 describe("信令下行分流", () => {
     it("answer（对象形态）生效后认证成功并回填协商档案", async () => {
-        const { session } = makeSession();
-        session.pc = new FakeRTCPeerConnection({});
-        const authEvents = [];
-        const profileEvents = [];
-        session.on("auth", (result) => authEvents.push(result));
-        session.on("profile", (profile) => profileEvents.push(profile));
-        await session.handleSignalingMessage(
-            JSON.stringify({
-                type: "answer",
-                sdp: { type: "answer", sdp: "v=0\r\na=rtpmap:96 H265\r\n" },
-                backend: "nvenc",
-            }),
-        );
+        const { session } = makeSession({ peer: true });
+        const authEvents = collect(session, "auth");
+        const profileEvents = collect(session, "profile");
+        await sendSignal(session, {
+            type: "answer",
+            sdp: { type: "answer", sdp: "v=0\r\na=rtpmap:96 H265\r\n" },
+            backend: "nvenc",
+        });
         expect(session.pc.setRemoteDescription).toHaveBeenCalledWith({ type: "answer", sdp: expect.any(String) });
         expect(authEvents).toEqual([{ ok: true }]);
         expect(profileEvents).toEqual([{ codec: "h265", backend: "nvenc", backends: null }]);
     });
 
     it("answer 的 width/height 作为显示几何初值种入 display_geometry 事件", async () => {
-        const { session } = makeSession();
-        session.pc = new FakeRTCPeerConnection({});
-        const geometries = [];
-        session.on("display_geometry", (geometry) => geometries.push(geometry));
-        await session.handleSignalingMessage(
-            JSON.stringify({
-                type: "answer",
-                sdp: "v=0\r\na=rtpmap:96 H264\r\n",
-                width: 2560,
-                height: 1440,
-            }),
-        );
+        const { session } = makeSession({ peer: true });
+        const geometries = collect(session, "display_geometry");
+        await sendSignal(session, {
+            type: "answer",
+            sdp: "v=0\r\na=rtpmap:96 H264\r\n",
+            width: 2560,
+            height: 1440,
+        });
         expect(geometries).toEqual([{ width: 2560, height: 1440 }]);
     });
 
     it("answer 缺显示几何时不种初值，交给后续推送", async () => {
-        const { session } = makeSession();
-        session.pc = new FakeRTCPeerConnection({});
-        const geometries = [];
-        session.on("display_geometry", (geometry) => geometries.push(geometry));
-        await session.handleSignalingMessage(JSON.stringify({ type: "answer", sdp: "v=0\r\na=rtpmap:96 H264\r\n" }));
+        const { session } = makeSession({ peer: true });
+        const geometries = collect(session, "display_geometry");
+        await sendSignal(session, { type: "answer", sdp: "v=0\r\na=rtpmap:96 H264\r\n" });
         expect(geometries).toEqual([]);
     });
 
     it("answer 携带的能力清单原样进入协商档案", async () => {
-        const { session } = makeSession();
-        session.pc = new FakeRTCPeerConnection({});
-        const profileEvents = [];
-        session.on("profile", (profile) => profileEvents.push(profile));
-        await session.handleSignalingMessage(
-            JSON.stringify({
-                type: "answer",
-                sdp: "v=0\r\na=rtpmap:96 H264\r\n",
-                backend: "software",
-                backends: [
-                    { kind: "nvenc", codecs: ["H264", "H265", "AV1"] },
-                    { kind: "software", codecs: ["H264"] },
-                ],
-            }),
-        );
+        const { session } = makeSession({ peer: true });
+        const profileEvents = collect(session, "profile");
+        await sendSignal(session, {
+            type: "answer",
+            sdp: "v=0\r\na=rtpmap:96 H264\r\n",
+            backend: "software",
+            backends: [
+                { kind: "nvenc", codecs: ["H264", "H265", "AV1"] },
+                { kind: "software", codecs: ["H264"] },
+            ],
+        });
         expect(profileEvents[0]).toEqual({
             codec: "h264",
             backend: "software",
@@ -280,11 +285,9 @@ describe("信令下行分流", () => {
     });
 
     it("answer（字符串形态）与缺省后端回填", async () => {
-        const { session } = makeSession();
-        session.pc = new FakeRTCPeerConnection({});
-        const profileEvents = [];
-        session.on("profile", (profile) => profileEvents.push(profile));
-        await session.handleSignalingMessage(JSON.stringify({ type: "answer", sdp: "v=0\r\na=rtpmap:96 H264\r\n" }));
+        const { session } = makeSession({ peer: true });
+        const profileEvents = collect(session, "profile");
+        await sendSignal(session, { type: "answer", sdp: "v=0\r\na=rtpmap:96 H264\r\n" });
         expect(session.pc.setRemoteDescription).toHaveBeenCalledWith({ type: "answer", sdp: expect.any(String) });
         // 应答缺 backend 字段（旧 Native）按未知处理
         expect(profileEvents[0]).toEqual({
@@ -295,27 +298,22 @@ describe("信令下行分流", () => {
     });
 
     it("answer 前到达的候选先存后喂，之后直达", async () => {
-        const { session } = makeSession();
-        session.pc = new FakeRTCPeerConnection({});
+        const { session } = makeSession({ peer: true });
         const early = { candidate: "early" };
         const late = { candidate: "late" };
-        await session.handleSignalingMessage(JSON.stringify({ type: "candidate", candidate: early }));
+        await sendSignal(session, { type: "candidate", candidate: early });
         expect(session.pc.addIceCandidate).not.toHaveBeenCalled();
-        await session.handleSignalingMessage(
-            JSON.stringify({ type: "answer", sdp: { type: "answer", sdp: "v=0 H264" } }),
-        );
+        await sendSignal(session, { type: "answer", sdp: { type: "answer", sdp: "v=0 H264" } });
         expect(session.pc.addIceCandidate).toHaveBeenCalledWith(early);
-        await session.handleSignalingMessage(JSON.stringify({ type: "candidate", candidate: late }));
+        await sendSignal(session, { type: "candidate", candidate: late });
         expect(session.pc.addIceCandidate).toHaveBeenCalledWith(late);
     });
 
     it("登录失败清凭据、停住重连闭环且不建立 WS", async () => {
         setAuthHandler(async () => ({ ok: false, code: "unauthorized", message: "密码错误，请重新输入" }));
         const { session } = makeSession();
-        const authEvents = [];
-        const tornDown = [];
-        session.on("auth", (result) => authEvents.push(result));
-        session.on("torn-down", () => tornDown.push(1));
+        const authEvents = collect(session, "auth");
+        const tornDown = collect(session, "torn-down");
         await session.start("pw");
         expect(authEvents).toEqual([{ ok: false, message: "密码错误，请重新输入" }]);
         expect(tornDown).toHaveLength(2);
@@ -327,14 +325,10 @@ describe("信令下行分流", () => {
     it("信令 error 视为可恢复：拒绝原因上事件、转 DISCONNECTED 并关闭信令连接", async () => {
         const { session } = makeSession();
         // 与 main.js 一致：先订阅再启动，首批状态事件不丢
-        const statuses = [];
-        const errors = [];
-        session.on("status", (status) => statuses.push(status));
-        session.on("error", (message) => errors.push(message));
-        await session.start("");
-        const ws = session.ws;
-        ws.readyState = FakeWebSocket.OPEN;
-        await session.handleSignalingMessage(JSON.stringify({ type: "error", message: "指定的 codec 不可行" }));
+        const statuses = collect(session, "status");
+        const errors = collect(session, "error");
+        const ws = await startOpenSession(session);
+        await sendError(session, "指定的 codec 不可行");
         expect(errors).toEqual(["指定的 codec 不可行"]);
         expect(statuses).toEqual([ConnectStatus.CONNECTING, ConnectStatus.DISCONNECTED]);
         expect(ws.closeCalls).toBe(1);
@@ -342,20 +336,10 @@ describe("信令下行分流", () => {
 
     it("不可重试的信令 error 停止重连并转 REJECTED，手动重试才恢复", async () => {
         const { session } = makeSession();
-        const statuses = [];
-        const errors = [];
-        session.on("status", (status) => statuses.push(status));
-        session.on("error", (message) => errors.push(message));
-        await session.start("");
-        const ws = session.ws;
-        ws.readyState = FakeWebSocket.OPEN;
-        await session.handleSignalingMessage(
-            JSON.stringify({
-                type: "error",
-                message: "指定的 codec 不可行",
-                retryable: false,
-            }),
-        );
+        const statuses = collect(session, "status");
+        const errors = collect(session, "error");
+        const ws = await startOpenSession(session);
+        await sendError(session, "指定的 codec 不可行", false);
         expect(errors).toEqual(["指定的 codec 不可行"]);
         expect(statuses).toEqual([ConnectStatus.CONNECTING, ConnectStatus.REJECTED]);
         expect(ws.closeCalls).toBe(0);
@@ -385,16 +369,8 @@ describe("信令下行分流", () => {
             // 与 main.js 的自动恢复一致：在事件回调内直接用新偏好发起连接
             session.start("pw");
         });
-        await session.start("");
-        const ws = session.ws;
-        ws.readyState = FakeWebSocket.OPEN;
-        await session.handleSignalingMessage(
-            JSON.stringify({
-                type: "error",
-                message: "指定的编码后端不在本机能力清单内",
-                retryable: false,
-            }),
-        );
+        const ws = await startOpenSession(session);
+        await sendError(session, "指定的编码后端不在本机能力清单内", false);
         expect(seen).toEqual([
             {
                 message: "指定的编码后端不在本机能力清单内",
@@ -412,44 +388,26 @@ describe("信令下行分流", () => {
     });
 
     it("不可重试 error 后没有新连接：WS 与令牌保留用于管理请求，且不排重连", async () => {
-        vi.useFakeTimers();
-        try {
-            const { session } = makeSession();
-            await session.start("");
-            const ws = session.ws;
-            ws.readyState = FakeWebSocket.OPEN;
-            await session.handleSignalingMessage(
-                JSON.stringify({ type: "error", message: "无可用编码器", retryable: false }),
-            );
+        const { session } = makeSession();
+        const ws = await startOpenSession(session);
+        await sendError(session, "无可用编码器", false);
 
-            expect(session.ws).toBe(ws);
-            expect(session.getAuthToken()).toBe("tok-1");
-            expect(ws.closeCalls).toBe(0);
-            expect(session.reconnectTimer).toBeNull();
+        expect(session.ws).toBe(ws);
+        expect(session.getAuthToken()).toBe("tok-1");
+        expect(ws.closeCalls).toBe(0);
+        expect(session.reconnectTimer).toBeNull();
 
-            await vi.advanceTimersByTimeAsync(10_000);
-            expect(FakeWebSocket.instances).toHaveLength(1);
-            expect(session.ws).toBe(ws);
-        } finally {
-            vi.useRealTimers();
-        }
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(FakeWebSocket.instances).toHaveLength(1);
+        expect(session.ws).toBe(ws);
     });
 
     it("自动重试建新连接后，旧连接迟到的 onclose 不拆新会话也不重启重连循环", async () => {
         const { session } = makeSession();
-        const statuses = [];
-        session.on("status", (status) => statuses.push(status));
+        const statuses = collect(session, "status");
         session.on("rejected", () => session.start("pw"));
-        await session.start("");
-        const oldWs = session.ws;
-        oldWs.readyState = FakeWebSocket.OPEN;
-        await session.handleSignalingMessage(
-            JSON.stringify({
-                type: "error",
-                message: "指定的编码后端不在本机能力清单内",
-                retryable: false,
-            }),
-        );
+        const oldWs = await startOpenSession(session);
+        await sendError(session, "指定的编码后端不在本机能力清单内", false);
         await flushMicrotasks();
         const newWs = session.ws;
         expect(FakeWebSocket.instances).toHaveLength(2);
@@ -469,19 +427,16 @@ describe("信令下行分流", () => {
 
     it("控制通道动作转 action 事件", async () => {
         const { session } = makeSession();
-        const actions = [];
-        session.on("action", (action) => actions.push(action));
-        await session.handleSignalingMessage(JSON.stringify({ type: "cursor_state", visible: true, x: 5, y: 6 }));
-        await session.handleSignalingMessage(JSON.stringify({ type: "open_url", value: "https://example.com" }));
-        await session.handleSignalingMessage(JSON.stringify({ type: "clipboard_write", value: "text" }));
-        await session.handleSignalingMessage(JSON.stringify({ type: "open_url", value: 42 }));
-        await session.handleSignalingMessage(
-            JSON.stringify({
-                type: "screenshot",
-                name: "vistrel-2026-12-16_12.34.56.png",
-                url: "/api/downloads/abc",
-            }),
-        );
+        const actions = collect(session, "action");
+        await sendSignal(session, { type: "cursor_state", visible: true, x: 5, y: 6 });
+        await sendSignal(session, { type: "open_url", value: "https://example.com" });
+        await sendSignal(session, { type: "clipboard_write", value: "text" });
+        await sendSignal(session, { type: "open_url", value: 42 });
+        await sendSignal(session, {
+            type: "screenshot",
+            name: "vistrel-2026-12-16_12.34.56.png",
+            url: "/api/downloads/abc",
+        });
         expect(actions).toEqual([
             { type: "cursor", visible: true, x: 5, y: 6 },
             { type: "open-url", url: "https://example.com" },
@@ -492,8 +447,7 @@ describe("信令下行分流", () => {
 
     it("非法 screenshot 字段与非同源 URL 被忽略", async () => {
         const { session } = makeSession();
-        const actions = [];
-        session.on("action", (action) => actions.push(action));
+        const actions = collect(session, "action");
         const badMessages = [
             { type: "screenshot", name: 42, url: "/api/downloads/abc" },
             { type: "screenshot", name: "vistrel-a.png", url: 42 },
@@ -502,26 +456,24 @@ describe("信令下行分流", () => {
             { type: "screenshot", name: "vistrel-a.png" },
         ];
         for (const msg of badMessages) {
-            await session.handleSignalingMessage(JSON.stringify(msg));
+            await sendSignal(session, msg);
         }
         expect(actions).toEqual([]);
     });
 
     it("坏 JSON 吞掉不外泄", async () => {
         const { session } = makeSession();
-        const events = [];
-        session.on("action", (action) => events.push(action));
+        const events = collect(session, "action");
         await expect(session.handleSignalingMessage("{bad json")).resolves.toBeUndefined();
         expect(events).toHaveLength(0);
     });
 
     it("显示几何回执转 display_geometry 事件，非法宽高丢弃", async () => {
         const { session } = makeSession();
-        const geometries = [];
-        session.on("display_geometry", (geometry) => geometries.push(geometry));
-        await session.handleSignalingMessage(JSON.stringify({ type: "display_geometry", width: 1920, height: 1080 }));
-        await session.handleSignalingMessage(JSON.stringify({ type: "display_geometry", width: 0, height: 1080 }));
-        await session.handleSignalingMessage(JSON.stringify({ type: "display_geometry", width: "1920", height: 1080 }));
+        const geometries = collect(session, "display_geometry");
+        await sendSignal(session, { type: "display_geometry", width: 1920, height: 1080 });
+        await sendSignal(session, { type: "display_geometry", width: 0, height: 1080 });
+        await sendSignal(session, { type: "display_geometry", width: "1920", height: 1080 });
         expect(geometries).toEqual([{ width: 1920, height: 1080 }]);
     });
 });
@@ -590,8 +542,7 @@ describe("上行消息", () => {
 describe("重连闭环", () => {
     it("非踢出断开 3 秒后以原凭据重入", async () => {
         const { session } = makeSession();
-        const statuses = [];
-        session.on("status", (status) => statuses.push(status));
+        const statuses = collect(session, "status");
         await session.start("pw");
         session.ws.onclose({ code: 1006 });
         expect(statuses).toEqual([ConnectStatus.CONNECTING, ConnectStatus.CLOSED]);
@@ -602,8 +553,7 @@ describe("重连闭环", () => {
 
     it("4001 被抢占：发 kicked 事件且不再重连", async () => {
         const { session } = makeSession();
-        const kicked = [];
-        session.on("kicked", () => kicked.push(1));
+        const kicked = collect(session, "kicked");
         await session.start("pw");
         session.ws.onclose({ code: 4001 });
         expect(kicked).toHaveLength(1);
@@ -622,10 +572,8 @@ describe("重连闭环", () => {
 
     it("/api/auth 传输异常视为可重试断线，退避后重连且不报认证失败", async () => {
         const { session } = makeSession();
-        const authEvents = [];
-        const statuses = [];
-        session.on("auth", (result) => authEvents.push(result));
-        session.on("status", (status) => statuses.push(status));
+        const authEvents = collect(session, "auth");
+        const statuses = collect(session, "status");
         const workingFetch = globalThis.fetch;
         vi.stubGlobal(
             "fetch",
@@ -648,10 +596,8 @@ describe("重连闭环", () => {
 
     it("429 限流展示原因并按常规退避，不报认证失败也不清口令", async () => {
         const { session } = makeSession();
-        const errors = [];
-        const statuses = [];
-        session.on("error", (message) => errors.push(message));
-        session.on("status", (status) => statuses.push(status));
+        const errors = collect(session, "error");
+        const statuses = collect(session, "status");
         let calls = 0;
         setAuthHandler(async () => {
             if (++calls === 1) {
@@ -689,8 +635,7 @@ describe("重连闭环", () => {
 describe("PeerConnection 状态与轨道", () => {
     it("connected/failed/disconnected 驱动状态机", async () => {
         const { session, ws, pc } = await startSession();
-        const statuses = [];
-        session.on("status", (status) => statuses.push(status));
+        const statuses = collect(session, "status");
         pc.connectionState = "connected";
         pc.onconnectionstatechange();
         pc.connectionState = "disconnected";
@@ -704,8 +649,7 @@ describe("PeerConnection 状态与轨道", () => {
 
     it("视频轨接入画面元素并发事件", async () => {
         const { session, video } = await startSession();
-        const tracks = [];
-        session.on("video-track", (track) => tracks.push(track));
+        const tracks = collect(session, "video-track");
         const stream = { id: "stream" };
         session.pc.ontrack({ track: { kind: "video" }, receiver: {}, streams: [stream] });
         expect(tracks).toHaveLength(1);
@@ -715,8 +659,7 @@ describe("PeerConnection 状态与轨道", () => {
 
     it("无流轨道回退到自建 MediaStream", async () => {
         const { session, audio } = await startSession();
-        const tracks = [];
-        session.on("audio-track", (track) => tracks.push(track));
+        const tracks = collect(session, "audio-track");
         session.pc.ontrack({ track: { kind: "audio" }, receiver: {}, streams: [] });
         expect(tracks).toHaveLength(1);
         expect(audio.srcObject).toBeInstanceOf(Object);
@@ -725,8 +668,7 @@ describe("PeerConnection 状态与轨道", () => {
 
     it("cleanupPeer 拆除资源并通知收尾", async () => {
         const { session, pc, video } = await startSession();
-        const tornDown = [];
-        session.on("torn-down", () => tornDown.push(1));
+        const tornDown = collect(session, "torn-down");
         session.cleanupPeer();
         expect(tornDown).toHaveLength(1);
         expect(pc.close).toHaveBeenCalled();
@@ -738,7 +680,6 @@ describe("PeerConnection 状态与轨道", () => {
 // ---------- 统计轮询 ----------
 
 describe("统计轮询", () => {
-    /** 逐轮 getStats 报表：帧数/字节/qp 增量推导 fps、码率与 QP */
     function installStatsRounds(session, rounds) {
         let call = 0;
         session.pc.getStats = vi.fn(async () => rounds[Math.min(call++, rounds.length - 1)]);
@@ -761,28 +702,18 @@ describe("统计轮询", () => {
         };
     }
 
+    function statsRound(overrides) {
+        return makeStats([inboundReport(overrides), pairReport, codecReport]);
+    }
+
     it("fps/码率/QP 均由增量推导，流重启的负增量跳过", async () => {
-        const { session } = makeSession();
-        session.pc = new FakeRTCPeerConnection({});
+        const { session } = makeSession({ peer: true });
         installStatsRounds(session, [
-            makeStats([
-                inboundReport({ timestamp: 1000, framesDecoded: 60, bytesReceived: 100_000, qpSum: 3_000 }),
-                pairReport,
-                codecReport,
-            ]),
-            makeStats([
-                inboundReport({ timestamp: 2000, framesDecoded: 120, bytesReceived: 200_000, qpSum: 6_000 }),
-                pairReport,
-                codecReport,
-            ]),
-            makeStats([
-                inboundReport({ timestamp: 3000, framesDecoded: 120, bytesReceived: 50_000, qpSum: 1_000 }),
-                pairReport,
-                codecReport,
-            ]),
+            statsRound({ timestamp: 1000, framesDecoded: 60, bytesReceived: 100_000, qpSum: 3_000 }),
+            statsRound({ timestamp: 2000, framesDecoded: 120, bytesReceived: 200_000, qpSum: 6_000 }),
+            statsRound({ timestamp: 3000, framesDecoded: 120, bytesReceived: 50_000, qpSum: 1_000 }),
         ]);
-        const events = [];
-        session.on("stats", (stats) => events.push(stats));
+        const events = collect(session, "stats");
         session.startStatsPolling();
         await vi.advanceTimersByTimeAsync(1000);
         await vi.advanceTimersByTimeAsync(1000);
@@ -809,22 +740,12 @@ describe("统计轮询", () => {
     });
 
     it("丢帧增量并入诊断行", async () => {
-        const { session } = makeSession();
-        session.pc = new FakeRTCPeerConnection({});
+        const { session } = makeSession({ peer: true });
         installStatsRounds(session, [
-            makeStats([
-                inboundReport({ timestamp: 1000, framesDecoded: 60, framesDropped: 0 }),
-                pairReport,
-                codecReport,
-            ]),
-            makeStats([
-                inboundReport({ timestamp: 2000, framesDecoded: 120, framesDropped: 3 }),
-                pairReport,
-                codecReport,
-            ]),
+            statsRound({ timestamp: 1000, framesDecoded: 60, framesDropped: 0 }),
+            statsRound({ timestamp: 2000, framesDecoded: 120, framesDropped: 3 }),
         ]);
-        const events = [];
-        session.on("stats", (stats) => events.push(stats));
+        const events = collect(session, "stats");
         session.startStatsPolling();
         await vi.advanceTimersByTimeAsync(1000);
         await vi.advanceTimersByTimeAsync(1000);
@@ -836,15 +757,13 @@ describe("统计轮询", () => {
     });
 
     it("采样在途时跳过新轮询，拆除后旧采样结果作废", async () => {
-        const { session } = makeSession();
-        session.pc = new FakeRTCPeerConnection({});
+        const { session } = makeSession({ peer: true });
         let release;
         const pending = new Promise((resolve) => {
             release = resolve;
         });
         session.pc.getStats = vi.fn(() => pending);
-        const events = [];
-        session.on("stats", (stats) => events.push(stats));
+        const events = collect(session, "stats");
 
         session.startStatsPolling();
         vi.advanceTimersByTime(1000);
@@ -852,7 +771,7 @@ describe("统计轮询", () => {
         expect(session.pc.getStats).toHaveBeenCalledTimes(1);
 
         session.cleanupPeer();
-        release(makeStats([inboundReport({ timestamp: 1000, framesDecoded: 60 }), pairReport, codecReport]));
+        release(statsRound({ timestamp: 1000, framesDecoded: 60 }));
         await flushMicrotasks();
         expect(events).toHaveLength(0);
     });
@@ -898,11 +817,10 @@ describe("会话访问令牌", () => {
 describe("事件总线", () => {
     it("单个订阅者抛错不影响其余订阅者", () => {
         const { session } = makeSession();
-        const seen = [];
         session.on("status", () => {
             throw new Error("boom");
         });
-        session.on("status", (status) => seen.push(status));
+        const seen = collect(session, "status");
         expect(() => session.setStatus(ConnectStatus.CONNECTING)).not.toThrow();
         expect(seen).toEqual([ConnectStatus.CONNECTING]);
     });

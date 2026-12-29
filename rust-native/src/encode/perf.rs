@@ -3,6 +3,7 @@
 use super::encoder::{EncodeBackendKind, VideoEncoder};
 use super::frame::FramePayload;
 use super::pool::FramePool;
+use super::pool::test_support::pool_with;
 use super::{StreamingProfile, VideoCodec};
 use crate::encode::StageCell;
 use crate::encode::hardware::slots::VramBinding;
@@ -296,8 +297,7 @@ fn run_cell(
     // 池由采集侧持有；后端构造时交回自己的块（软编是堆块，硬编是设备块）
     let (mut encoder, blocks) =
         VideoEncoder::new_backend(profile, codec, backend, Some(perf_stage()))?;
-    let pool = FramePool::new();
-    pool.attach(blocks);
+    let pool = pool_with(blocks);
     let (coded_width, coded_height) = encoder.coded_extent();
     // 主机帧一律 NV12：采集侧（GL 着色器或 Renderpearl 两趟 pass）已完成色彩转换
     let sources: Vec<_> = (0..8)
@@ -605,8 +605,7 @@ fn nvenc_host_input_produces_real_bitstream() {
         Some(perf_stage()),
     )
     .expect("NVENC 后端应能构建");
-    let pool = FramePool::new();
-    pool.attach(blocks);
+    let pool = pool_with(blocks);
 
     let noisy = make_nv12_frame(1920, 1080, 7);
     assert_eq!(noisy.len(), 3_110_400);

@@ -29,7 +29,6 @@ public class VistrelServiceTest {
 
         FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
         FakeSessionServer.FakeEncoderChannel fakeChannel = new FakeSessionServer.FakeEncoderChannel();
-        fakeChannel.vramDirectSupported = false;
 
         VistrelConfig config = new VistrelConfig(30808, "testPassword123", 128, false, true);
         // 启动服务 (注入冻结配置视图、控制面工厂与数据面)
@@ -60,7 +59,6 @@ public class VistrelServiceTest {
     void testStopClearsTextInputSink() {
         FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
         FakeSessionServer.FakeEncoderChannel fakeChannel = new FakeSessionServer.FakeEncoderChannel();
-        fakeChannel.vramDirectSupported = false;
 
         VistrelConfig config = new VistrelConfig(30808, "testPassword123", 128, false, true);
         VistrelService.start(() -> config, factory, fakeChannel, fakeChannel);
@@ -98,7 +96,6 @@ public class VistrelServiceTest {
     void testStallAutoRestartRebuildsService() {
         FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
         FakeSessionServer.FakeEncoderChannel channel1 = new FakeSessionServer.FakeEncoderChannel();
-        channel1.vramDirectSupported = false;
         VistrelConfig config = new VistrelConfig(30808, "restartPass123", 128, false, true);
         VistrelService.resetRestartCooldownForTest();
         VistrelService.start(() -> config, factory, channel1, channel1);
@@ -130,7 +127,6 @@ public class VistrelServiceTest {
     void testRestartEngineKeepsRuntimePasswordChange() {
         FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
         FakeSessionServer.FakeEncoderChannel channel1 = new FakeSessionServer.FakeEncoderChannel();
-        channel1.vramDirectSupported = false;
         // 生产同构的可变视图（生产即 VistrelConfig::current）：改密 = 视图更新 + 推活实例
         AtomicReference<VistrelConfig> view =
                 new AtomicReference<>(new VistrelConfig(30808, "initialPass123", 128, false, true));
@@ -154,7 +150,6 @@ public class VistrelServiceTest {
         LoopbackBinding.markContextReady();
         FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
         FakeSessionServer.FakeEncoderChannel channel1 = new FakeSessionServer.FakeEncoderChannel();
-        channel1.vramDirectSupported = false;
         VistrelConfig config = new VistrelConfig(30808, "audioPass123", 128, false, true);
         VistrelService.start(() -> config, factory, channel1, channel1);
         VistrelService.stop();

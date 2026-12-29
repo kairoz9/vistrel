@@ -475,7 +475,7 @@ mod tests {
     use crate::encode::hardware::nvenc::new_cuda_context;
     use crate::encode::hardware::slots::VramBinding;
     use crate::encode::pool::test_support::{host_payload, pool_with};
-    use crate::encode::pool::{POOL_DEPTH, heap_blocks};
+    use crate::encode::pool::{HostBlock, POOL_DEPTH, heap_blocks};
     use crate::encode::{FramePayload, StageCell, StreamingProfile};
 
     use super::*;
@@ -483,6 +483,21 @@ mod tests {
     /// 硬编后端用例的槽位所有权块：随用例泄漏 64B，测试进程内可忽略
     fn test_stage() -> std::sync::Arc<StageCell> {
         std::sync::Arc::new(StageCell::new())
+    }
+
+    /// 建测试后端；硬件缺席时打印原因并返回 `None`，由调用方跳过
+    fn new_test_backend(
+        profile: StreamingProfile,
+        codec: VideoCodec,
+        kind: EncodeBackendKind,
+    ) -> Option<(VideoEncoder, Vec<HostBlock>)> {
+        match VideoEncoder::new_backend(profile, codec, kind, Some(test_stage())) {
+            Ok(pair) => Some(pair),
+            Err(e) => {
+                println!("{kind:?} 初始化失败 (驱动不支持或无硬件)，跳过: {e}");
+                None
+            }
+        }
     }
 
     /// 线上形状的契约：字段名、codec 拼写（大写，与前端 parseCodecToken 一致）、
@@ -623,17 +638,10 @@ mod tests {
         for codec in [VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1] {
             if supported.contains(&codec) {
                 let profile = StreamingProfile::new(1920, 1080, 60, 12_400_000);
-                let (mut encoder, blocks) = match VideoEncoder::new_backend(
-                    profile,
-                    codec,
-                    EncodeBackendKind::VulkanVideo,
-                    Some(test_stage()),
-                ) {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        println!("Vulkan Video {codec:?} 初始化失败，跳过: {e}");
-                        continue;
-                    }
+                let Some((mut encoder, blocks)) =
+                    new_test_backend(profile, codec, EncodeBackendKind::VulkanVideo)
+                else {
+                    continue;
                 };
                 let pool = pool_with(blocks);
                 assert_eq!(encoder.backend_kind(), EncodeBackendKind::VulkanVideo);
@@ -655,17 +663,10 @@ mod tests {
     #[ignore = "requires GPU"]
     fn test_new_backend_keeps_requested_profile() {
         let profile = StreamingProfile::new(1920, 1080, 60, 12_400_000);
-        let (encoder, _blocks) = match VideoEncoder::new_backend(
-            profile,
-            VideoCodec::H264,
-            EncodeBackendKind::Nvenc,
-            Some(test_stage()),
-        ) {
-            Ok(pair) => pair,
-            Err(e) => {
-                println!("NVENC 初始化失败 (驱动不支持或无硬件)，跳过: {e}");
-                return;
-            }
+        let Some((encoder, _blocks)) =
+            new_test_backend(profile, VideoCodec::H264, EncodeBackendKind::Nvenc)
+        else {
+            return;
         };
         assert_eq!(encoder.profile(), profile);
     }
@@ -678,17 +679,12 @@ mod tests {
             println!("无 CUDA 环境，跳过重配存活用例");
             return;
         }
-        let (mut encoder, blocks) = match VideoEncoder::new_backend(
+        let Some((mut encoder, blocks)) = new_test_backend(
             StreamingProfile::default(),
             VideoCodec::H264,
             EncodeBackendKind::Nvenc,
-            Some(test_stage()),
-        ) {
-            Ok(pair) => pair,
-            Err(e) => {
-                println!("NVENC 初始化失败，跳过: {e}");
-                return;
-            }
+        ) else {
+            return;
         };
         let pool = pool_with(blocks);
 
@@ -718,18 +714,12 @@ mod tests {
         crate::encode::software::init_api_for_tests();
         let profile = StreamingProfile::new(1280, 720, 60, 4_000_000);
 
-        match VideoEncoder::new_backend(
-            profile,
-            VideoCodec::H264,
-            EncodeBackendKind::VulkanVideo,
-            Some(test_stage()),
-        ) {
-            Ok((_hw, blocks)) => {
-                assert_eq!(blocks.len(), POOL_DEPTH, "硬编必须交回一整批块");
-                let pool = pool_with(blocks);
-                assert!(pool.acquire().is_some(), "装进池后必须能取到块");
-            }
-            Err(e) => println!("Vulkan Video 不可用，跳过: {e}"),
+        if let Some((_hw, blocks)) =
+            new_test_backend(profile, VideoCodec::H264, EncodeBackendKind::VulkanVideo)
+        {
+            assert_eq!(blocks.len(), POOL_DEPTH, "硬编必须交回一整批块");
+            let pool = pool_with(blocks);
+            assert!(pool.acquire().is_some(), "装进池后必须能取到块");
         }
 
         let (_soft, heap) =
@@ -747,17 +737,12 @@ mod tests {
     #[ignore = "requires GPU"]
     fn test_geometry_change_moves_old_blocks_to_stale() {
         use crate::encode::VideoCodec::H264;
-        let (mut encoder, blocks) = match VideoEncoder::new_backend(
+        let Some((mut encoder, blocks)) = new_test_backend(
             StreamingProfile::new(1920, 1080, 60, 12_400_000),
             H264,
             EncodeBackendKind::VulkanVideo,
-            Some(test_stage()),
-        ) {
-            Ok(pair) => pair,
-            Err(e) => {
-                println!("Vulkan Video 不可用，跳过: {e}");
-                return;
-            }
+        ) else {
+            return;
         };
         let pool = pool_with(blocks);
         // 旧域在途帧：还回时域已变，只能进 stale
@@ -784,17 +769,10 @@ mod tests {
         for encoder_type in [EncodeBackendKind::Nvenc, EncodeBackendKind::VulkanVideo] {
             let (w, h) = (1280usize, 720usize);
             let profile = StreamingProfile::new(w, h, 60, 4_000_000);
-            let (mut encoder, blocks) = match VideoEncoder::new_backend(
-                profile,
-                VideoCodec::H264,
-                encoder_type,
-                Some(test_stage()),
-            ) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    println!("{encoder_type:?} 初始化失败，跳过: {e}");
-                    continue;
-                }
+            let Some((mut encoder, blocks)) =
+                new_test_backend(profile, VideoCodec::H264, encoder_type)
+            else {
+                continue;
             };
             let pool = pool_with(blocks);
             assert_eq!(encoder.backend_kind(), encoder_type, "请求即所得");
@@ -827,17 +805,10 @@ mod tests {
         }
         let (w, h) = (1280, 720);
         let profile = StreamingProfile::new(w, h, 60, 4_000_000);
-        let (mut encoder, blocks) = match VideoEncoder::new_backend(
-            profile,
-            VideoCodec::H264,
-            EncodeBackendKind::Nvenc,
-            Some(test_stage()),
-        ) {
-            Ok(pair) => pair,
-            Err(e) => {
-                println!("NVENC 初始化失败 (驱动不支持或无硬件)，跳过: {e}");
-                return;
-            }
+        let Some((mut encoder, blocks)) =
+            new_test_backend(profile, VideoCodec::H264, EncodeBackendKind::Nvenc)
+        else {
+            return;
         };
         let pool = pool_with(blocks);
 
@@ -860,17 +831,10 @@ mod tests {
     fn test_vulkan_video_encodes_heap_frame() {
         let (w, h) = (1280, 720);
         let profile = StreamingProfile::new(w, h, 60, 4_000_000);
-        let (mut encoder, blocks) = match VideoEncoder::new_backend(
-            profile,
-            VideoCodec::H264,
-            EncodeBackendKind::VulkanVideo,
-            Some(test_stage()),
-        ) {
-            Ok(pair) => pair,
-            Err(e) => {
-                println!("Vulkan Video 初始化失败 (驱动不支持或无硬件)，跳过: {e}");
-                return;
-            }
+        let Some((mut encoder, blocks)) =
+            new_test_backend(profile, VideoCodec::H264, EncodeBackendKind::VulkanVideo)
+        else {
+            return;
         };
         let _device_pool = pool_with(blocks);
 
@@ -891,17 +855,10 @@ mod tests {
     fn test_vulkan_video_encodes_pool_frame() {
         let (w, h) = (1280, 720);
         let profile = StreamingProfile::new(w, h, 60, 4_000_000);
-        let (mut encoder, blocks) = match VideoEncoder::new_backend(
-            profile,
-            VideoCodec::H264,
-            EncodeBackendKind::VulkanVideo,
-            Some(test_stage()),
-        ) {
-            Ok(pair) => pair,
-            Err(e) => {
-                println!("Vulkan Video 初始化失败 (驱动不支持或无硬件)，跳过: {e}");
-                return;
-            }
+        let Some((mut encoder, blocks)) =
+            new_test_backend(profile, VideoCodec::H264, EncodeBackendKind::VulkanVideo)
+        else {
+            return;
         };
         let pool = pool_with(blocks);
         assert_eq!(pool.len(), POOL_DEPTH, "装批后池深度必须等于批大小");
@@ -929,18 +886,10 @@ mod tests {
     #[ignore = "requires GPU"]
     fn test_vulkan_video_vram_slot_not_found_returns_err() {
         let profile = StreamingProfile::new(1280, 720, 60, 4_000_000);
-        let stage = test_stage();
-        let (mut encoder, _blocks) = match VideoEncoder::new_backend(
-            profile,
-            VideoCodec::H264,
-            EncodeBackendKind::VulkanVideo,
-            Some(stage),
-        ) {
-            Ok(pair) => pair,
-            Err(e) => {
-                println!("Vulkan Video 初始化失败 (驱动不支持或无硬件)，跳过: {e}");
-                return;
-            }
+        let Some((mut encoder, _blocks)) =
+            new_test_backend(profile, VideoCodec::H264, EncodeBackendKind::VulkanVideo)
+        else {
+            return;
         };
 
         // 槽位 7 在绑定里合法，但后端槽位表未导入它

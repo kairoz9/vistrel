@@ -16,8 +16,7 @@ import org.junit.jupiter.api.Test;
 public class VistrelServiceBrowserActionTest {
     private FakeSessionServer fakeServer;
 
-    @BeforeEach
-    void startService() {
+    static FakeSessionServer startFakeService() {
         FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
         VistrelService.start(
                 () -> new VistrelConfig(30808, "testPassword123", 128, false, true),
@@ -25,12 +24,21 @@ public class VistrelServiceBrowserActionTest {
                 new FakeSessionServer.FakeEncoderChannel(),
                 new FakeSessionServer.FakeEncoderChannel()
         );
-        fakeServer = factory.latest();
+        return factory.latest();
+    }
+
+    static void stopFakeService() {
+        VistrelService.stop();
+    }
+
+    @BeforeEach
+    void startService() {
+        fakeServer = startFakeService();
     }
 
     @AfterEach
     void stopService() {
-        VistrelService.stop();
+        stopFakeService();
     }
 
     @Test

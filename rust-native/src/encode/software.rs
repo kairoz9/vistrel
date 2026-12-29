@@ -707,40 +707,23 @@ mod tests {
             eprintln!("跳过：openh264 测试库不可用");
             return;
         }
-        let p1080 = StreamingProfile::new(1920, 1080, 60, 12_400_000);
-        let mut enc1080 = SoftwareBackend::new(p1080, crate::encode::VideoCodec::H264)
-            .expect("Should create 1080p encoder");
-        assert_eq!(enc1080.height(), 1080);
-        let dummy1080 = vec![128u8; p1080.width() * p1080.height() * 3 / 2];
-        let (nalu1080, is_keyframe1080) = enc1080
-            .encode_nv12(&dummy1080)
-            .expect("Should encode 1080p frame");
-        assert!(!nalu1080.is_empty(), "Encoded NALU should not be empty");
-        assert!(is_keyframe1080, "OpenH264 首帧必须是 IDR 关键帧");
-
-        let p900 = StreamingProfile::new(1600, 900, 60, 9_600_000);
-        let mut enc900 = SoftwareBackend::new(p900, crate::encode::VideoCodec::H264)
-            .expect("Should create 900p encoder");
-        assert_eq!(enc900.width(), 1600);
-        assert_eq!(enc900.height(), 900);
-        let dummy900 = vec![128u8; p900.width() * p900.height() * 3 / 2];
-        let (nalu900, is_keyframe900) = enc900
-            .encode_nv12(&dummy900)
-            .expect("Should encode 900p frame");
-        assert!(!nalu900.is_empty(), "Encoded NALU should not be empty");
-        assert!(is_keyframe900, "OpenH264 首帧必须是 IDR 关键帧");
-
-        let p720 = StreamingProfile::new(1280, 720, 60, 7_000_000);
-        let mut enc720 = SoftwareBackend::new(p720, crate::encode::VideoCodec::H264)
-            .expect("Should create 720p encoder");
-        assert_eq!(enc720.width(), 1280);
-        assert_eq!(enc720.height(), 720);
-        let dummy720 = vec![128u8; 1280 * 720 * 3 / 2];
-        let (nalu720, is_keyframe720) = enc720
-            .encode_nv12(&dummy720)
-            .expect("Should encode 720p frame");
-        assert!(!nalu720.is_empty(), "Encoded NALU should not be empty");
-        assert!(is_keyframe720, "OpenH264 首帧必须是 IDR 关键帧");
+        for (label, w, h, bitrate) in [
+            ("1080p", 1920, 1080, 12_400_000),
+            ("900p", 1600, 900, 9_600_000),
+            ("720p", 1280, 720, 7_000_000),
+        ] {
+            let profile = StreamingProfile::new(w, h, 60, bitrate);
+            let mut enc = SoftwareBackend::new(profile, crate::encode::VideoCodec::H264)
+                .expect(&format!("Should create {label} encoder"));
+            assert_eq!(enc.width(), w);
+            assert_eq!(enc.height(), h);
+            let dummy = vec![128u8; w * h * 3 / 2];
+            let (nalu, is_keyframe) = enc
+                .encode_nv12(&dummy)
+                .expect(&format!("Should encode {label} frame"));
+            assert!(!nalu.is_empty(), "Encoded NALU should not be empty");
+            assert!(is_keyframe, "OpenH264 首帧必须是 IDR 关键帧");
+        }
     }
 
     /// 多 slice 是软编真并行的前提：openh264 在单 slice 下把 `iMultipleThreadIdc`

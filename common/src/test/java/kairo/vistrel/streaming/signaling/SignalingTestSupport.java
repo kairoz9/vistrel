@@ -36,6 +36,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * 嵌入式 HTTP/WS 与信令测试共享脚手架：测试宿主、握手与 HTTP 请求构造、假委托与断言辅助
@@ -49,29 +51,7 @@ public abstract class SignalingTestSupport {
      * 手搓带掩码的客户端 text 帧（对撞 oracle，协议知识不与被测代码共享）
      */
     protected static byte[] maskedTextFrame(String payload) {
-        byte[] payloadBytes = payload.getBytes(StandardCharsets.UTF_8);
-        ByteArrayOutputStream frame = new ByteArrayOutputStream();
-        frame.write(0x81);
-        if (payloadBytes.length <= 125) {
-            frame.write(0x80 | payloadBytes.length);
-        } else if (payloadBytes.length <= 65535) {
-            frame.write(0x80 | 126);
-            frame.write((payloadBytes.length >> 8) & 0xFF);
-            frame.write(payloadBytes.length & 0xFF);
-        } else {
-            frame.write(0x80 | 127);
-            for (int i = 7; i >= 0; i--) {
-                frame.write((payloadBytes.length >> (8 * i)) & 0xFF);
-            }
-        }
-        frame.write(MASK[0]);
-        frame.write(MASK[1]);
-        frame.write(MASK[2]);
-        frame.write(MASK[3]);
-        for (int i = 0; i < payloadBytes.length; i++) {
-            frame.write(payloadBytes[i] ^ MASK[i % 4]);
-        }
-        return frame.toByteArray();
+        return maskedFrame(0x1, payload.getBytes(StandardCharsets.UTF_8));
     }
 
     /**
@@ -86,7 +66,7 @@ public abstract class SignalingTestSupport {
         final AtomicReference<String> offerBackend = new AtomicReference<>(null);
         final List<int[]> offerTargets = new CopyOnWriteArrayList<>();
         final CountDownLatch offerLatch = new CountDownLatch(1);
-        final java.util.concurrent.atomic.AtomicInteger closeCount = new java.util.concurrent.atomic.AtomicInteger();
+        final AtomicInteger closeCount = new AtomicInteger();
         /**
          * 置位后下一次 onOffer 返回 null（协商失败但认证已通过）
          */
@@ -156,12 +136,12 @@ public abstract class SignalingTestSupport {
     public static final class TestServer {
         private final SignalingServer signaling;
         private final EmbeddedHttpServer http;
-        private final java.util.function.Supplier<ChannelHandler[]> handlerFactory;
+        private final Supplier<ChannelHandler[]> handlerFactory;
 
         public TestServer(
                 SignalingDelegate delegate,
                 ProfileCoordinator worker,
-                java.util.function.Consumer<String> textInput,
+                Consumer<String> textInput,
                 List<SignalingServer.SignalingSessionListener> listeners,
                 HttpRouteTable routeTable
         ) {
@@ -207,14 +187,14 @@ public abstract class SignalingTestSupport {
         return newTestServer(delegate, new ProfileCoordinator(null), text -> {});
     }
 
-    protected TestServer newTestServer(SignalingDelegate delegate, java.util.function.Consumer<String> textInput) {
+    protected TestServer newTestServer(SignalingDelegate delegate, Consumer<String> textInput) {
         return newTestServer(delegate, new ProfileCoordinator(null), textInput);
     }
 
     protected TestServer newTestServer(
             SignalingDelegate delegate,
             ProfileCoordinator worker,
-            java.util.function.Consumer<String> textInput
+            Consumer<String> textInput
     ) {
         return new TestServer(
                 delegate,
@@ -245,6 +225,21 @@ public abstract class SignalingTestSupport {
         }
     }
 
+    protected static String wsHandshake(String host, String origin, String token) {
+        return "GET /ws HTTP/1.1\r\n"
+                + "Host: "
+                + host
+                + "\r\n"
+                + (origin == null ? "" : "Origin: " + origin + "\r\n")
+                + "Upgrade: websocket\r\n"
+                + "Connection: Upgrade\r\n"
+                + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                + "Sec-WebSocket-Version: 13\r\n"
+                + "Sec-WebSocket-Protocol: vistrel, "
+                + token
+                + "\r\n\r\n";
+    }
+
     /**
      * 经 EmbeddedChannel 完成 WebSocket 升级握手，返回已就绪的通道
      */
@@ -254,15 +249,7 @@ public abstract class SignalingTestSupport {
 
     protected static EmbeddedChannel openWebSocket(TestServer server, String token) {
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
-        String handshake = "GET /ws HTTP/1.1\r\n"
-                + "Host: embedded\r\n"
-                + "Upgrade: websocket\r\n"
-                + "Connection: Upgrade\r\n"
-                + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                + "Sec-WebSocket-Version: 13\r\n"
-                + "Sec-WebSocket-Protocol: vistrel, "
-                + token
-                + "\r\n\r\n";
+        String handshake = wsHandshake("embedded", null, token);
         ch.writeInbound(Unpooled.wrappedBuffer(handshake.getBytes(StandardCharsets.ISO_8859_1)));
         ByteBuf resp = ch.readOutbound();
         Assertions.assertNotNull(resp, "握手必须产生 101 响应");
@@ -289,18 +276,7 @@ public abstract class SignalingTestSupport {
      */
     protected String handshakeWith(TestServer server, String hostHeader, String originHeader) {
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
-        String handshake = "GET /ws HTTP/1.1\r\n"
-                + "Host: "
-                + hostHeader
-                + "\r\n"
-                + (originHeader == null ? "" : "Origin: " + originHeader + "\r\n")
-                + "Upgrade: websocket\r\n"
-                + "Connection: Upgrade\r\n"
-                + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                + "Sec-WebSocket-Version: 13\r\n"
-                + "Sec-WebSocket-Protocol: vistrel, "
-                + auth.issueToken()
-                + "\r\n\r\n";
+        String handshake = wsHandshake(hostHeader, originHeader, auth.issueToken());
         ch.writeInbound(Unpooled.wrappedBuffer(handshake.getBytes(StandardCharsets.ISO_8859_1)));
         ByteBuf resp = ch.readOutbound();
         Assertions.assertNotNull(resp, "握手必须产生响应");
@@ -332,16 +308,7 @@ public abstract class SignalingTestSupport {
      * 以普通 GET 访问指定路径，返回完整响应文本
      */
     protected static String httpGet(TestServer server, String uri) {
-        EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
-        ch.writeInbound(Unpooled.wrappedBuffer(("GET " + uri + " HTTP/1.1\r\nHost: embedded\r\n\r\n")
-            .getBytes(StandardCharsets.ISO_8859_1)
-        ));
-        ByteBuf resp = awaitResponse(ch);
-        Assertions.assertNotNull(resp, "GET 必须产生响应");
-        String response = resp.toString(StandardCharsets.ISO_8859_1);
-        resp.release();
-        ch.finishAndReleaseAll();
-        return response;
+        return httpRaw(server, "GET " + uri + " HTTP/1.1\r\nHost: embedded\r\n\r\n");
     }
 
     /**
@@ -528,16 +495,7 @@ public abstract class SignalingTestSupport {
      * 发送任意方法请求并读取完整响应文本（无文件体请求）
      */
     protected static String httpRequest(TestServer server, String method, String uri) {
-        EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
-        ch.writeInbound(Unpooled.wrappedBuffer((method + " " + uri + " HTTP/1.1\r\nHost: embedded\r\n\r\n")
-            .getBytes(StandardCharsets.ISO_8859_1)
-        ));
-        ByteBuf resp = awaitResponse(ch);
-        Assertions.assertNotNull(resp, "请求必须产生响应");
-        String response = resp.toString(StandardCharsets.ISO_8859_1);
-        resp.release();
-        ch.finishAndReleaseAll();
-        return response;
+        return httpRaw(server, method + " " + uri + " HTTP/1.1\r\nHost: embedded\r\n\r\n");
     }
 
     protected static String httpGetWithToken(TestServer server, String token) {
@@ -588,6 +546,19 @@ public abstract class SignalingTestSupport {
         String response = resp.toString(StandardCharsets.ISO_8859_1);
         resp.release();
         return response;
+    }
+
+    /**
+     * 独立 MASK oracle：用固定 MASK 密钥掩码 payload，不与生产编码器共享协议实现
+     */
+    protected static byte[] maskedFrame(int opcode, byte[] payload) {
+        byte[] header = maskedFrame(opcode, payload.length);
+        byte[] frame = new byte[header.length + payload.length];
+        System.arraycopy(header, 0, frame, 0, header.length);
+        for (int i = 0; i < payload.length; i++) {
+            frame[header.length + i] = (byte) (payload[i] ^ MASK[i % 4]);
+        }
+        return frame;
     }
 
     /**

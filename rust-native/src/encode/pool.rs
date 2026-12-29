@@ -509,14 +509,14 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::pool_with;
     use super::*;
     use crate::encode::{StreamingProfile, host_nv12_len};
 
     /// 归还后必须能再取到：池深固定，取空即 None
     #[test]
     fn test_acquire_and_recycle_round_trip() {
-        let pool = FramePool::new();
-        pool.attach(heap_blocks());
+        let pool = pool_with(heap_blocks());
 
         let mut held = Vec::new();
         for _ in 0..POOL_DEPTH {
@@ -531,8 +531,7 @@ mod tests {
     /// 长度与采集几何不符时必须拒：短了读不到，长了会被按 display 行距重读而错位
     #[test]
     fn test_pad_in_place_rejects_length_mismatch() {
-        let pool = FramePool::new();
-        pool.attach(heap_blocks());
+        let pool = pool_with(heap_blocks());
         let display = (4usize, 4usize);
         let coded = (8usize, 8usize);
         let exact = nv12_len(display.0, display.1);
@@ -564,8 +563,7 @@ mod tests {
     /// 未声明采集几何的帧不得就地补齐（成品布局的帧应直接交给编码器）
     #[test]
     fn test_pad_in_place_requires_display() {
-        let pool = FramePool::new();
-        pool.attach(heap_blocks());
+        let pool = pool_with(heap_blocks());
         let mut frame = pool.acquire().expect("装批后池里必须有块");
         frame
             .write(&vec![0u8; nv12_len(4, 4)], None)
@@ -577,8 +575,7 @@ mod tests {
     /// 就地补齐：右侧复制行尾采样（UV 成对）、底部复制最后一行，整块恰为编码尺寸
     #[test]
     fn test_pad_in_place_layout_matches_coded_extent() {
-        let pool = FramePool::new();
-        pool.attach(heap_blocks());
+        let pool = pool_with(heap_blocks());
         let mut frame = pool.acquire().expect("装批后池里必须有块");
 
         // 采集 4x4 → 编码 8x8（两个方向都要补）
@@ -659,8 +656,7 @@ mod tests {
 
     #[test]
     fn test_write_and_slice() {
-        let pool = FramePool::new();
-        pool.attach(heap_blocks());
+        let pool = pool_with(heap_blocks());
         let mut frame = pool.acquire().unwrap();
         let src = vec![7u8; 4096];
         frame.write(&src, None).expect("容量内写入必须成功");
@@ -674,8 +670,7 @@ mod tests {
     /// 同批换块（如重新分配相同家族的一批）：池仍满，不产生 stale
     #[test]
     fn test_attach_replaces_batch_and_keeps_pool_full() {
-        let pool = FramePool::new();
-        pool.attach(heap_blocks());
+        let pool = pool_with(heap_blocks());
         let inflight = pool.acquire().unwrap();
         drop(inflight);
         assert_eq!(pool.len(), POOL_DEPTH);
@@ -692,8 +687,7 @@ mod tests {
     /// 批次凭证在旧块全部离开池与在途帧后才结清
     #[test]
     fn test_batch_lease_settles_after_old_handles_gone() {
-        let pool = FramePool::new();
-        pool.attach(heap_blocks());
+        let pool = pool_with(heap_blocks());
         let lease = pool.current_lease().expect("装批后必须有当前批凭证");
         assert!(Arc::strong_count(&lease) > 1, "池内仍有旧批块");
 
@@ -713,8 +707,7 @@ mod tests {
     /// 空批是「沿用当前批」，绝不能换批或把当前批清掉
     #[test]
     fn test_attach_empty_keeps_current_batch() {
-        let pool = FramePool::new();
-        pool.attach(heap_blocks());
+        let pool = pool_with(heap_blocks());
         let before = pool.current_lease().expect("装批后必须有当前批凭证");
         pool.attach(Vec::new());
         assert!(

@@ -846,23 +846,34 @@ mod tests {
         serde_json::to_string(&make_test_offer()).expect("测试 SDP 必可序列化")
     }
 
+    /// 固定测试 offer 与默认 bpp 的协商入口，只暴露各用例真正变化的参数
+    async fn negotiate(
+        engine: Option<Arc<StreamingEngine>>,
+        is_running: bool,
+        (width, height, fps): (i32, i32, i32),
+        codec: Option<&str>,
+        backend: Option<&str>,
+    ) -> Reply {
+        handle_negotiate_offer(
+            engine,
+            is_running,
+            &offer_wire_json(),
+            width,
+            height,
+            fps,
+            1.0,
+            codec,
+            backend,
+        )
+        .await
+    }
+
     /// 0×0 是暂停信号，协商缝不得把它「修正」成最小档位：0 与负数都必须被显式拒绝
     #[tokio::test]
     async fn test_negotiate_rejects_zero_geometry_as_pause_signal() {
         let (engine, _rx) = make_test_engine(false);
         for geometry in [(0, 0, 0), (-1, -1, -1)] {
-            let reply = handle_negotiate_offer(
-                Some(Arc::clone(&engine)),
-                true,
-                &offer_wire_json(),
-                geometry.0,
-                geometry.1,
-                geometry.2,
-                1.0,
-                None,
-                None,
-            )
-            .await;
+            let reply = negotiate(Some(Arc::clone(&engine)), true, geometry, None, None).await;
             assert!(
                 reply.message().contains("内容档位为 0"),
                 "几何 {geometry:?} 必须被拒绝而非修正成 1×1@1"
@@ -875,18 +886,7 @@ mod tests {
     #[tokio::test]
     async fn test_negotiate_refuses_while_shutting_down() {
         let (engine, _rx) = make_test_engine(false);
-        let reply = handle_negotiate_offer(
-            Some(engine),
-            false,
-            &offer_wire_json(),
-            1920,
-            1080,
-            60,
-            1.0,
-            None,
-            None,
-        )
-        .await;
+        let reply = negotiate(Some(engine), false, (1920, 1080, 60), None, None).await;
         assert!(reply.message().contains("引擎"));
         assert!(reply.retryable(), "引擎重启后同一 offer 可重试");
     }
@@ -894,18 +894,7 @@ mod tests {
     /// 引擎未启动 = 结构化拒绝，不是 panic
     #[tokio::test]
     async fn test_negotiate_without_engine_returns_typed_error() {
-        let reply = handle_negotiate_offer(
-            None,
-            true,
-            &offer_wire_json(),
-            1920,
-            1080,
-            60,
-            1.0,
-            None,
-            None,
-        )
-        .await;
+        let reply = negotiate(None, true, (1920, 1080, 60), None, None).await;
         assert!(reply.message().contains("未启动"));
         assert!(reply.retryable(), "引擎启动后同一 offer 可重试");
     }
@@ -923,14 +912,10 @@ mod tests {
     async fn test_negotiate_then_apply_roundtrip_pin_line_contract() {
         let (engine, _rx) = make_test_engine(false);
 
-        let reply = handle_negotiate_offer(
+        let reply = negotiate(
             Some(Arc::clone(&engine)),
             true,
-            &offer_wire_json(),
-            1920,
-            1080,
-            60,
-            1.0,
+            (1920, 1080, 60),
             Some("H264"),
             None,
         )
@@ -998,14 +983,10 @@ mod tests {
         let (engine, _rx) = make_test_engine(false);
 
         // 词表外的令牌：契约漂移，拒绝
-        let reply = handle_negotiate_offer(
+        let reply = negotiate(
             Some(Arc::clone(&engine)),
             true,
-            &offer_wire_json(),
-            1920,
-            1080,
-            60,
-            1.0,
+            (1920, 1080, 60),
             Some("wmv"),
             None,
         )
@@ -1014,14 +995,10 @@ mod tests {
         assert!(!reply.retryable(), "同一偏好重试不会成功");
 
         // 可识别但不可行：单测无探测快照（等价离线软编机），指定硬编必须拒绝
-        let reply = handle_negotiate_offer(
+        let reply = negotiate(
             Some(Arc::clone(&engine)),
             true,
-            &offer_wire_json(),
-            1920,
-            1080,
-            60,
-            1.0,
+            (1920, 1080, 60),
             None,
             Some("Vulkan_Video"),
         )
@@ -1030,14 +1007,10 @@ mod tests {
         assert!(!reply.retryable(), "同一偏好重试不会成功");
 
         // 可识别但不可行：软编机指定 AV1——「没有 AV1 的机器上远程玩家指定 AV1 就返回错误」
-        let reply = handle_negotiate_offer(
+        let reply = negotiate(
             Some(Arc::clone(&engine)),
             true,
-            &offer_wire_json(),
-            1920,
-            1080,
-            60,
-            1.0,
+            (1920, 1080, 60),
             Some("AV1"),
             None,
         )
@@ -1046,14 +1019,10 @@ mod tests {
         assert!(!reply.retryable(), "同一偏好重试不会成功");
 
         // 指定软编在能力清单内（软件编码恒可选）：照常协商成功，回执如实携带软编身份
-        let reply = handle_negotiate_offer(
+        let reply = negotiate(
             Some(Arc::clone(&engine)),
             true,
-            &offer_wire_json(),
-            1920,
-            1080,
-            60,
-            1.0,
+            (1920, 1080, 60),
             None,
             Some("software"),
         )

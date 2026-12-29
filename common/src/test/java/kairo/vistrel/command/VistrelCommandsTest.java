@@ -33,6 +33,15 @@ class VistrelCommandsTest {
         Bootstrap.bootStrap();
     }*/
     //? }
+    private static void startService(FakeSessionServer.Factory factory, FakeSessionServer.FakeEncoderChannel channel) {
+        VistrelService.stop();
+        VistrelService.start(() -> new VistrelConfig(30808, "old123", 128, false, true), factory, channel, channel);
+    }
+
+    private static void startService() {
+        startService(new FakeSessionServer.Factory(), new FakeSessionServer.FakeEncoderChannel());
+    }
+
     @Test
     void testBlankPasswordRejected() {
         Assertions.assertNotNull(VistrelCommands.validatePassword(null), "null 必须拒绝");
@@ -60,14 +69,8 @@ class VistrelCommandsTest {
     @Test
     void testApplyPasswordChangeUpdatesConfig() {
         String original = VistrelConfig.current().password();
-        VistrelService.stop();
         FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
-        VistrelService.start(
-                () -> new VistrelConfig(30808, "old123", 128, false, true),
-                factory,
-                new FakeSessionServer.FakeEncoderChannel(),
-                new FakeSessionServer.FakeEncoderChannel()
-        );
+        startService(factory, new FakeSessionServer.FakeEncoderChannel());
         try {
             String message = VistrelCommands.applyPasswordChange(" new456 ");
             Assertions.assertTrue(message.contains("new456"), "反馈须携带新密码");
@@ -109,13 +112,7 @@ class VistrelCommandsTest {
      */
     @Test
     void testAccessUrlServedFromStartupCache() {
-        VistrelService.stop();
-        VistrelService.start(
-                () -> new VistrelConfig(30808, "old123", 128, false, true),
-                new FakeSessionServer.Factory(),
-                new FakeSessionServer.FakeEncoderChannel(),
-                new FakeSessionServer.FakeEncoderChannel()
-        );
+        startService();
         int originalPort = VistrelConfig.current().port();
         try {
             Assertions.assertEquals(
@@ -141,13 +138,7 @@ class VistrelCommandsTest {
      */
     @Test
     void testStatusMessageLayoutHidesPasswordAndOffersActions() {
-        VistrelService.stop();
-        VistrelService.start(
-                () -> new VistrelConfig(30808, "old123", 128, false, true),
-                new FakeSessionServer.Factory(),
-                new FakeSessionServer.FakeEncoderChannel(),
-                new FakeSessionServer.FakeEncoderChannel()
-        );
+        startService();
         try {
             String running = VistrelCommands.statusMessage().getString();
             Assertions.assertTrue(running.contains("▍") && running.contains("运行中"), running);
@@ -181,12 +172,11 @@ class VistrelCommandsTest {
      */
     @Test
     void testStatusReportsBuiltBackendNotProbeWinner() {
-        VistrelService.stop();
         FakeSessionServer.FakeEncoderChannel channel = new FakeSessionServer.FakeEncoderChannel();
         // 能力判定仍认为本机可硬编（显存直通门控据此放行）
         channel.vramDirectSupported = true;
         FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
-        VistrelService.start(() -> new VistrelConfig(30808, "old123", 128, false, true), factory, channel, channel);
+        startService(factory, channel);
         FakeSessionServer server = factory.latest();
         try {
             server.simulateClientConnected(1280, 720, 60, "software");
@@ -205,15 +195,9 @@ class VistrelCommandsTest {
      */
     @Test
     void testStatusShowsNoBackendWithoutSession() {
-        VistrelService.stop();
         FakeSessionServer.FakeEncoderChannel channel = new FakeSessionServer.FakeEncoderChannel();
         channel.vramDirectSupported = true;
-        VistrelService.start(
-                () -> new VistrelConfig(30808, "old123", 128, false, true),
-                new FakeSessionServer.Factory(),
-                channel,
-                channel
-        );
+        startService(new FakeSessionServer.Factory(), channel);
         try {
             String status = VistrelCommands.statusMessage().getString();
             Assertions.assertTrue(status.contains("无活跃会话"), status);
@@ -229,14 +213,13 @@ class VistrelCommandsTest {
      */
     @Test
     void testStatusRendersBuiltHardwareBackendWithGpuName() {
-        VistrelService.stop();
         FakeSessionServer.FakeEncoderChannel channel = new FakeSessionServer.FakeEncoderChannel();
         channel.capsOverride = new EncoderCaps(
                 EncoderCaps.State.CAPABILITIES,
                 List.of(new EncoderCaps.Backend("vulkan_video", List.of("H264", "H265"), "AMD Radeon RX 7900 XTX"))
         );
         FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
-        VistrelService.start(() -> new VistrelConfig(30808, "old123", 128, false, true), factory, channel, channel);
+        startService(factory, channel);
         FakeSessionServer server = factory.latest();
         try {
             server.simulateClientConnected(1280, 720, 60, "vulkan_video");
@@ -254,13 +237,7 @@ class VistrelCommandsTest {
      */
     @Test
     void testPasswordRenderedWithObfuscation() {
-        VistrelService.stop();
-        VistrelService.start(
-                () -> new VistrelConfig(30808, "old123", 128, false, true),
-                new FakeSessionServer.Factory(),
-                new FakeSessionServer.FakeEncoderChannel(),
-                new FakeSessionServer.FakeEncoderChannel()
-        );
+        startService();
         try {
             AtomicBoolean obfuscated = new AtomicBoolean(false);
             StringDecomposer.iterateFormatted(VistrelCommands.statusMessage(), Style.EMPTY, (index, style, codePoint) -> {

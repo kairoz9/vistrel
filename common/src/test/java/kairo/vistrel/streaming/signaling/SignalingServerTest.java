@@ -2,7 +2,6 @@ package kairo.vistrel.streaming.signaling;
 
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.SessionServer;
-import kairo.vistrel.streaming.http.endpoints.AuthHttpEndpoint;
 import kairo.vistrel.streaming.http.endpoints.HttpEndpoints;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
@@ -69,16 +68,17 @@ class SignalingServerTest extends SignalingTestSupport {
      */
     @Test
     void testTierChangePushesDisplayGeometry() throws Exception {
-        java.util.concurrent.CountDownLatch askLatch = new java.util.concurrent.CountDownLatch(1);
-        ProfileCoordinator worker = newWorker(new ProfileCoordinator.ContentSnapshot(3840, 2160, 60, false, 0), new RecordingWorkerListener(), (
-                                                                                                                                                       width,
-                                                                                                                                                       height,
-                                                                                                                                                       fps,
-                                                                                                                                                       bpp
-                                                                                                                                               ) -> {
+        CountDownLatch askLatch = new CountDownLatch(1);
+        ProfileCoordinator.Applier applier =
+                (width, height, fps, bpp) -> {
             askLatch.countDown();
             return "{\"width\":1280,\"height\":720,\"fps\":60,\"bpp\":0.1,\"bitrate\":2000000}";
-        });
+        };
+        ProfileCoordinator worker = newWorker(
+                new ProfileCoordinator.ContentSnapshot(3840, 2160, 60, false, 0),
+                new RecordingWorkerListener(),
+                applier
+        );
         worker.start();
         TestServer server = newTestServer(new RecordingDelegate(), worker, text -> {});
         setPassword("pass123");
@@ -119,17 +119,7 @@ class SignalingServerTest extends SignalingTestSupport {
             java.io.OutputStream out = socket.getOutputStream();
             java.io.InputStream in = socket.getInputStream();
             // 1. WebSocket 升级握手
-            String handshake = "GET /ws HTTP/1.1\r\n"
-                    + "Host: 127.0.0.1:"
-                    + port
-                    + "\r\n"
-                    + "Upgrade: websocket\r\n"
-                    + "Connection: Upgrade\r\n"
-                    + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                    + "Sec-WebSocket-Version: 13\r\n"
-                    + "Sec-WebSocket-Protocol: vistrel, "
-                    + auth.issueToken()
-                    + "\r\n\r\n";
+            String handshake = wsHandshake("127.0.0.1:" + port, null, auth.issueToken());
             out.write(handshake.getBytes(StandardCharsets.ISO_8859_1));
             out.flush();
 
@@ -282,7 +272,7 @@ class SignalingServerTest extends SignalingTestSupport {
     @Test
     void testSettingsBppForwardsWithoutInlineReply() throws Exception {
         RecordingDelegate rec = new RecordingDelegate();
-        java.util.concurrent.CountDownLatch askLatch = new java.util.concurrent.CountDownLatch(1);
+        CountDownLatch askLatch = new CountDownLatch(1);
         AtomicReference<String> seenRequest = new AtomicReference<>();
         ProfileCoordinator worker = newWorker(null, new RecordingWorkerListener(), (w, h, f, b) -> {
             seenRequest.set(w + "x" + h + "@" + f + " bpp=" + b);
@@ -404,19 +394,14 @@ class SignalingServerTest extends SignalingTestSupport {
      */
     @Test
     void testSessionTokenIssuedOnAuthAndRevokedOnPreemptAndClose() {
-        AuthHttpEndpoint auth = new AuthHttpEndpoint(() -> "");
-        TestServer server = newRouteServer(
-                List.of(HttpRoute
-                    .get("/api/token", request -> new HttpResponse.Bytes(
-                            HttpResponseStatus.OK,
-                            "text/plain; charset=utf-8",
-                            "valid".getBytes(StandardCharsets.UTF_8)
-                    ))
-                    .with(new HttpEndpoints.AuthMiddleware())
-                ),
-                auth,
-                List.of()
-        );
+        TestServer server = newRouteServer(List.of(HttpRoute
+            .get("/api/token", request -> new HttpResponse.Bytes(
+                    HttpResponseStatus.OK,
+                    "text/plain; charset=utf-8",
+                    "valid".getBytes(StandardCharsets.UTF_8)
+            ))
+            .with(new HttpEndpoints.AuthMiddleware())
+        ));
         setPassword("pass123");
 
         String firstToken = auth.issueToken();

@@ -26,6 +26,15 @@ class AuthThrottleTest {
         throttle.onFailure(ip);
     }
 
+    private AuthHttpEndpoint.AuthThrottle.Attempt[] fillPendingSlots(String ipPrefix) {
+        AuthHttpEndpoint.AuthThrottle.Attempt[] attempts =
+                new AuthHttpEndpoint.AuthThrottle.Attempt[AuthHttpEndpoint.AuthThrottle.MAX_PENDING];
+        for (int i = 0; i < attempts.length; i++) {
+            attempts[i] = begin(ipPrefix + i + ".1");
+        }
+        return attempts;
+    }
+
     @Test
     void testConsecutiveFailuresBanSameIp() {
         String ip = "10.0.0.5";
@@ -54,11 +63,7 @@ class AuthThrottleTest {
 
     @Test
     void testPendingSlotCapRejectsExtraUnauthenticatedConnections() {
-        AuthHttpEndpoint.AuthThrottle.Attempt[] attempts =
-                new AuthHttpEndpoint.AuthThrottle.Attempt[AuthHttpEndpoint.AuthThrottle.MAX_PENDING];
-        for (int i = 0; i < attempts.length; i++) {
-            attempts[i] = begin("10.0." + i + ".1");
-        }
+        AuthHttpEndpoint.AuthThrottle.Attempt[] attempts = fillPendingSlots("10.0.");
         Assertions.assertNull(throttle.tryBegin("10.1.0.9"), "未认证并发槽位满时必须拒绝");
         attempts[0].close();
         Assertions.assertNotNull(throttle.tryBegin("10.1.0.9"), "释放槽位后应重新允许");
@@ -66,11 +71,7 @@ class AuthThrottleTest {
 
     @Test
     void testDoubleCloseDoesNotFreeAnotherSlot() {
-        AuthHttpEndpoint.AuthThrottle.Attempt[] attempts =
-                new AuthHttpEndpoint.AuthThrottle.Attempt[AuthHttpEndpoint.AuthThrottle.MAX_PENDING];
-        for (int i = 0; i < attempts.length; i++) {
-            attempts[i] = begin("10.2." + i + ".1");
-        }
+        AuthHttpEndpoint.AuthThrottle.Attempt[] attempts = fillPendingSlots("10.2.");
         AuthHttpEndpoint.AuthThrottle.Attempt first = attempts[0];
         first.close();
         // 幂等：不得再扣一格

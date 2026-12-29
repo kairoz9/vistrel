@@ -244,8 +244,7 @@ impl Drop for SessionGuard {
 mod tests {
     use super::*;
     use crate::encode::VideoCodec;
-    use crate::encode::hardware::vulkan::codec::caps;
-    use crate::encode::hardware::vulkan::context::VulkanInstance;
+    use crate::encode::hardware::vulkan::test_support;
 
     /// 按 1080p 建 H.264 会话并绑定内存
     ///
@@ -253,31 +252,13 @@ mod tests {
     #[test]
     #[ignore = "requires GPU"]
     fn test_vulkan_video_h264_session() {
-        let Ok(ctx) = VulkanInstance::new("Vistrel-S1b") else {
-            println!("Vulkan 不可用，跳过");
+        let Some((_ctx, caps, device)) =
+            test_support::setup("Vistrel-S1b", VideoCodec::H264, "H.264")
+        else {
             return;
         };
-        let caps = match caps::probe_codec(&ctx, VideoCodec::H264) {
-            Ok(caps) => caps,
-            Err(e) => {
-                println!("H.264 能力探测失败，跳过: {e}");
-                return;
-            }
-        };
-        let device = match VideoDevice::new(&ctx, VideoCodec::H264) {
-            Ok(device) => device,
-            Err(e) => {
-                println!("设备创建失败，跳过: {e}");
-                return;
-            }
-        };
-        let config = match crate::encode::hardware::vulkan::encoder::test_session_config(&caps, 60)
-        {
-            Ok(config) => config,
-            Err(e) => {
-                println!("会话配置构造失败，跳过: {e}");
-                return;
-            }
+        let Some(config) = test_support::session_config(&caps, 60) else {
+            return;
         };
         match VideoSession::new(&device, &config) {
             Ok(session) => {

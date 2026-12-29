@@ -5,7 +5,6 @@ use super::params::*;
 use super::*;
 
 use crate::encode::hardware::vulkan::codec::VideoSessionParameters;
-use crate::encode::hardware::vulkan::device::VideoDevice;
 use crate::encode::hardware::vulkan::encoder::VulkanEncoder;
 use crate::encode::hardware::vulkan::session::VideoSession;
 use ash::vk::TaggedStructure;
@@ -16,12 +15,10 @@ use crate::encode::hardware::vulkan::codec::config::{
     EncodePolicy, GopPolicy, IntraRefreshPolicy, SessionConfig,
 };
 use crate::encode::hardware::vulkan::codec::{H264SequenceConfig, SequenceConfig};
-use crate::encode::hardware::vulkan::context::VulkanInstance;
-use crate::encode::hardware::vulkan::encoder::test_session_config_with;
 use crate::encode::hardware::vulkan::encoder::{
-    make_noisy_frame, test_profile, test_session_config, test_vulkan_encoder,
+    make_noisy_frame, test_profile, test_session_config_with,
 };
-use crate::encode::hardware::vulkan::{codec::caps, test_support};
+use crate::encode::hardware::vulkan::test_support;
 
 /// IDR：IdrPicFlag 置位、I slice、无参考列表、参考槽信息与自身类型一致
 #[test]
@@ -172,30 +169,12 @@ fn test_pps_cabac() {
 #[test]
 #[ignore = "requires GPU"]
 fn test_vulkan_video_h264_session_parameters() {
-    let Ok(ctx) = VulkanInstance::new("Vistrel-S1d") else {
-        println!("Vulkan 不可用，跳过");
+    let Some((_ctx, caps, device)) = test_support::setup("Vistrel-S1d", VideoCodec::H264, "H.264")
+    else {
         return;
     };
-    let caps = match caps::probe_codec(&ctx, VideoCodec::H264) {
-        Ok(caps) => caps,
-        Err(e) => {
-            println!("H.264 能力探测失败，跳过: {e}");
-            return;
-        }
-    };
-    let device = match VideoDevice::new(&ctx, VideoCodec::H264) {
-        Ok(device) => device,
-        Err(e) => {
-            println!("设备创建失败，跳过: {e}");
-            return;
-        }
-    };
-    let config = match test_session_config(&caps, 60) {
-        Ok(config) => config,
-        Err(e) => {
-            println!("会话配置构造失败，跳过: {e}");
-            return;
-        }
+    let Some(config) = test_support::session_config(&caps, 60) else {
+        return;
     };
     let session = match VideoSession::new(&device, &config) {
         Ok(session) => session,
@@ -268,34 +247,38 @@ fn test_vulkan_video_h264_session_parameters() {
     }
 }
 
+/// 连续编码 n 帧高熵内容，失败时打印所属码率段并返回 None
+fn encode_n(
+    encoder: &mut VulkanEncoder,
+    extent: vk::Extent2D,
+    n: u32,
+    seed_base: u32,
+    label: &str,
+) -> Option<Vec<usize>> {
+    let mut sizes = Vec::new();
+    for i in 0..n {
+        let frame = make_noisy_frame(extent, seed_base + i);
+        match encoder.encode_frame(&frame, false) {
+            Ok((p, _)) => sizes.push(p.len()),
+            Err(e) => {
+                println!("{label} 段第 {i} 帧失败: {e}");
+                return None;
+            }
+        }
+    }
+    Some(sizes)
+}
+
 /// 编码一帧 IDR，检查产出的码流以起始码开头且含 SPS/PPS/IDR
 #[test]
 #[ignore = "requires GPU"]
 fn test_vulkan_video_h264_encode_idr() {
-    let Ok(ctx) = VulkanInstance::new("Vistrel-S1d2") else {
-        println!("Vulkan 不可用，跳过");
+    let Some((_ctx, caps, device)) = test_support::setup("Vistrel-S1d2", VideoCodec::H264, "H.264")
+    else {
         return;
     };
-    let caps = match caps::probe_codec(&ctx, VideoCodec::H264) {
-        Ok(caps) => caps,
-        Err(e) => {
-            println!("H.264 能力探测失败，跳过: {e}");
-            return;
-        }
-    };
-    let device = match VideoDevice::new(&ctx, VideoCodec::H264) {
-        Ok(device) => device,
-        Err(e) => {
-            println!("设备创建失败，跳过: {e}");
-            return;
-        }
-    };
-    let mut encoder = match test_vulkan_encoder(&device, &caps, 15) {
-        Ok(encoder) => encoder,
-        Err(e) => {
-            println!("编码器初始化失败: {e}");
-            return;
-        }
+    let Some(mut encoder) = test_support::encoder(&device, &caps, 15) else {
+        return;
     };
     // 分阶段打印：SIGSEGV 时靠最后一条标记定位崩在哪一步
     println!(
@@ -361,31 +344,15 @@ fn test_vulkan_video_h264_encode_idr() {
     // ---- 阶段二：高熵内容 + 运行期改码率 ----
     // 静态内容全是 skip，码率控制没有可调空间；换成逐帧不同的随机纹理，
     // 每帧都有真实残差，CBR 才会真的动 QP。
-    let mut high_sizes = Vec::new();
-    for n in 0..8 {
-        let frame = make_noisy_frame(extent, 100 + n);
-        match encoder.encode_frame(&frame, false) {
-            Ok((p, _)) => high_sizes.push(p.len()),
-            Err(e) => {
-                println!("8Mbps 段第 {n} 帧失败: {e}");
-                return;
-            }
-        }
-    }
+    let Some(high_sizes) = encode_n(&mut encoder, extent, 8, 100, "8Mbps") else {
+        return;
+    };
 
     encoder.set_bitrate(2_000_000);
     assert_eq!(encoder.bitrate(), 2_000_000, "码率应已更新");
-    let mut low_sizes = Vec::new();
-    for n in 0..8 {
-        let frame = make_noisy_frame(extent, 200 + n);
-        match encoder.encode_frame(&frame, false) {
-            Ok((p, _)) => low_sizes.push(p.len()),
-            Err(e) => {
-                println!("2Mbps 段第 {n} 帧失败: {e}");
-                return;
-            }
-        }
-    }
+    let Some(low_sizes) = encode_n(&mut encoder, extent, 8, 200, "2Mbps") else {
+        return;
+    };
 
     let high_total: usize = high_sizes.iter().sum();
     let low_total: usize = low_sizes.iter().sum();
@@ -403,35 +370,22 @@ fn test_vulkan_video_h264_encode_idr() {
 #[test]
 #[ignore = "requires GPU"]
 fn test_vulkan_video_h264_gop_remaining_frames() {
-    let Ok(ctx) = VulkanInstance::new("Vistrel-S1e") else {
-        println!("Vulkan 不可用，跳过");
+    let Some(ctx) = test_support::context("Vistrel-S1e") else {
         return;
     };
-    let mut caps = match caps::probe_codec(&ctx, VideoCodec::H264) {
-        Ok(caps) => caps,
-        Err(e) => {
-            println!("H.264 能力探测失败，跳过: {e}");
-            return;
-        }
+    let Some(mut caps) = test_support::caps(&ctx, VideoCodec::H264, "H.264") else {
+        return;
     };
     if let crate::encode::hardware::vulkan::codec::CodecSpecific::H264(specific) =
         &mut caps.specific
     {
         specific.prefers_gop_remaining_frames = true;
     }
-    let device = match VideoDevice::new(&ctx, VideoCodec::H264) {
-        Ok(device) => device,
-        Err(e) => {
-            println!("设备创建失败，跳过: {e}");
-            return;
-        }
+    let Some(device) = test_support::device(&ctx, VideoCodec::H264) else {
+        return;
     };
-    let mut encoder = match test_vulkan_encoder(&device, &caps, 15) {
-        Ok(encoder) => encoder,
-        Err(e) => {
-            println!("编码器初始化失败: {e}");
-            return;
-        }
+    let Some(mut encoder) = test_support::encoder(&device, &caps, 15) else {
+        return;
     };
     let extent = encoder.extent();
     let (_, key) = match encoder.encode_idr(&make_noisy_frame(extent, 1)) {
@@ -460,16 +414,11 @@ fn test_vulkan_video_h264_gop_remaining_frames() {
 #[test]
 #[ignore = "requires GPU"]
 fn test_vulkan_video_h264_intra_refresh() {
-    let Ok(ctx) = VulkanInstance::new("Vistrel-S5") else {
-        println!("Vulkan 不可用，跳过");
+    let Some(ctx) = test_support::context("Vistrel-S5") else {
         return;
     };
-    let caps = match caps::probe_codec(&ctx, VideoCodec::H264) {
-        Ok(caps) => caps,
-        Err(e) => {
-            println!("H.264 能力探测失败，跳过: {e}");
-            return;
-        }
+    let Some(caps) = test_support::caps(&ctx, VideoCodec::H264, "H.264") else {
+        return;
     };
     if !caps.supports_intra_refresh() {
         println!(
@@ -478,12 +427,8 @@ fn test_vulkan_video_h264_intra_refresh() {
         );
         return;
     }
-    let device = match VideoDevice::new(&ctx, VideoCodec::H264) {
-        Ok(device) => device,
-        Err(e) => {
-            println!("设备创建失败，跳过: {e}");
-            return;
-        }
+    let Some(device) = test_support::device(&ctx, VideoCodec::H264) else {
+        return;
     };
     // 能力查询说支持、但 feature 位没链进 create_info 时设备侧仍是关闭状态
     if !device.supports_intra_refresh() {

@@ -496,6 +496,24 @@ pub(crate) mod test_support {
         }
     }
 
+    /// 用指定音频环回与控制通道组装引擎
+    pub(crate) fn make_test_engine_from_audio(
+        audio: Arc<AudioLoopback>,
+        bind: tokio::sync::mpsc::Sender<ControlCommand>,
+    ) -> Arc<StreamingEngine> {
+        let bell = Arc::new(Notify::new());
+        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
+        let pipeline = Arc::new(VideoPipeline::assemble(
+            ControlSender::new(bind, bell),
+            inbox,
+        ));
+        Arc::new(StreamingEngine::new(
+            pipeline,
+            audio,
+            "0.0.0.0:0".to_string(),
+        ))
+    }
+
     /// 造一个引擎，并配一个**假编码线程**
     ///
     /// `handle_offer` 要等 `PrepareEncoder` 的 ACK，没有应答者就会走满 5s 超时，
@@ -556,15 +574,7 @@ pub(crate) mod test_support {
             }
         });
 
-        let audio = AudioLoopback::new();
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let pipeline = Arc::new(VideoPipeline::assemble(ControlSender::new(tx, bell), inbox));
-        let mgr = Arc::new(StreamingEngine::new(
-            pipeline,
-            audio,
-            "0.0.0.0:0".to_string(),
-        ));
+        let mgr = make_test_engine_from_audio(AudioLoopback::new(), tx);
         (mgr, recorded_rx)
     }
 
@@ -624,7 +634,9 @@ a=rtpmap:102 H264/90000\r\n";
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{Rec, level_ceiling, make_test_engine, make_test_offer};
+    use super::test_support::{
+        Rec, level_ceiling, make_test_engine, make_test_engine_from_audio, make_test_offer,
+    };
     use super::*;
     use crate::encode::control::{ControlCommand, ControlSender};
     use crate::encode::encoder::EncodeBackendKind;
@@ -949,14 +961,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel::<ControlCommand>(16);
         let audio = AudioLoopback::new();
         let mut audio_rx = audio.attach_with_capacity(16);
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let pipeline = Arc::new(VideoPipeline::assemble(ControlSender::new(tx, bell), inbox));
-        let engine = Arc::new(StreamingEngine::new(
-            pipeline,
-            audio,
-            "0.0.0.0:0".to_string(),
-        ));
+        let engine = make_test_engine_from_audio(audio, tx);
 
         // 构造静音 PCM 帧 (1920 个采样点)
         let silence = vec![0i16; crate::encode::AUDIO_TOTAL_SAMPLES];
@@ -976,14 +981,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel::<ControlCommand>(16);
         let audio = AudioLoopback::new();
         let mut audio_rx = audio.attach_with_capacity(2);
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let pipeline = Arc::new(VideoPipeline::assemble(ControlSender::new(tx, bell), inbox));
-        let mgr = Arc::new(StreamingEngine::new(
-            pipeline,
-            audio,
-            "0.0.0.0:0".to_string(),
-        ));
+        let mgr = make_test_engine_from_audio(audio, tx);
 
         let silence = vec![0i16; crate::encode::AUDIO_TOTAL_SAMPLES];
         mgr.audio().push_sample(&silence);

@@ -768,11 +768,101 @@ impl Drop for ColorConverter {
 mod tests {
     use super::*;
     use crate::encode::VideoCodec;
-    use crate::encode::hardware::vulkan::codec::caps;
-    use crate::encode::hardware::vulkan::context::VulkanInstance;
     use crate::encode::hardware::vulkan::image::Nv12Image;
     use crate::encode::hardware::vulkan::rgba_to_nv12;
-    use crate::encode::hardware::vulkan::test_support::run_oneshot;
+    use crate::encode::hardware::vulkan::test_support::{self, run_oneshot};
+
+    /// 梯度 RGBA 源图：逐像素写入可预测的 R/G/B 与不透明 A
+    fn test_rgba(extent: vk::Extent2D) -> Vec<u8> {
+        let w = extent.width as usize;
+        let h = extent.height as usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                rgba[i] = (x * 7 % 256) as u8;
+                rgba[i + 1] = (y * 13 % 256) as u8;
+                rgba[i + 2] = ((x + y) * 3 % 256) as u8;
+                rgba[i + 3] = 255;
+            }
+        }
+        rgba
+    }
+
+    /// 建 RGBA 源图并经暂存缓冲上传一次，结束后布局为 GENERAL；源图所有权交回调用方
+    fn upload_rgba_source(
+        device: &VideoDevice,
+        extent: vk::Extent2D,
+        rgba: &[u8],
+        image_label: &'static str,
+        staging_label: &'static str,
+    ) -> Option<OwnedImage> {
+        let source = OwnedImage::new(
+            device,
+            ImageSpec::new(
+                vk::Format::R8G8B8A8_UNORM,
+                extent,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                image_label,
+            ),
+        )
+        .expect("测试源图创建不应失败");
+        let mut staging = device
+            .host_buffer(
+                rgba.len() as u64,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                staging_label,
+            )
+            .expect("测试暂存缓冲创建不应失败");
+        staging.write(rgba).expect("测试暂存写入不应失败");
+        // 句柄先取出来：上传闭包按值捕获（vk::Image / vk::ImageView 都是 Copy），
+        // 两轮转换还要继续用同一对句柄
+        let source_image = source.image();
+        let upload_to_dst = image_barrier(
+            source_image,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            StageAccess::all_commands(),
+            StageAccess::transfer_write(),
+        );
+        let upload_to_general = image_barrier(
+            source_image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::GENERAL,
+            StageAccess::transfer_write(),
+            StageAccess::compute_read(),
+        );
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            });
+        let raw = device.device();
+        // SAFETY: 屏障与拷贝仅引用本测试创建的源图与暂存缓冲；命令缓冲的生命周期
+        // 由 `run_oneshot` 全权管理，提交与等待都在它内部完成
+        if let Err(e) = run_oneshot(device, None, move |cmd| unsafe {
+            record_image_barriers(raw, cmd, &[upload_to_dst]);
+            raw.cmd_copy_buffer_to_image(
+                cmd,
+                staging.buffer(),
+                source_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+            record_image_barriers(raw, cmd, &[upload_to_general]);
+        }) {
+            println!("测试源图上传失败: {e}");
+            return None;
+        }
+        Some(source)
+    }
 
     /// 外部视图路径：`convert_from_view` 的产物必须与 CPU 参考实现逐像素一致
     ///
@@ -783,20 +873,10 @@ mod tests {
     #[test]
     #[ignore = "requires GPU"]
     fn test_vulkan_video_csc_from_view_matches_cpu() {
-        let Ok(ctx) = VulkanInstance::new("Vistrel-S3") else {
-            println!("Vulkan 不可用，跳过");
+        let Some((_ctx, caps, device)) =
+            test_support::setup("Vistrel-S3", VideoCodec::H264, "H.264")
+        else {
             return;
-        };
-        let Ok(caps) = caps::probe_codec(&ctx, VideoCodec::H264) else {
-            println!("H.264 能力探测失败，跳过");
-            return;
-        };
-        let device = match VideoDevice::new(&ctx, VideoCodec::H264) {
-            Ok(device) => device,
-            Err(e) => {
-                println!("设备创建失败，跳过: {e}");
-                return;
-            }
         };
         let extent = match caps.align_extent(1920, 1080) {
             Ok(extent) => extent,
@@ -827,85 +907,14 @@ mod tests {
             }
         };
 
-        let w = extent.width as usize;
-        let h = extent.height as usize;
-        let mut rgba = vec![0u8; w * h * 4];
-        for y in 0..h {
-            for x in 0..w {
-                let i = (y * w + x) * 4;
-                rgba[i] = (x * 7 % 256) as u8;
-                rgba[i + 1] = (y * 13 % 256) as u8;
-                rgba[i + 2] = ((x + y) * 3 % 256) as u8;
-                rgba[i + 3] = 255;
-            }
-        }
-
+        let rgba = test_rgba(extent);
         // 自建源图并经暂存缓冲上传一次：外部路径的输入本就是「生产侧写好的设备本地图」
-        let source = OwnedImage::new(
-            &device,
-            ImageSpec::new(
-                vk::Format::R8G8B8A8_UNORM,
-                extent,
-                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-                "CSC 测试源图",
-            ),
-        )
-        .expect("测试源图创建不应失败");
-        let mut staging = device
-            .host_buffer(
-                (w * h * 4) as u64,
-                vk::BufferUsageFlags::TRANSFER_SRC,
-                "CSC 测试暂存",
-            )
-            .expect("测试暂存缓冲创建不应失败");
-        staging.write(&rgba).expect("测试暂存写入不应失败");
-        // 句柄先取出来：上传闭包按值捕获（vk::Image / vk::ImageView 都是 Copy），
-        // 两轮转换还要继续用同一对句柄
-        let (source_image, source_view) = (source.image(), source.view());
-
-        let upload_to_dst = image_barrier(
-            source_image,
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            StageAccess::all_commands(),
-            StageAccess::transfer_write(),
-        );
-        let upload_to_general = image_barrier(
-            source_image,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::ImageLayout::GENERAL,
-            StageAccess::transfer_write(),
-            StageAccess::compute_read(),
-        );
-        let region = vk::BufferImageCopy::default()
-            .image_subresource(vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
-            })
-            .image_extent(vk::Extent3D {
-                width: extent.width,
-                height: extent.height,
-                depth: 1,
-            });
-        let raw = device.device();
-        // SAFETY: 屏障与拷贝仅引用本测试创建的源图与暂存缓冲；命令缓冲的生命周期
-        // 由 `run_oneshot` 全权管理，提交与等待都在它内部完成
-        if let Err(e) = run_oneshot(&device, None, move |cmd| unsafe {
-            record_image_barriers(raw, cmd, &[upload_to_dst]);
-            raw.cmd_copy_buffer_to_image(
-                cmd,
-                staging.buffer(),
-                source_image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[region],
-            );
-            record_image_barriers(raw, cmd, &[upload_to_general]);
-        }) {
-            println!("测试源图上传失败: {e}");
+        let Some(source) =
+            upload_rgba_source(&device, extent, &rgba, "CSC 测试源图", "CSC 测试暂存")
+        else {
             return;
-        }
+        };
+        let (source_image, source_view) = (source.image(), source.view());
 
         // 两轮转换复用同一张源图（布局固定为 GENERAL，与生产 VRAM 路径逐帧相同）
         for pass in 1..=2 {
@@ -956,20 +965,10 @@ mod tests {
     #[test]
     #[ignore = "requires GPU"]
     fn test_vulkan_video_csc_pads_smaller_source() {
-        let Ok(ctx) = VulkanInstance::new("Vistrel-S3-pad") else {
-            println!("Vulkan 不可用，跳过");
+        let Some((_ctx, caps, device)) =
+            test_support::setup("Vistrel-S3-pad", VideoCodec::H264, "H.264")
+        else {
             return;
-        };
-        let Ok(caps) = caps::probe_codec(&ctx, VideoCodec::H264) else {
-            println!("H.264 能力探测失败，跳过");
-            return;
-        };
-        let device = match VideoDevice::new(&ctx, VideoCodec::H264) {
-            Ok(device) => device,
-            Err(e) => {
-                println!("设备创建失败，跳过: {e}");
-                return;
-            }
         };
         // 采集 1920x1080 → 编码（对齐后）更大；无对齐则无事可测
         let coded = match caps.align_extent(1920, 1080) {
@@ -1008,16 +1007,7 @@ mod tests {
 
         let (dw, dh) = (display.width as usize, display.height as usize);
         let (cw, ch) = (coded.width as usize, coded.height as usize);
-        let mut source_rgba = vec![0u8; dw * dh * 4];
-        for y in 0..dh {
-            for x in 0..dw {
-                let i = (y * dw + x) * 4;
-                source_rgba[i] = (x * 7 % 256) as u8;
-                source_rgba[i + 1] = (y * 13 % 256) as u8;
-                source_rgba[i + 2] = ((x + y) * 3 % 256) as u8;
-                source_rgba[i + 3] = 255;
-            }
-        }
+        let source_rgba = test_rgba(display);
         // CPU 参考：先把源按边缘复制铺满编码尺寸，再走与正常路径相同的参考实现
         let mut padded_rgba = vec![0u8; cw * ch * 4];
         for y in 0..ch {
@@ -1030,68 +1020,16 @@ mod tests {
             }
         }
 
-        let source = OwnedImage::new(
+        let Some(source) = upload_rgba_source(
             &device,
-            ImageSpec::new(
-                vk::Format::R8G8B8A8_UNORM,
-                display,
-                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-                "CSC 补齐测试源图",
-            ),
-        )
-        .expect("测试源图创建不应失败");
-        let mut staging = device
-            .host_buffer(
-                (dw * dh * 4) as u64,
-                vk::BufferUsageFlags::TRANSFER_SRC,
-                "CSC 补齐测试暂存",
-            )
-            .expect("测试暂存缓冲创建不应失败");
-        staging.write(&source_rgba).expect("测试暂存写入不应失败");
-        let (source_image, source_view) = (source.image(), source.view());
-        let upload_to_dst = image_barrier(
-            source_image,
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            StageAccess::all_commands(),
-            StageAccess::transfer_write(),
-        );
-        let upload_to_general = image_barrier(
-            source_image,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::ImageLayout::GENERAL,
-            StageAccess::transfer_write(),
-            StageAccess::compute_read(),
-        );
-        let region = vk::BufferImageCopy::default()
-            .image_subresource(vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
-            })
-            .image_extent(vk::Extent3D {
-                width: display.width,
-                height: display.height,
-                depth: 1,
-            });
-        let raw = device.device();
-        // SAFETY: 屏障与拷贝仅引用本测试创建的源图与暂存缓冲；命令缓冲的生命周期
-        // 由 `run_oneshot` 全权管理，提交与等待都在它内部完成
-        if let Err(e) = run_oneshot(&device, None, move |cmd| unsafe {
-            record_image_barriers(raw, cmd, &[upload_to_dst]);
-            raw.cmd_copy_buffer_to_image(
-                cmd,
-                staging.buffer(),
-                source_image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[region],
-            );
-            record_image_barriers(raw, cmd, &[upload_to_general]);
-        }) {
-            println!("测试源图上传失败: {e}");
+            display,
+            &source_rgba,
+            "CSC 补齐测试源图",
+            "CSC 补齐测试暂存",
+        ) else {
             return;
-        }
+        };
+        let (source_image, source_view) = (source.image(), source.view());
 
         // 环境不支持在上面的准入判断里已跳过；走到这里后的失败都是代码问题，必须响亮
         let layout = converter

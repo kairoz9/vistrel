@@ -91,8 +91,10 @@ class RenderpearlCaptureContractTest {
                     lumaBytes + chromaBytes,
                     width + "x" + height + " 双平面总量必须是 1.5 B/px"
             );
-            Assertions.assertEquals(0, lumaBytes % 4, width + "x" + height + " 的 UV 平面偏移必须满足拷贝对齐");
-            Assertions.assertEquals(0, lumaBytes % 2, width + "x" + height + " 的 UV 平面偏移必须是 RG8 纹理块字节数的倍数");
+            Assertions.assertEquals(0, lumaBytes % 4, width
+                    + "x"
+                    + height
+                    + " 的 UV 平面偏移必须满足 4 字节拷贝对齐（蕴含 RG8 2 字节块倍数）");
             Assertions.assertEquals(0, width % 2, "奇数宽度构不出 4:2:0，管线会拒绝采集");
             Assertions.assertEquals(0, height % 2, "奇数高度构不出 4:2:0，管线会拒绝采集");
         }

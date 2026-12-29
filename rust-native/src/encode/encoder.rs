@@ -351,6 +351,7 @@ mod tests {
 
     use super::*;
     use crate::encode::VideoCodec;
+    use crate::encode::pool::test_support::pool_with;
     use crate::encode::pool::{FramePool, heap_blocks};
 
     /// 取一块并写满 `color`，交给编码器
@@ -391,8 +392,7 @@ mod tests {
         crate::encode::software::init_api_for_tests();
         let (w, h) = (1280usize, 720usize);
         let profile = StreamingProfile::new(w, h, 60, 4_000_000);
-        let pool = FramePool::new();
-        pool.attach(heap_blocks());
+        let pool = pool_with(heap_blocks());
         let (mut encoder, _blocks) =
             VideoEncoder::new_software(profile, VideoCodec::H264).expect("软编初始化应当成功");
         let payload = host_frame(&pool, w * h * 4, 128);
@@ -409,8 +409,7 @@ mod tests {
     fn test_unified_encoder_reconfigure() {
         crate::encode::software::init_api_for_tests();
         let profile = StreamingProfile::new(1280, 720, 60, 4_000_000);
-        let pool = FramePool::new();
-        pool.attach(heap_blocks());
+        let pool = pool_with(heap_blocks());
         let (mut encoder, _blocks) =
             VideoEncoder::new_software(profile, VideoCodec::H264).expect("软编初始化应当成功");
         let payload = host_frame(&pool, 1280 * 720 * 4, 0);
@@ -434,8 +433,7 @@ mod tests {
         crate::encode::software::init_api_for_tests();
         let (w, h) = (1280usize, 720usize);
         let profile = StreamingProfile::new(w, h, 60, 4_000_000);
-        let pool = FramePool::new();
-        pool.attach(heap_blocks());
+        let pool = pool_with(heap_blocks());
         let (mut encoder, _blocks) =
             VideoEncoder::new_software(profile, VideoCodec::H264).expect("软编初始化应当成功");
         let payload = host_frame(&pool, w * h * 4, 0);

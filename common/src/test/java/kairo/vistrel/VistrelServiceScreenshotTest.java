@@ -3,7 +3,6 @@ package kairo.vistrel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
-import kairo.vistrel.config.VistrelConfig;
 import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.FakeSessionServer;
 import kairo.vistrel.streaming.http.endpoints.DownloadHttpEndpoint;
@@ -23,19 +22,12 @@ public class VistrelServiceScreenshotTest {
 
     @BeforeEach
     void startService() {
-        FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
-        VistrelService.start(
-                () -> new VistrelConfig(30808, "testPassword123", 128, false, true),
-                factory,
-                new FakeSessionServer.FakeEncoderChannel(),
-                new FakeSessionServer.FakeEncoderChannel()
-        );
-        fakeServer = factory.latest();
+        fakeServer = VistrelServiceBrowserActionTest.startFakeService();
     }
 
     @AfterEach
     void stopService() {
-        VistrelService.stop();
+        VistrelServiceBrowserActionTest.stopFakeService();
     }
 
     private Path screenshotFile(String name) throws Exception {

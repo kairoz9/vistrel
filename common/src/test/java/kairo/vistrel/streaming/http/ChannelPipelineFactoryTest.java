@@ -26,6 +26,21 @@ import java.util.concurrent.atomic.AtomicReference;
  * Netty HTTP/WS 管线测试：分流、请求防护、路由分发与 WebSocket 线格式
  */
 class ChannelPipelineFactoryTest extends SignalingTestSupport {
+    private static HttpResponse.Bytes textResponse(String body) {
+        return textResponse("text/plain; charset=utf-8", body);
+    }
+
+    private static HttpResponse.Bytes textResponse(String contentType, String body) {
+        return new HttpResponse.Bytes(HttpResponseStatus.OK, contentType, body.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private TestServer newPostProbeServer(AtomicInteger invoked) {
+        return newRouteServer(List.of(HttpRoute.post("/api/x", request -> {
+            invoked.incrementAndGet();
+            return textResponse("ok");
+        })));
+    }
+
     @Test
     void testCrossOriginWebSocketRejected() {
         TestServer server = newTestServer(new RecordingDelegate());
@@ -46,15 +61,7 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
         TestServer server = newTestServer(new RecordingDelegate(), received::add);
         setPassword("pass123");
 
-        String handshake =
-                "GET /ws HTTP/1.1\r\n"
-                + "Host: embedded\r\n"
-                + "Upgrade: websocket\r\n"
-                + "Connection: Upgrade\r\n"
-                + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                + "Sec-WebSocket-Version: 13\r\n"
-                + "Sec-WebSocket-Protocol: vistrel, wrong-token\r\n\r\n";
-        String response = httpRaw(server, handshake);
+        String response = httpRaw(server, wsHandshake("embedded", null, "wrong-token"));
         Assertions.assertTrue(response.startsWith("HTTP/1.1 401"), "无效令牌的升级必须 401: " + response);
         Assertions.assertTrue(received.isEmpty(), "未认证会话的输入文本必须丢弃");
     }
@@ -103,11 +110,7 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
                 }),
                 HttpRoute.getPrefix("/api/items/", request -> {
                     prefixSeen.set(request.path());
-                    return new HttpResponse.Bytes(
-                            HttpResponseStatus.OK,
-                            "text/plain; charset=utf-8",
-                            request.path().getBytes(StandardCharsets.UTF_8)
-                    );
+                    return textResponse(request.path());
                 })
         ));
 
@@ -132,27 +135,15 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
     @Test
     void testHttpExactRoutePrecedesPrefixAndBuiltInAuthStaysAuthoritative() {
         TestServer server = newRouteServer(List.of(
-                HttpRoute.getPrefix("/api/download/", request -> new HttpResponse.Bytes(
-                        HttpResponseStatus.OK,
-                        "text/plain; charset=utf-8",
-                        "prefix".getBytes(StandardCharsets.UTF_8)
-                )),
-                HttpRoute.get("/api/download/special", request -> new HttpResponse.Bytes(
-                        HttpResponseStatus.OK,
-                        "text/plain; charset=utf-8",
-                        "exact".getBytes(StandardCharsets.UTF_8)
-                ))
+                HttpRoute.getPrefix("/api/download/", request -> textResponse("prefix")),
+                HttpRoute.get("/api/download/special", request -> textResponse("exact"))
         ));
 
         Assertions.assertTrue(httpGet(server, "/api/download/special").endsWith("exact"), "精确路由必须优先于前缀路由");
         Assertions.assertTrue(httpGet(server, "/api/download/other").endsWith("prefix"), "未命中精确路由时回落到前缀路由");
         Assertions.assertThrows(
                 IllegalArgumentException.class,
-                () -> newRouteServer(List.of(HttpRoute.post("/api/auth", request -> new HttpResponse.Bytes(
-                        HttpResponseStatus.OK,
-                        "text/plain; charset=utf-8",
-                        "hijacked".getBytes(StandardCharsets.UTF_8)
-                )))),
+                () -> newRouteServer(List.of(HttpRoute.post("/api/auth", request -> textResponse("hijacked")))),
                 "内置 /api/auth 路由已占用，功能路由注册必须在装配期拒绝"
         );
     }
@@ -175,7 +166,7 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
         );
         Assertions.assertThrows(
                 NullPointerException.class,
-                () -> newRouteServer(java.util.Arrays.asList(HttpRoute.get("/api/a", noop), null)),
+                () -> newRouteServer(Arrays.asList(HttpRoute.get("/api/a", noop), null)),
                 "路由表不得含 null 元素"
         );
         Assertions.assertDoesNotThrow(
@@ -270,11 +261,7 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
                             StandardCharsets.UTF_8
                     )
             );
-            return new HttpResponse.Bytes(
-                    HttpResponseStatus.OK,
-                    "text/plain; charset=utf-8",
-                    "echoed".getBytes(StandardCharsets.UTF_8)
-            );
+            return textResponse("echoed");
         })));
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
         ch.writeInbound(Unpooled.wrappedBuffer(("POST /api/echo HTTP/1.1\r\nHost: embedded\r\nX-Test: hello\r\n"
@@ -301,14 +288,7 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
     @Test
     void testHttpPostRejectsOversizeDuplicateLengthAndCrossOrigin() {
         AtomicInteger invoked = new AtomicInteger();
-        TestServer server = newRouteServer(List.of(HttpRoute.post("/api/x", request -> {
-            invoked.incrementAndGet();
-            return new HttpResponse.Bytes(
-                    HttpResponseStatus.OK,
-                    "text/plain; charset=utf-8",
-                    "ok".getBytes(StandardCharsets.UTF_8)
-            );
-        })));
+        TestServer server = newPostProbeServer(invoked);
         Assertions.assertTrue(
                 httpRaw(server, "POST /api/x HTTP/1.1\r\nHost: embedded\r\nContent-Length: 999999999\r\n\r\n")
                     .startsWith("HTTP/1.1 413 Request Entity Too Large"),
@@ -339,10 +319,7 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
     @Test
     void testHttpRejectsTransferEncodingAndDecoderFailuresBeforeBody() {
         AtomicInteger invoked = new AtomicInteger();
-        TestServer server = newRouteServer(List.of(HttpRoute.post("/api/x", request -> {
-            invoked.incrementAndGet();
-            return new HttpResponse.Bytes(HttpResponseStatus.OK, "text/plain", "ok".getBytes(StandardCharsets.UTF_8));
-        })));
+        TestServer server = newPostProbeServer(invoked);
 
         Assertions.assertTrue(
                 httpRaw(server, "POST /api/x HTTP/1.1\r\nHost: embedded\r\nTransfer-Encoding: chunked\r\n\r\n")
@@ -379,10 +356,7 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
     @Test
     void testChunkedRequestRejectedWithoutBodyWait() {
         AtomicInteger invoked = new AtomicInteger();
-        TestServer server = newRouteServer(List.of(HttpRoute.post("/api/x", request -> {
-            invoked.incrementAndGet();
-            return new HttpResponse.Bytes(HttpResponseStatus.OK, "text/plain", "ok".getBytes(StandardCharsets.UTF_8));
-        })));
+        TestServer server = newPostProbeServer(invoked);
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
         ch.writeInbound(Unpooled.wrappedBuffer(("POST /api/x HTTP/1.1\r\nHost: embedded\r\n"
                 + "Transfer-Encoding: chunked\r\n\r\n")
@@ -466,7 +440,7 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
         AtomicReference<String> seen = new AtomicReference<>();
         TestServer server = newRouteServer(List.of(HttpRoute.post("/api/continue", request -> {
             seen.set(new String(request.body(), StandardCharsets.UTF_8));
-            return new HttpResponse.Bytes(HttpResponseStatus.OK, "text/plain", "ok".getBytes(StandardCharsets.UTF_8));
+            return textResponse("text/plain", "ok");
         })));
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
         ch.writeInbound(Unpooled.wrappedBuffer(("POST /api/continue HTTP/1.1\r\nHost: embedded\r\n"
@@ -496,29 +470,12 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
         Files.write(file, new byte[] {1, 2, 3});
         try {
             String token = active.token();
-            String common =
-                    "Host: embedded\r\n"
-                    + "Upgrade: websocket\r\n"
-                    + "Connection: Upgrade\r\n"
-                    + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+            String valid = wsHandshake("embedded", null, token);
             List<String> malformed = List.of(
-                    "GET /ws HTTP/1.1\r\n" + common + "Sec-WebSocket-Version: 13\r\n" + "Sec-WebSocket-Protocol: " + token + "\r\n\r\n",
-                    "GET /ws HTTP/1.1\r\n"
-                    + common
-                    + "Sec-WebSocket-Version: 9\r\n"
-                    + "Sec-WebSocket-Protocol: vistrel, "
-                    + token
-                    + "\r\n\r\n",
-                    "POST /ws HTTP/1.1\r\n"
-                    + common
-                    + "Sec-WebSocket-Version: 13\r\n"
-                    + "Sec-WebSocket-Protocol: vistrel, "
-                    + token
-                    + "\r\n\r\n",
-                    "GET /ws HTTP/1.1\r\nHost: embedded\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                    + "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: vistrel, "
-                    + token
-                    + "\r\n\r\n"
+                    valid.replace("vistrel, ", ""),
+                    valid.replace("Sec-WebSocket-Version: 13", "Sec-WebSocket-Version: 9"),
+                    valid.replace("GET /ws", "POST /ws"),
+                    valid.replace("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", "")
             );
             for (String request : malformed) {
                 String response = httpRaw(server, request);
@@ -543,15 +500,8 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
     @Test
     void testMalformedWebSocketHandshakeDoesNotBlockNextUpgrade() {
         TestServer server = newTestServer(new RecordingDelegate());
-        String malformed = "GET /ws HTTP/1.1\r\n"
-                + "Host: embedded\r\n"
-                + "Upgrade: websocket\r\n"
-                + "Connection: Upgrade\r\n"
-                + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                + "Sec-WebSocket-Version: 9\r\n"
-                + "Sec-WebSocket-Protocol: vistrel, "
-                + auth.issueToken()
-                + "\r\n\r\n";
+        String malformed = wsHandshake("embedded", null, auth.issueToken())
+            .replace("Sec-WebSocket-Version: 13", "Sec-WebSocket-Version: 9");
         String response = httpRaw(server, malformed);
         Assertions.assertTrue(response.startsWith("HTTP/1.1 426 Upgrade Required"), "不支持的 WS 版本必须 426: " + response);
         Assertions.assertTrue(hasHeader(response, "sec-websocket-version: 13"), response);
@@ -563,11 +513,7 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
      */
     @Test
     void testPlainHttpResponseHasNoWebSocketCloseFrame() {
-        TestServer server = newRouteServer(List.of(HttpRoute.get("/api/plain", request -> new HttpResponse.Bytes(
-                HttpResponseStatus.OK,
-                "text/plain; charset=utf-8",
-                "ok".getBytes(StandardCharsets.UTF_8)
-        ))));
+        TestServer server = newRouteServer(List.of(HttpRoute.get("/api/plain", request -> textResponse("ok"))));
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
         ch.writeInbound(Unpooled.wrappedBuffer("GET /api/plain HTTP/1.1\r\nHost: embedded\r\n\r\n"
             .getBytes(StandardCharsets.ISO_8859_1)
@@ -579,10 +525,7 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
         ch.finishAndReleaseAll();
 
         EmbeddedChannel rejected = new EmbeddedChannel(server.newChannelHandler());
-        rejected.writeInbound(Unpooled.wrappedBuffer((
-                "GET /ws HTTP/1.1\r\nHost: embedded\r\nOrigin: http://evil.example\r\n"
-                + "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        rejected.writeInbound(Unpooled.wrappedBuffer(wsHandshake("embedded", "http://evil.example", auth.issueToken())
             .getBytes(StandardCharsets.ISO_8859_1)
         ));
         String forbidden = readHttpResponse(rejected);
@@ -598,12 +541,7 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
     void testWebSocketAcceptHeaderAndControlFrames() {
         TestServer server = newTestServer(new RecordingDelegate());
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
-        ch.writeInbound(Unpooled.wrappedBuffer(("GET /ws HTTP/1.1\r\nHost: embedded\r\n"
-                + "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
-                + "Sec-WebSocket-Protocol: vistrel, "
-                + auth.issueToken()
-                + "\r\n\r\n")
+        ch.writeInbound(Unpooled.wrappedBuffer(wsHandshake("embedded", null, auth.issueToken())
             .getBytes(StandardCharsets.ISO_8859_1)
         ));
         String accept = readHttpResponse(ch);
@@ -612,17 +550,7 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
                 "Sec-WebSocket-Accept 必须符合 RFC 6455: " + accept
         );
 
-        byte[] ping = new byte[] {
-                (byte) 0x89,
-                (byte) 0x82,
-                MASK[0],
-                MASK[1],
-                MASK[2],
-                MASK[3],
-                (byte) ('h' ^ MASK[0]),
-                (byte) ('i' ^ MASK[1])
-        };
-        ch.writeInbound(Unpooled.wrappedBuffer(ping));
+        ch.writeInbound(Unpooled.wrappedBuffer(maskedFrame(0x9, new byte[] {'h', 'i'})));
         ByteBuf pong = ch.readOutbound();
         Assertions.assertNotNull(pong, "Ping 必须回 Pong");
         byte[] pongBytes = new byte[pong.readableBytes()];
@@ -632,17 +560,7 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
         Assertions.assertEquals(0x02, pongBytes[1] & 0xFF, "Pong 必须无掩码且长度为 2");
         Assertions.assertEquals("hi", new String(pongBytes, 2, 2, StandardCharsets.US_ASCII));
 
-        byte[] close = new byte[] {
-                (byte) 0x88,
-                (byte) 0x82,
-                MASK[0],
-                MASK[1],
-                MASK[2],
-                MASK[3],
-                (byte) (0x03 ^ MASK[0]),
-                (byte) (0xE8 ^ MASK[1])
-        };
-        ch.writeInbound(Unpooled.wrappedBuffer(close));
+        ch.writeInbound(Unpooled.wrappedBuffer(maskedFrame(0x8, new byte[] {0x03, (byte) 0xE8})));
         ByteBuf closeReply = ch.readOutbound();
         Assertions.assertNotNull(closeReply, "Close 必须回 Close 帧");
         Assertions.assertEquals(0x88, closeReply.readUnsignedByte(), "应答必须为 Close 操作码");

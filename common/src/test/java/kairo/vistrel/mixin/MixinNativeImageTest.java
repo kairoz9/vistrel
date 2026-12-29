@@ -12,26 +12,26 @@ import org.junit.jupiter.api.io.TempDir;
  * 截图写入过滤与下载名策略测试
  */
 public class MixinNativeImageTest {
-    private static Method isScreenshotInDirectory;
-    private static Method screenshotDownloadName;
+    private static Method isScreenshotInDirectoryMethod;
+    private static Method screenshotDownloadNameMethod;
     @TempDir
     Path tempDir;
 
     @BeforeAll
     static void reflectPrivateHelpers() throws Exception {
-        isScreenshotInDirectory = MixinNativeImage.class
+        isScreenshotInDirectoryMethod = MixinNativeImage.class
             .getDeclaredMethod("isScreenshotInDirectory", Path.class, Path.class);
-        isScreenshotInDirectory.setAccessible(true);
-        screenshotDownloadName = MixinNativeImage.class.getDeclaredMethod("screenshotDownloadName", Path.class);
-        screenshotDownloadName.setAccessible(true);
+        isScreenshotInDirectoryMethod.setAccessible(true);
+        screenshotDownloadNameMethod = MixinNativeImage.class.getDeclaredMethod("screenshotDownloadName", Path.class);
+        screenshotDownloadNameMethod.setAccessible(true);
     }
 
     private static boolean isScreenshotInDirectory(Path screenshotsDir, Path candidate) throws Exception {
-        return (boolean) isScreenshotInDirectory.invoke(null, screenshotsDir, candidate);
+        return (boolean) isScreenshotInDirectoryMethod.invoke(null, screenshotsDir, candidate);
     }
 
     private static String screenshotDownloadName(Path screenshotFile) throws Exception {
-        return (String) screenshotDownloadName.invoke(null, screenshotFile);
+        return (String) screenshotDownloadNameMethod.invoke(null, screenshotFile);
     }
 
     @Test

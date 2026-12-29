@@ -71,6 +71,10 @@ function chunk(text) {
     return new Blob([text]);
 }
 
+function feed(text) {
+    recorders.at(-1).ondataavailable({ data: chunk(text) });
+}
+
 function makeCapture({ retention = keepAll(), inbound = null, videoTrack = makeTrack(), audioTrack = null } = {}) {
     const chunkCalls = [];
     const stopped = [];
@@ -86,9 +90,11 @@ function makeCapture({ retention = keepAll(), inbound = null, videoTrack = makeT
 
 beforeEach(() => {
     installMediaStub({ supported: ['video/mp4;codecs="avc1.640028,mp4a.40.2"'] });
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
 });
 
 afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     localStorage.clear();
@@ -158,8 +164,8 @@ describe("CaptureController 分片与停止路径", () => {
     it("分片进入保留策略并通知 onChunk", () => {
         const { capture, chunkCalls } = makeCapture();
         capture.start();
-        recorders[0].ondataavailable({ data: chunk("a") });
-        recorders[0].ondataavailable({ data: chunk("b") });
+        feed("a");
+        feed("b");
         expect(chunkCalls).toHaveLength(2);
         const blob = capture.takeBlob();
         expect(blob.size).toBe(2);
@@ -177,8 +183,8 @@ describe("CaptureController 分片与停止路径", () => {
     it("停止交付合成 Blob 后幂等：多路触发只收尾一次", () => {
         const { capture, stopped } = makeCapture();
         capture.start();
-        recorders[0].ondataavailable({ data: chunk("a") });
-        recorders[0].ondataavailable({ data: chunk("b") });
+        feed("a");
+        feed("b");
         capture.stop("user");
         capture.stop("user");
         capture.stop("error");
@@ -193,7 +199,7 @@ describe("CaptureController 分片与停止路径", () => {
         const { capture, chunkCalls, stopped } = makeCapture();
         capture.start();
         capture.stop("user");
-        recorders[0].ondataavailable({ data: chunk("late") });
+        feed("late");
         expect(chunkCalls).toHaveLength(0);
         expect(stopped).toHaveLength(1);
     });
@@ -227,9 +233,9 @@ describe("CaptureController 分片与停止路径", () => {
     it("takeBlob 非破坏：连续取用不消耗缓冲", () => {
         const { capture } = makeCapture();
         capture.start();
-        recorders[0].ondataavailable({ data: chunk("a") });
+        feed("a");
         expect(capture.takeBlob().size).toBe(1);
-        recorders[0].ondataavailable({ data: chunk("b") });
+        feed("b");
         expect(capture.takeBlob().size).toBe(2);
     });
 });
@@ -272,18 +278,14 @@ describe("windowOf 留存策略", () => {
 
     it("超出墙钟窗口的分片被逐出且字节数随之递减", () => {
         vi.useFakeTimers({ toFake: ["Date"] });
-        try {
-            const keeper = windowOf(60_000);
-            keeper.push(chunk("init")); // 4B
-            keeper.push(chunk("abcdef")); // 6B
-            expect(keeper.bytes).toBe(10);
-            vi.advanceTimersByTime(70_000);
-            keeper.push(chunk("xy")); // 2B，此时 c1 已过期逐出
-            expect(keeper.take()).toHaveLength(2);
-            expect(keeper.bytes).toBe(6);
-        } finally {
-            vi.useRealTimers();
-        }
+        const keeper = windowOf(60_000);
+        keeper.push(chunk("init")); // 4B
+        keeper.push(chunk("abcdef")); // 6B
+        expect(keeper.bytes).toBe(10);
+        vi.advanceTimersByTime(70_000);
+        keeper.push(chunk("xy")); // 2B，此时 c1 已过期逐出
+        expect(keeper.take()).toHaveLength(2);
+        expect(keeper.bytes).toBe(6);
     });
 
     it("reset 清空 init 与窗口", () => {
@@ -324,34 +326,32 @@ describe("RecordingController", () => {
     }
 
     it("停止后落盘：文件名带时间戳，保存回调带体积与原因", () => {
-        const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
         const { controller, states, saved, errors } = makeRecorderController();
         expect(controller.start()).toBeUndefined();
-        recorders.at(-1).ondataavailable({ data: chunk("ab") });
+        feed("ab");
         expect(states.at(-1).active).toBe(true);
         expect(states.at(-1).text).toMatch(/^REC /);
         controller.stop("user");
         expect(states.at(-1).active).toBe(false);
         expect(errors).toHaveLength(0);
         expect(saved).toEqual([{ sizeText: "0 KB", reason: "user" }]);
-        const anchor = clickSpy.mock.instances[0];
+        const anchor = vi.mocked(HTMLAnchorElement.prototype.click).mock.instances[0];
         expect(anchor.download).toBe("vistrel_2026-10-31_18-06-28.mp4");
     });
 
     it("未录制到内容时不落盘并报错", () => {
-        const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
         const { controller, saved, errors } = makeRecorderController();
         controller.start();
         controller.stop("user");
         expect(errors).toEqual(["未录制到内容，未生成文件"]);
         expect(saved).toHaveLength(0);
-        expect(clickSpy).not.toHaveBeenCalled();
+        expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
     });
 
     it("会话拆除按 interrupted 落盘", () => {
         const { controller, saved } = makeRecorderController();
         controller.start();
-        recorders.at(-1).ondataavailable({ data: chunk("ab") });
+        feed("ab");
         controller.handleSessionTornDown();
         expect(saved[0].reason).toBe("interrupted");
     });
@@ -359,7 +359,7 @@ describe("RecordingController", () => {
     it("轨道 ended 在用户未喊停时按 interrupted 归因", () => {
         const { controller, saved } = makeRecorderController();
         controller.start();
-        recorders.at(-1).ondataavailable({ data: chunk("ab") });
+        feed("ab");
         recorders.at(-1).stream.tracks[0].emit("ended");
         expect(saved[0].reason).toBe("interrupted");
     });
@@ -419,9 +419,9 @@ describe("ReplayClipController", () => {
         vi.advanceTimersByTime(1000);
         expect(recorders).toHaveLength(1);
         expect(recorders[0].timeslice).toBe(1000);
-        recorders[0].ondataavailable({ data: chunk("init") });
+        feed("init");
         expect(bufferStates.at(-1)).toEqual({ active: false, reason: "回放缓冲就绪中…" });
-        recorders[0].ondataavailable({ data: chunk("c1") });
+        feed("c1");
         expect(bufferStates.at(-1)).toEqual({ active: true, reason: "" });
     });
 
@@ -437,27 +437,25 @@ describe("ReplayClipController", () => {
         controller.handleVideoTrack(videoTrack);
         controller.handleAudioTrack(makeTrack("audio"));
         expect(controller.capture.isActive).toBe(true);
-        const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
         controller.setEnabled(false);
         expect(controller.isEnabled()).toBe(false);
         expect(localStorage.getItem("vistrel_replay_enabled")).toBe("0");
         expect(controller.capture.isActive).toBe(false);
-        expect(clickSpy).not.toHaveBeenCalled();
+        expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
         // 关闭态保存剪辑：缓冲已弃置，提示未就绪
         controller.saveClip();
         expect(notes.at(-1)).toEqual({ msg: "回放缓冲尚未就绪", isError: true });
     });
 
     it("会话拆除静默弃置：不合成、不下载", () => {
-        const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
         const { controller, videoTrack, notes } = makeClipController();
         controller.handleVideoTrack(videoTrack);
         controller.handleAudioTrack(makeTrack("audio"));
-        recorders[0].ondataavailable({ data: chunk("init") });
-        recorders[0].ondataavailable({ data: chunk("c1") });
+        feed("init");
+        feed("c1");
         controller.handleSessionTornDown();
         expect(controller.capture.isActive).toBe(false);
-        expect(clickSpy).not.toHaveBeenCalled();
+        expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
         expect(notes).toHaveLength(0);
     });
 

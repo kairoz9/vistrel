@@ -180,7 +180,7 @@ class DownloadHttpEndpointTest extends SignalingTestSupport {
     }
 
     /**
-     * T5：DefaultFileRegion 在写出失败（异步失败与同步抛出）时 refCnt 归零，连接关闭
+     * T5：DefaultFileRegion 在写出失败时 refCnt 归零，连接关闭
      */
     @Test
     void testFileRegionReleasedOnWriteFailure() throws IOException {

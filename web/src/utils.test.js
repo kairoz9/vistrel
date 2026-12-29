@@ -65,11 +65,6 @@ describe("formatSize", () => {
 });
 
 describe("copyTextWithFallback", () => {
-    afterEach(() => {
-        vi.restoreAllMocks();
-        vi.unstubAllGlobals();
-    });
-
     /** 控制两条写入路径的可用性：安全上下文开关 + Clipboard API 存否 */
     function setClipboardEnv({ secure, clipboardWriteText }) {
         Object.defineProperty(window, "isSecureContext", { configurable: true, value: secure });

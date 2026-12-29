@@ -11,6 +11,8 @@ import org.junit.jupiter.api.Test;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -234,6 +236,38 @@ public class CaptureCascadeTest {
         return sched;
     }
 
+    private static final class RecordingScheduler extends VideoCaptureScheduler {
+        final List<FakePipeline> createdVrams = new ArrayList<>();
+        final List<FakePipeline> createdRams = new ArrayList<>();
+
+        RecordingScheduler(FakeEncoderChannel channel, boolean vramDirectEnabled, FakeClock clock, TestState state) {
+            this(channel, () -> vramDirectEnabled, clock, state);
+        }
+
+        RecordingScheduler(FakeEncoderChannel channel, BooleanSupplier vramCapable, FakeClock clock, TestState state) {
+            super(channel, vramCapable, new FramePacingThrottler(60, clock), state);
+        }
+
+        @Override
+        protected FrameSource createVramPipeline(int width, int height, SessionServer.EncoderGeneration generation) {
+            FakeVramPipeline p = new FakeVramPipeline(width, height, true, null);
+            createdVrams.add(p);
+            return p;
+        }
+
+        @Override
+        protected FrameSource createRamPipeline(int width, int height) {
+            FakePipeline p = new FakePipeline(width, height, true, null);
+            createdRams.add(p);
+            return p;
+        }
+
+        @Override
+        protected void rebindVramPipeline(FrameSource pipeline, SessionServer.EncoderGeneration generation) {
+            ((FakeVramPipeline) pipeline).rebind(generation);
+        }
+    }
+
     @Test
     void testVramDirectAcceptedSkipsRamReadback() {
         FakeEncoderChannel channel = new FakeEncoderChannel();
@@ -359,29 +393,13 @@ public class CaptureCascadeTest {
     @Test
     void testRebindFailureDemotesToRamAndClosesPipeline() {
         FakeEncoderChannel channel = new FakeEncoderChannel();
-        FakeVramPipeline vram = new FakeVramPipeline(1920, 1080, true, null);
-        FakePipeline ram = new FakePipeline(1920, 1080, true, null);
         FakeClock clock = new FakeClock();
         TestState state = new TestState();
-        VideoCaptureScheduler capture =
-                new VideoCaptureScheduler(channel, true, new FramePacingThrottler(60, clock), state) {
-            @Override
-            protected FrameSource createVramPipeline(int width, int height, SessionServer.EncoderGeneration generation) {
-                return vram;
-            }
-
-            @Override
-            protected FrameSource createRamPipeline(int width, int height) {
-                return ram;
-            }
-
-            @Override
-            protected void rebindVramPipeline(FrameSource pipeline, SessionServer.EncoderGeneration generation) {
-                ((FakeVramPipeline) pipeline).rebind(generation);
-            }
-        };
+        RecordingScheduler capture = new RecordingScheduler(channel, true, clock, state);
         state.live("vulkan_video", 1920, 1080, 60);
         capture.applySessionState();
+        FakeVramPipeline vram = (FakeVramPipeline) capture.createdVrams.get(0);
+        FakePipeline ram = capture.createdRams.get(0);
 
         vram.rebindException = new IllegalStateException("测试：重新绑定失败");
         state.newOffer("vulkan_video", "H264", 1920, 1080, 60);
@@ -410,29 +428,13 @@ public class CaptureCascadeTest {
         FakeClock clock = new FakeClock();
         boolean[] capsReady = {false};
         int[] evaluations = {0};
-        List<FakePipeline> createdVrams = new ArrayList<>();
-        List<FakePipeline> createdRams = new ArrayList<>();
-
         TestState state = new TestState();
-        VideoCaptureScheduler capture =
-                new VideoCaptureScheduler(channel, () -> {
+        RecordingScheduler capture = new RecordingScheduler(channel, () -> {
             evaluations[0]++;
             return capsReady[0];
-        }, new FramePacingThrottler(60, clock), state) {
-            @Override
-            protected FrameSource createVramPipeline(int width, int height, SessionServer.EncoderGeneration generation) {
-                FakeVramPipeline p = new FakeVramPipeline(width, height, true, null);
-                createdVrams.add(p);
-                return p;
-            }
-
-            @Override
-            protected FrameSource createRamPipeline(int width, int height) {
-                FakePipeline p = new FakePipeline(width, height, true, null);
-                createdRams.add(p);
-                return p;
-            }
-        };
+        }, clock, state);
+        List<FakePipeline> createdVrams = capture.createdVrams;
+        List<FakePipeline> createdRams = capture.createdRams;
         Assertions.assertEquals(0, evaluations[0], "显存直通能力不得在构造期求值");
 
         state.live("vulkan_video", 1920, 1080, 60);
@@ -487,28 +489,12 @@ public class CaptureCascadeTest {
 
     @Test
     void testProfileDynamicallyUpdatedInstantly() {
-        List<FakePipeline> createdVrams = new ArrayList<>();
-        List<FakePipeline> createdRams = new ArrayList<>();
         FakeEncoderChannel channel = new FakeEncoderChannel();
         FakeClock clock = new FakeClock();
-
         TestState state = new TestState();
-        VideoCaptureScheduler capture =
-                new VideoCaptureScheduler(channel, true, new FramePacingThrottler(60, clock), state) {
-            @Override
-            protected FrameSource createVramPipeline(int width, int height, SessionServer.EncoderGeneration generation) {
-                FakeVramPipeline p = new FakeVramPipeline(width, height, true, null);
-                createdVrams.add(p);
-                return p;
-            }
-
-            @Override
-            protected FrameSource createRamPipeline(int width, int height) {
-                FakePipeline p = new FakePipeline(width, height, true, null);
-                createdRams.add(p);
-                return p;
-            }
-        };
+        RecordingScheduler capture = new RecordingScheduler(channel, true, clock, state);
+        List<FakePipeline> createdVrams = capture.createdVrams;
+        List<FakePipeline> createdRams = capture.createdRams;
 
         state.live("vulkan_video", 1920, 1080, 60);
         capture.applySessionState();
@@ -539,27 +525,11 @@ public class CaptureCascadeTest {
      */
     @Test
     void testFpsOnlyChangeReusesPipelines() {
-        List<FakePipeline> createdVrams = new ArrayList<>();
-        List<FakePipeline> createdRams = new ArrayList<>();
         FakeEncoderChannel channel = new FakeEncoderChannel();
-
         TestState state = new TestState();
-        VideoCaptureScheduler capture =
-                new VideoCaptureScheduler(channel, true, new FramePacingThrottler(60, new FakeClock()), state) {
-            @Override
-            protected FrameSource createVramPipeline(int width, int height, SessionServer.EncoderGeneration generation) {
-                FakeVramPipeline p = new FakeVramPipeline(width, height, true, null);
-                createdVrams.add(p);
-                return p;
-            }
-
-            @Override
-            protected FrameSource createRamPipeline(int width, int height) {
-                FakePipeline p = new FakePipeline(width, height, true, null);
-                createdRams.add(p);
-                return p;
-            }
-        };
+        RecordingScheduler capture = new RecordingScheduler(channel, true, new FakeClock(), state);
+        List<FakePipeline> createdVrams = capture.createdVrams;
+        List<FakePipeline> createdRams = capture.createdRams;
 
         state.live("vulkan_video", 1920, 1080, 60);
         capture.applySessionState();
@@ -589,34 +559,10 @@ public class CaptureCascadeTest {
      */
     @Test
     void testNewOfferAtSameGeometryRebindsVramInPlace() {
-        List<FakePipeline> createdVrams = new ArrayList<>();
-        List<FakePipeline> createdRams = new ArrayList<>();
         TestState state = new TestState();
-        VideoCaptureScheduler capture = new VideoCaptureScheduler(
-                new FakeEncoderChannel(),
-                true,
-                new FramePacingThrottler(60, new FakeClock()),
-                state
-        ) {
-            @Override
-            protected FrameSource createVramPipeline(int width, int height, SessionServer.EncoderGeneration generation) {
-                FakeVramPipeline p = new FakeVramPipeline(width, height, true, null);
-                createdVrams.add(p);
-                return p;
-            }
-
-            @Override
-            protected FrameSource createRamPipeline(int width, int height) {
-                FakePipeline p = new FakePipeline(width, height, true, null);
-                createdRams.add(p);
-                return p;
-            }
-
-            @Override
-            protected void rebindVramPipeline(FrameSource pipeline, SessionServer.EncoderGeneration generation) {
-                ((FakeVramPipeline) pipeline).rebind(generation);
-            }
-        };
+        RecordingScheduler capture = new RecordingScheduler(new FakeEncoderChannel(), true, new FakeClock(), state);
+        List<FakePipeline> createdVrams = capture.createdVrams;
+        List<FakePipeline> createdRams = capture.createdRams;
 
         state.live("vulkan_video", 1920, 1080, 60);
         capture.applySessionState();
@@ -640,31 +586,9 @@ public class CaptureCascadeTest {
      */
     @Test
     void testCodecChangeAtSameGeometryRebindsVramInPlace() {
-        List<FakePipeline> createdVrams = new ArrayList<>();
         TestState state = new TestState();
-        VideoCaptureScheduler capture = new VideoCaptureScheduler(
-                new FakeEncoderChannel(),
-                true,
-                new FramePacingThrottler(60, new FakeClock()),
-                state
-        ) {
-            @Override
-            protected FrameSource createVramPipeline(int width, int height, SessionServer.EncoderGeneration generation) {
-                FakeVramPipeline p = new FakeVramPipeline(width, height, true, null);
-                createdVrams.add(p);
-                return p;
-            }
-
-            @Override
-            protected FrameSource createRamPipeline(int width, int height) {
-                return new FakePipeline(width, height, true, null);
-            }
-
-            @Override
-            protected void rebindVramPipeline(FrameSource pipeline, SessionServer.EncoderGeneration generation) {
-                ((FakeVramPipeline) pipeline).rebind(generation);
-            }
-        };
+        RecordingScheduler capture = new RecordingScheduler(new FakeEncoderChannel(), true, new FakeClock(), state);
+        List<FakePipeline> createdVrams = capture.createdVrams;
 
         state.live("vulkan_video", 1920, 1080, 60);
         capture.applySessionState();
@@ -682,29 +606,11 @@ public class CaptureCascadeTest {
      */
     @Test
     void testSoftwareBackendSkipsVramWithoutRestart() {
-        List<FakePipeline> createdVrams = new ArrayList<>();
         FakeEncoderChannel channel = new FakeEncoderChannel();
-        java.util.concurrent.atomic.AtomicInteger restarts = new java.util.concurrent.atomic.AtomicInteger();
+        AtomicInteger restarts = new AtomicInteger();
         TestState state = new TestState();
-        VideoCaptureScheduler capture =
-                new VideoCaptureScheduler(channel, true, new FramePacingThrottler(60, new FakeClock()), state) {
-            @Override
-            protected FrameSource createVramPipeline(int width, int height, SessionServer.EncoderGeneration generation) {
-                FakeVramPipeline p = new FakeVramPipeline(width, height, true, null);
-                createdVrams.add(p);
-                return p;
-            }
-
-            @Override
-            protected FrameSource createRamPipeline(int width, int height) {
-                return new FakePipeline(width, height, true, null);
-            }
-
-            @Override
-            protected void rebindVramPipeline(FrameSource pipeline, SessionServer.EncoderGeneration generation) {
-                ((FakeVramPipeline) pipeline).rebind(generation);
-            }
-        };
+        RecordingScheduler capture = new RecordingScheduler(channel, true, new FakeClock(), state);
+        List<FakePipeline> createdVrams = capture.createdVrams;
         capture.setEncoderStallListener(restarts::incrementAndGet);
         state.live("software", 1920, 1080, 60);
         capture.applySessionState();
@@ -715,27 +621,11 @@ public class CaptureCascadeTest {
 
     @Test
     void testSessionLifecycleReplacesPipelinesOnSessionChange() {
-        List<FakePipeline> createdVrams = new ArrayList<>();
-        List<FakePipeline> createdRams = new ArrayList<>();
         FakeEncoderChannel channel = new FakeEncoderChannel();
-
         TestState state = new TestState();
-        VideoCaptureScheduler mgr =
-                new VideoCaptureScheduler(channel, true, new FramePacingThrottler(60, new FakeClock()), state) {
-            @Override
-            protected FrameSource createVramPipeline(int width, int height, SessionServer.EncoderGeneration generation) {
-                FakeVramPipeline p = new FakeVramPipeline(width, height, true, null);
-                createdVrams.add(p);
-                return p;
-            }
-
-            @Override
-            protected FrameSource createRamPipeline(int width, int height) {
-                FakePipeline p = new FakePipeline(width, height, true, null);
-                createdRams.add(p);
-                return p;
-            }
-        };
+        RecordingScheduler mgr = new RecordingScheduler(channel, true, new FakeClock(), state);
+        List<FakePipeline> createdVrams = mgr.createdVrams;
+        List<FakePipeline> createdRams = mgr.createdRams;
         // 未连接时无 pipeline
         Assertions.assertFalse(mgr.capture(), "无会话时 capture 返回 false");
         Assertions.assertEquals(0, createdVrams.size());
@@ -758,29 +648,10 @@ public class CaptureCascadeTest {
      */
     @Test
     void testCaptureReconcilesSessionWithoutListenerWakeup() {
-        List<FakePipeline> createdVrams = new ArrayList<>();
-        List<FakePipeline> createdRams = new ArrayList<>();
         TestState state = new TestState();
-        VideoCaptureScheduler capture = new VideoCaptureScheduler(
-                new FakeEncoderChannel(),
-                true,
-                new FramePacingThrottler(60, new FakeClock()),
-                state
-        ) {
-            @Override
-            protected FrameSource createVramPipeline(int width, int height, SessionServer.EncoderGeneration generation) {
-                FakeVramPipeline p = new FakeVramPipeline(width, height, true, null);
-                createdVrams.add(p);
-                return p;
-            }
-
-            @Override
-            protected FrameSource createRamPipeline(int width, int height) {
-                FakePipeline p = new FakePipeline(width, height, true, null);
-                createdRams.add(p);
-                return p;
-            }
-        };
+        RecordingScheduler capture = new RecordingScheduler(new FakeEncoderChannel(), true, new FakeClock(), state);
+        List<FakePipeline> createdVrams = capture.createdVrams;
+        List<FakePipeline> createdRams = capture.createdRams;
 
         state.live("vulkan_video", 1920, 1080, 60);
         // 不调用 applySessionState：capture 必须在动作点自行对账

@@ -459,6 +459,79 @@ mod test_support {
     use ash::vk;
 
     use super::device::VideoDevice;
+    use super::{CodecCaps, SessionConfig, VulkanEncoder, VulkanInstance};
+    use crate::encode::VideoCodec;
+
+    /// 建测试实例，不可用时打印原因并返回 `None`（调用方据此跳过测试）
+    pub(crate) fn context(app: &str) -> Option<VulkanInstance> {
+        match VulkanInstance::new(app) {
+            Ok(ctx) => Some(ctx),
+            Err(_) => {
+                println!("Vulkan 不可用，跳过");
+                None
+            }
+        }
+    }
+
+    /// 探测指定 codec 能力
+    pub(crate) fn caps(ctx: &VulkanInstance, codec: VideoCodec, label: &str) -> Option<CodecCaps> {
+        match super::codec::caps::probe_codec(ctx, codec) {
+            Ok(caps) => Some(caps),
+            Err(e) => {
+                println!("{label} 能力探测失败，跳过: {e}");
+                None
+            }
+        }
+    }
+
+    /// 创建测试逻辑设备
+    pub(crate) fn device(ctx: &VulkanInstance, codec: VideoCodec) -> Option<VideoDevice> {
+        match VideoDevice::new(ctx, codec) {
+            Ok(device) => Some(device),
+            Err(e) => {
+                println!("设备创建失败，跳过: {e}");
+                None
+            }
+        }
+    }
+
+    /// 测试用实例 + 能力 + 设备三件套
+    pub(crate) fn setup(
+        app: &str,
+        codec: VideoCodec,
+        label: &str,
+    ) -> Option<(VulkanInstance, CodecCaps, VideoDevice)> {
+        let ctx = context(app)?;
+        let caps = caps(&ctx, codec, label)?;
+        let device = device(&ctx, codec)?;
+        Some((ctx, caps, device))
+    }
+
+    /// 测试用静态会话配置
+    pub(crate) fn session_config(caps: &CodecCaps, gop: u32) -> Option<SessionConfig> {
+        match super::encoder::test_session_config(caps, gop) {
+            Ok(config) => Some(config),
+            Err(e) => {
+                println!("会话配置构造失败，跳过: {e}");
+                None
+            }
+        }
+    }
+
+    /// 测试用 Vulkan 编码器
+    pub(crate) fn encoder(
+        device: &VideoDevice,
+        caps: &CodecCaps,
+        gop: u32,
+    ) -> Option<VulkanEncoder> {
+        match super::encoder::test_vulkan_encoder(device, caps, gop) {
+            Ok(encoder) => Some(encoder),
+            Err(e) => {
+                println!("编码器初始化失败: {e}");
+                None
+            }
+        }
+    }
 
     /// 测试专用的一次性提交
     ///

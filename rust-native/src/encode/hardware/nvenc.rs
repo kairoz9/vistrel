@@ -592,8 +592,7 @@ impl VideoEncodeBackend for NvencBackend {
 mod tests {
     use super::*;
     use crate::encode::encoder::VideoEncodeBackend;
-    use crate::encode::pool::FramePool;
-    use crate::encode::pool::test_support::host_payload;
+    use crate::encode::pool::test_support::{host_payload, pool_with};
     use crate::encode::{StreamingProfile, VideoCodec};
 
     /// 分辨率切换必须产出新几何的可用码流
@@ -612,8 +611,7 @@ mod tests {
                     return;
                 }
             };
-        let pool = FramePool::new();
-        pool.attach(blocks);
+        let pool = pool_with(blocks);
 
         let mut failures = Vec::new();
         for (w, h) in [
@@ -666,8 +664,7 @@ mod tests {
         let (mut backend, blocks) =
             NvencBackend::new(profile, VideoCodec::Av1, Arc::new(StageCell::new()))
                 .expect("1392x784@240 AV1 初始化不得因 level 被拒");
-        let pool = FramePool::new();
-        pool.attach(blocks);
+        let pool = pool_with(blocks);
 
         let payload = host_payload(&pool, vec![0u8; 1392 * 784 * 3 / 2]);
         let (nalu, is_key) = backend.encode(&payload, true, 1).expect("编码必须成功");
@@ -835,8 +832,7 @@ mod tests {
                         continue;
                     }
                 };
-            let pool = FramePool::new();
-            pool.attach(blocks);
+            let pool = pool_with(blocks);
 
             // 输入一律 NV12：Y 平面 + 交织 UV 平面
             let frame_bytes = vec![128u8; width * height * 3 / 2];
@@ -871,8 +867,7 @@ mod tests {
                     return;
                 }
             };
-        let pool = FramePool::new();
-        pool.attach(blocks);
+        let pool = pool_with(blocks);
 
         // 输入一律 NV12：Y 平面 + 交织 UV 平面
         let frame_bytes = vec![128u8; width * height * 3 / 2];

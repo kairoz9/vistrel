@@ -3,13 +3,9 @@ package kairo.vistrel.streaming.http.endpoints;
 import kairo.vistrel.streaming.signaling.SignalingTestSupport;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
-import io.netty.buffer.ByteBuf;
-import io.netty.buffer.Unpooled;
-import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
-import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 /**
@@ -42,16 +38,6 @@ class HttpEndpointsTest extends SignalingTestSupport {
     @Test
     void testStaticFileDirectoryTraversalBlocked() {
         TestServer server = newTestServer(new RecordingDelegate());
-        EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
-        ch.writeInbound(Unpooled.wrappedBuffer("GET /../secret.txt HTTP/1.1\r\nHost: embedded\r\n\r\n"
-            .getBytes(StandardCharsets.ISO_8859_1)
-        ));
-        ByteBuf resp = awaitResponse(ch);
-        Assertions.assertNotNull(resp);
-        Assertions.assertTrue(
-                resp.toString(StandardCharsets.ISO_8859_1).startsWith("HTTP/1.1 403"),
-                "目录穿越请求必须 403 Forbidden"
-        );
-        resp.release();
+        Assertions.assertTrue(httpGet(server, "/../secret.txt").startsWith("HTTP/1.1 403"), "目录穿越请求必须 403 Forbidden");
     }
 }

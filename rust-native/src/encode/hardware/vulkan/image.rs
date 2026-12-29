@@ -28,7 +28,7 @@ use super::sync::{
 };
 
 #[cfg(test)]
-use crate::encode::hardware::vulkan::test_support::run_oneshot;
+use crate::encode::hardware::vulkan::test_support::{self, run_oneshot};
 use crate::encode::nv12_len;
 
 /// 建一张设备本地图所需的全部参数
@@ -737,30 +737,57 @@ fn plane_copy_regions(extent: vk::Extent2D) -> [vk::BufferImageCopy; 2] {
 mod tests {
     use super::*;
     use crate::encode::VideoCodec;
-    use crate::encode::hardware::vulkan::codec::caps;
-    use crate::encode::hardware::vulkan::context::VulkanInstance;
+
+    /// Y 平面逐字节梯度 + UV 平面交织梯度：拷贝错位与平面颠倒都会在比对里暴露
+    fn test_nv12(extent: vk::Extent2D) -> Vec<u8> {
+        let pixels = extent.width as usize * extent.height as usize;
+        let mut nv12 = vec![0u8; frame_bytes(extent)];
+        for (i, value) in nv12[..pixels].iter_mut().enumerate() {
+            *value = (i % 251) as u8;
+        }
+        for (i, value) in nv12[pixels..].iter_mut().enumerate() {
+            *value = if i % 2 == 0 { 128 } else { (i % 127) as u8 };
+        }
+        nv12
+    }
+
+    /// 整帧逐字节梯度：行距或平面偏移算错都会在比对里暴露
+    fn test_nv12_bytes(extent: vk::Extent2D) -> Vec<u8> {
+        let mut src = vec![0u8; frame_bytes(extent)];
+        for (i, byte) in src.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        src
+    }
+
+    /// 上传 → 污染暂存缓冲 → 读回；任一步失败即打印并返回 None
+    fn roundtrip(image: &mut Nv12Image, src: &[u8]) -> Option<Vec<u8>> {
+        if let Err(e) = image.upload_blocking(src) {
+            println!("上传失败: {e}");
+            return None;
+        }
+        // 读回前先污染暂存缓冲：否则「上传跳过某平面 + 读回也跳过」会互相掩护
+        if let Err(e) = image.poison_staging() {
+            println!("暂存缓冲污染失败: {e}");
+            return None;
+        }
+        match image.readback_blocking() {
+            Ok(back) => Some(back),
+            Err(e) => {
+                println!("读回失败: {e}");
+                None
+            }
+        }
+    }
 
     /// NV12 整帧上传后原样读回，布局在 `VIDEO_ENCODE_SRC_KHR` 与 `TRANSFER_SRC` 之间往返
     #[test]
     #[ignore = "requires GPU"]
     fn test_vulkan_video_nv12_image_roundtrip() {
-        let Ok(ctx) = VulkanInstance::new("Vistrel-S1c") else {
-            println!("Vulkan 不可用，跳过");
+        let Some((_ctx, caps, device)) =
+            test_support::setup("Vistrel-S1c", VideoCodec::H264, "H.264")
+        else {
             return;
-        };
-        let caps = match caps::probe_codec(&ctx, VideoCodec::H264) {
-            Ok(caps) => caps,
-            Err(e) => {
-                println!("H.264 能力探测失败，跳过: {e}");
-                return;
-            }
-        };
-        let device = match VideoDevice::new(&ctx, VideoCodec::H264) {
-            Ok(device) => device,
-            Err(e) => {
-                println!("设备创建失败，跳过: {e}");
-                return;
-            }
         };
         let extent = match caps.align_extent(1920, 1080) {
             Ok(extent) => extent,
@@ -777,32 +804,10 @@ mod tests {
             }
         };
 
-        // 造一帧有梯度的 NV12：拷贝错位、平面顺序颠倒都会在比对里暴露
         let size = frame_bytes(extent);
-        let pixels = extent.width as usize * extent.height as usize;
-        let mut nv12 = vec![0u8; size];
-        for (i, value) in nv12[..pixels].iter_mut().enumerate() {
-            *value = (i % 251) as u8;
-        }
-        for (i, value) in nv12[pixels..].iter_mut().enumerate() {
-            *value = if i % 2 == 0 { 128 } else { (i % 127) as u8 };
-        }
-
-        if let Err(e) = image.upload_blocking(&nv12) {
-            println!("上传失败: {e}");
+        let nv12 = test_nv12(extent);
+        let Some(back) = roundtrip(&mut image, &nv12) else {
             return;
-        }
-        // 读回前先污染暂存缓冲：否则「上传跳过某平面 + 读回也跳过」会互相掩护
-        if let Err(e) = image.poison_staging() {
-            println!("暂存缓冲污染失败: {e}");
-            return;
-        }
-        let back = match image.readback_blocking() {
-            Ok(back) => back,
-            Err(e) => {
-                println!("读回失败: {e}");
-                return;
-            }
         };
 
         assert_eq!(back.len(), nv12.len(), "读回长度必须一致");
@@ -818,23 +823,10 @@ mod tests {
     #[test]
     #[ignore = "requires GPU"]
     fn test_vulkan_video_nv12_image_uploads_coded_frame_verbatim() {
-        let Ok(ctx) = VulkanInstance::new("Vistrel-S1c-pad") else {
-            println!("Vulkan 不可用，跳过");
+        let Some((_ctx, caps, device)) =
+            test_support::setup("Vistrel-S1c-pad", VideoCodec::H264, "H.264")
+        else {
             return;
-        };
-        let caps = match caps::probe_codec(&ctx, VideoCodec::H264) {
-            Ok(caps) => caps,
-            Err(e) => {
-                println!("H.264 能力探测失败，跳过: {e}");
-                return;
-            }
-        };
-        let device = match VideoDevice::new(&ctx, VideoCodec::H264) {
-            Ok(device) => device,
-            Err(e) => {
-                println!("设备创建失败，跳过: {e}");
-                return;
-            }
         };
         // 1080p 只在高度方向补齐（1080 → 1088）；856x480 宽高都补齐（→ 896x512）
         for (width, height) in [(1920, 1080), (856, 480)] {
@@ -853,26 +845,9 @@ mod tests {
                 }
             };
 
-            // 每个字节都不同：行距或平面偏移算错都会在比对里暴露
-            let mut src = vec![0u8; frame_bytes(extent)];
-            for (i, byte) in src.iter_mut().enumerate() {
-                *byte = (i % 251) as u8;
-            }
-
-            if let Err(e) = image.upload_blocking(&src) {
-                println!("上传失败: {e}");
+            let src = test_nv12_bytes(extent);
+            let Some(back) = roundtrip(&mut image, &src) else {
                 return;
-            }
-            if let Err(e) = image.poison_staging() {
-                println!("暂存缓冲污染失败: {e}");
-                return;
-            }
-            let back = match image.readback_blocking() {
-                Ok(back) => back,
-                Err(e) => {
-                    println!("读回失败: {e}");
-                    return;
-                }
             };
 
             assert_eq!(back.len(), frame_bytes(extent), "读回长度必须是编码尺寸");
@@ -891,16 +866,11 @@ mod tests {
     #[test]
     #[ignore = "requires GPU"]
     fn test_vulkan_video_nv12_image_padding_is_not_part_of_frame() {
-        let Ok(ctx) = VulkanInstance::new("Vistrel-S1c-pad2") else {
-            println!("Vulkan 不可用，跳过");
+        let Some(ctx) = test_support::context("Vistrel-S1c-pad2") else {
             return;
         };
-        let device = match VideoDevice::new(&ctx, VideoCodec::H264) {
-            Ok(device) => device,
-            Err(e) => {
-                println!("设备创建失败，跳过: {e}");
-                return;
-            }
+        let Some(device) = test_support::device(&ctx, VideoCodec::H264) else {
+            return;
         };
         // 1366x768 不是 64 的倍数：分配尺寸补到 1408x768，编码尺寸保持 1366x768
         let coded = vk::Extent2D {
@@ -920,24 +890,9 @@ mod tests {
         };
         assert_eq!(image.extent(), coded, "对外只暴露编码尺寸");
 
-        let mut src = vec![0u8; frame_bytes(coded)];
-        for (i, byte) in src.iter_mut().enumerate() {
-            *byte = (i % 251) as u8;
-        }
-        if let Err(e) = image.upload_blocking(&src) {
-            println!("上传失败: {e}");
+        let src = test_nv12_bytes(coded);
+        let Some(back) = roundtrip(&mut image, &src) else {
             return;
-        }
-        if let Err(e) = image.poison_staging() {
-            println!("暂存缓冲污染失败: {e}");
-            return;
-        }
-        let back = match image.readback_blocking() {
-            Ok(back) => back,
-            Err(e) => {
-                println!("读回失败: {e}");
-                return;
-            }
         };
         assert_eq!(
             back.len(),

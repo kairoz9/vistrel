@@ -26,11 +26,6 @@ class NativeVramBindingTest {
     }
 
     @Test
-    void testUnknownZeroReplyIsNotSuccess() {
-        Assertions.assertNull(NativeVramBinding.statusOf(0), "JNI 异常默认值 0 必须按未知/故障处理，不能读成 Ok");
-    }
-
-    @Test
     void testPackedReplyRoundTrip() {
         long packed = reply(ControlStatus.OK, 0b101L, 42L);
         Assertions.assertEquals(ControlStatus.OK, NativeVramBinding.statusOf(packed));

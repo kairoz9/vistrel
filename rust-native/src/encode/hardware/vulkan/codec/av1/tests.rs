@@ -9,7 +9,7 @@ use crate::encode::hardware::vulkan::context::VulkanInstance;
 use crate::encode::hardware::vulkan::device::VideoDevice;
 use crate::encode::hardware::vulkan::encoder::VulkanEncoder;
 use crate::encode::hardware::vulkan::encoder::{
-    make_noisy_frame, test_session_config, test_session_config_with, test_vulkan_encoder,
+    make_noisy_frame, test_session_config_with, test_vulkan_encoder,
 };
 use crate::encode::hardware::vulkan::session::VideoSession;
 use crate::encode::hardware::vulkan::{codec::caps, test_support};
@@ -359,30 +359,12 @@ fn test_picture_flags() {
 #[test]
 #[ignore = "requires GPU"]
 fn test_vulkan_video_av1_session_parameters() {
-    let Ok(ctx) = VulkanInstance::new("Vistrel-S4d") else {
-        println!("Vulkan 不可用，跳过");
+    let Some((_ctx, caps, device)) = test_support::setup("Vistrel-S4d", VideoCodec::Av1, "AV1")
+    else {
         return;
     };
-    let caps = match caps::probe_codec(&ctx, VideoCodec::Av1) {
-        Ok(caps) => caps,
-        Err(e) => {
-            println!("AV1 能力探测失败，跳过: {e}");
-            return;
-        }
-    };
-    let device = match VideoDevice::new(&ctx, VideoCodec::Av1) {
-        Ok(device) => device,
-        Err(e) => {
-            println!("设备创建失败，跳过: {e}");
-            return;
-        }
-    };
-    let config = match test_session_config(&caps, 60) {
-        Ok(config) => config,
-        Err(e) => {
-            println!("会话配置构造失败，跳过: {e}");
-            return;
-        }
+    let Some(config) = test_support::session_config(&caps, 60) else {
+        return;
     };
     let session = match VideoSession::new(&device, &config) {
         Ok(session) => session,
@@ -416,115 +398,12 @@ fn test_vulkan_video_av1_session_parameters() {
     }
 }
 
-/// AV1 的 KEY + INTER 帧
-///
-/// 断言两件事：
-/// 1. **码流结构**：KEY 帧前面必须有 sequence header OBU（我们自己拼的），帧间帧不得
-///    重复携带序列头。AV1 没有起始码，切分要靠 OBU 头里的 leb128 长度。
-/// 2. **帧间帧不能灾难性地贵**（8 倍 KEY 以内）。这只是兜底 —— 「参考帧有没有被用上」
-///    **不能**用字节数判定：同内容 P 帧在 CBR 稳态下不会塌成几百字节，H.264 也一样
-///    （实测 KEY 6157 / P [8164, 4056, 6101]）。要判定参考链只能解码看画面，
-///    见 `test_vulkan_video_av1_static_sequence_stability` 写出的 `av1_stability.obu`。
-///
-/// 用例里同时跑一遍 H.264 作**对照**（只打印不断言）：它是「同一套调用顺序下正常编码器
-/// 长什么样」的标尺，换 codec 时先看它有没有变。
-#[test]
-#[ignore = "requires GPU"]
-fn test_vulkan_video_av1_encode_key() {
-    let Ok(ctx) = VulkanInstance::new("Vistrel-S4d") else {
-        println!("Vulkan 不可用，跳过");
-        return;
-    };
-    let caps = match caps::probe_codec(&ctx, VideoCodec::Av1) {
-        Ok(caps) => caps,
-        Err(e) => {
-            println!("AV1 能力探测失败，跳过: {e}");
-            return;
-        }
-    };
-    let device = match VideoDevice::new(&ctx, VideoCodec::Av1) {
-        Ok(device) => device,
-        Err(e) => {
-            println!("设备创建失败，跳过: {e}");
-            return;
-        }
-    };
-    let mut encoder = match test_vulkan_encoder(&device, &caps, 15) {
-        Ok(encoder) => encoder,
-        Err(e) => {
-            println!("AV1 编码器初始化失败: {e}");
-            return;
-        }
-    };
-    let extent = encoder.extent();
-
-    let (key, is_key) = match encoder.encode_idr(&make_noisy_frame(extent, 11)) {
-        Ok(v) => v,
-        Err(e) => {
-            println!("AV1 KEY 帧编码失败: {e}");
-            return;
-        }
-    };
-    let types = test_support::av1_obu_types(&key);
-    println!(
-        "AV1 KEY: {} 字节, 关键帧={}, OBU 类型 {:?}",
-        key.len(),
-        is_key,
-        types
-    );
-    assert!(is_key, "首帧必须是关键帧");
-    assert_eq!(types.first(), Some(&1), "KEY 帧必须以 sequence header 开头");
-    assert!(
-        types.iter().any(|&t| matches!(t, 3 | 4 | 6)),
-        "KEY 帧应含 frame / tile group / frame header OBU，实际 {types:?}"
-    );
-
-    // 决定性的验证方法：**同一帧内容紧接着连编三次**。
-    //
-    // 参考链正常时残差几乎全为 0，P 帧会塌成几百字节；如果它和 KEY 帧同量级，
-    // 说明编码器根本没把上一帧当参考（或参考槽接错了）。这正是
-    // 「静止画面噪点越积越重、运动时整片偏色」的机制：残差按 A 帧算、
-    // 解码端加在 B 帧上，误差沿参考链累积成随机游走。
-    //
-    // 连编三次而不是只看第一次：某些驱动会把 **KEY 之后的第一个 P 帧**当成一次
-    // 完整刷新（DPB 刚建立），那一帧偏大是正常的。取三者最小值——只要参考链
-    // 能用，总有一帧会塌下去；三帧全都不塌才是真的没在用参考。
-    //
-    // 这条不需要浏览器也不需要 ffmpeg —— 它直接测「参考帧有没有被用上」。
-    let repeat = make_noisy_frame(extent, 11);
-    let mut same_sizes = Vec::new();
-    for n in 0..3 {
-        match encoder.encode_frame(&repeat, false) {
-            Ok((bytes, is_key)) => {
-                assert!(!is_key, "帧间帧不应是关键帧");
-                println!(
-                    "AV1 INTER#{n}(同内容): {} 字节 / KEY {} 字节 = {:.3}",
-                    bytes.len(),
-                    key.len(),
-                    bytes.len() as f64 / key.len() as f64
-                );
-                same_sizes.push(bytes.len());
-            }
-            Err(e) => {
-                println!("AV1 同内容帧间帧编码失败: {e}");
-                return;
-            }
-        }
-    }
-    let best = *same_sizes.iter().min().unwrap_or(&usize::MAX);
-
-    // **对照组：同一份内容、同一套调用顺序，换成 H.264 再跑一遍。**
-    //
-    // 这条把「AV1 的参考链坏了」和「这套测试（或 CBR 配置）本身就产不出小 P 帧」
-    // 分开。**实测结论（2026-10-24）：H.264 也塌不下去**（KEY 6157 /
-    // P [8164, 4056, 6101]），所以「P 帧不塌」不是 AV1 的缺陷，而是 CBR 在这类
-    // 内容上的正常行为。保留这个对照，是为了下次换 codec / 改码控时有现成的标尺。
-    //
-    // 不设断言：它是标尺，不是被测对象。
+/// H.264 对照探针：同一份内容、同一套调用顺序，只打印不断言
+fn run_h264_control_probe(ctx: &VulkanInstance) -> String {
     let mut h264_report = "H.264 对照不可用".to_string();
     if let (Ok(h264_caps), Ok(h264_device)) = (
-        caps::probe_codec(&ctx, VideoCodec::H264),
-        VideoDevice::new(&ctx, VideoCodec::H264),
+        caps::probe_codec(ctx, VideoCodec::H264),
+        VideoDevice::new(ctx, VideoCodec::H264),
     ) && let Ok(mut h264) = test_vulkan_encoder(&h264_device, &h264_caps, 15)
     {
         let h264_extent = h264.extent();
@@ -551,21 +430,75 @@ fn test_vulkan_video_av1_encode_key() {
         println!("H.264 对照: KEY {h264_key} 字节 / 同内容 P 帧 {h264_same:?}");
         h264_report = format!("H.264 对照 KEY {h264_key} / P {h264_same:?}");
     }
+    h264_report
+}
 
-    // **禁止以「同内容 P 帧必须远小于 KEY」作为断言标准——实测不成立，且不是 AV1 的问题。**
-    //
-    // 同一份内容、同一套调用顺序、同一个码率，H.264（参考链一直正常）给出
-    // KEY 6157 / P [8164, 4056, 6101]：P 帧同样不小于 KEY。所以这条标准测的是
-    // 码控行为，不是参考链。
-    //
-    // 原因是 CBR 的稳态：每帧的残差是「上一帧重建的量化误差」，被当前帧重新编码后
-    // 又产生新的误差，循环下去每帧都有非零残差，帧间帧塌不成几百字节。码控把 Q 压到
-    // 允许下限时，这个残差可以编得比 intra 还贵（AV1 的 Q 下限比 H.264 更细，所以
-    // 它的 P/KEY 比更难看）。
-    //
-    // 字节数只能兜住**灾难性**回归（帧间帧贵一个数量级）；「参考有没有被用上」只能
-    // 靠解码判定，见 `test_vulkan_video_av1_static_sequence_stability` 写出的
-    // `target/av1_stability.obu`。
+/// AV1 的 KEY + INTER 帧
+///
+/// 断言码流结构（KEY 以 sequence header OBU 开头、帧间帧不得重复携带）与帧间帧字节数
+/// 不出现灾难性回归（8 倍 KEY 以内）。不得以 P 帧字节数断言参考链是否生效：
+/// CBR 稳态下残差不会塌成几百字节，参考链只能靠解码画面判定，见
+/// `test_vulkan_video_av1_static_sequence_stability` 写出的 `av1_stability.obu`。
+#[test]
+#[ignore = "requires GPU"]
+fn test_vulkan_video_av1_encode_key() {
+    let Some((ctx, caps, device)) = test_support::setup("Vistrel-S4d", VideoCodec::Av1, "AV1")
+    else {
+        return;
+    };
+    let Some(mut encoder) = test_support::encoder(&device, &caps, 15) else {
+        return;
+    };
+    let extent = encoder.extent();
+
+    let (key, is_key) = match encoder.encode_idr(&make_noisy_frame(extent, 11)) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("AV1 KEY 帧编码失败: {e}");
+            return;
+        }
+    };
+    let types = test_support::av1_obu_types(&key);
+    println!(
+        "AV1 KEY: {} 字节, 关键帧={}, OBU 类型 {:?}",
+        key.len(),
+        is_key,
+        types
+    );
+    assert!(is_key, "首帧必须是关键帧");
+    assert_eq!(types.first(), Some(&1), "KEY 帧必须以 sequence header 开头");
+    assert!(
+        types.iter().any(|&t| matches!(t, 3 | 4 | 6)),
+        "KEY 帧应含 frame / tile group / frame header OBU，实际 {types:?}"
+    );
+
+    // 同一帧连编三次：KEY 后的首帧可能作完整刷新而偏大，取三者最小值
+    let repeat = make_noisy_frame(extent, 11);
+    let mut same_sizes = Vec::new();
+    for n in 0..3 {
+        match encoder.encode_frame(&repeat, false) {
+            Ok((bytes, is_key)) => {
+                assert!(!is_key, "帧间帧不应是关键帧");
+                println!(
+                    "AV1 INTER#{n}(同内容): {} 字节 / KEY {} 字节 = {:.3}",
+                    bytes.len(),
+                    key.len(),
+                    bytes.len() as f64 / key.len() as f64
+                );
+                same_sizes.push(bytes.len());
+            }
+            Err(e) => {
+                println!("AV1 同内容帧间帧编码失败: {e}");
+                return;
+            }
+        }
+    }
+    let best = *same_sizes.iter().min().unwrap_or(&usize::MAX);
+
+    let h264_report = run_h264_control_probe(&ctx);
+
+    // 不得以 P 帧字节数断言参考链：CBR 稳态残差不会塌成几百字节，字节数只兜住
+    // 灾难性回归；参考链是否生效只能靠解码判定（见 `av1_stability.obu`）。
     println!(
         "AV1 同内容 P 帧 {same_sizes:?}（最小 {best}）/ KEY {} 字节；{h264_report}",
         key.len()
@@ -618,23 +551,10 @@ fn test_vulkan_video_av1_encode_key() {
 #[test]
 #[ignore = "requires GPU"]
 fn test_vulkan_video_av1_static_sequence_stability() {
-    let Ok(ctx) = VulkanInstance::new("Vistrel-Stability") else {
-        println!("Vulkan 不可用，跳过");
+    let Some((_ctx, caps, device)) =
+        test_support::setup("Vistrel-Stability", VideoCodec::Av1, "AV1")
+    else {
         return;
-    };
-    let caps = match caps::probe_codec(&ctx, VideoCodec::Av1) {
-        Ok(caps) => caps,
-        Err(e) => {
-            println!("AV1 能力探测失败，跳过: {e}");
-            return;
-        }
-    };
-    let device = match VideoDevice::new(&ctx, VideoCodec::Av1) {
-        Ok(device) => device,
-        Err(e) => {
-            println!("AV1 设备创建失败，跳过: {e}");
-            return;
-        }
     };
 
     // 与生产路径同一套准入：能力三项 + 设备 feature 位

@@ -905,6 +905,13 @@ mod tests {
         Arc::new(Mailbox::new(inbox.outcomes_arc()))
     }
 
+    /// 测试用收件箱与发件箱：Notify 由各自 inbox 持有
+    fn test_inbox_outbox() -> (Arc<FrameInbox>, Arc<FrameOutbox>) {
+        let bell = Arc::new(Notify::new());
+        let inbox = Arc::new(FrameInbox::new(bell));
+        (inbox, test_outbox())
+    }
+
     /// 空的当前绑定指针：与生产同一条共享路径
     fn empty_binding() -> Arc<ArcSwapOption<VramBinding>> {
         Arc::new(ArcSwapOption::from(None))
@@ -1062,9 +1069,7 @@ mod tests {
         profile: StreamingProfile,
     ) -> (EncoderActor, Arc<FrameOutbox>, Arc<FramePool>) {
         crate::encode::software::init_api_for_tests();
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let output = test_outbox();
+        let (inbox, output) = test_inbox_outbox();
         let (mut actor, pool) = test_actor(inbox, Arc::clone(&output));
         actor.profile = profile;
         if let Ok((encoder, blocks)) = VideoEncoder::new_software(profile, VideoCodec::H264) {
@@ -1082,9 +1087,7 @@ mod tests {
     fn test_actor_prepare_switches_frame_domain() {
         crate::encode::software::init_api_for_tests();
 
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let output = test_outbox();
+        let (inbox, output) = test_inbox_outbox();
         let (mut actor, pool) =
             test_actor_with_builder(inbox, Arc::clone(&output), fake_hardware_builder());
         let request = tier(1280, 720, 60);
@@ -1129,9 +1132,7 @@ mod tests {
     /// 换 codec 时发件箱里的旧 codec 包必须清掉：新会话的轨道只认新 codec 的码流
     #[test]
     fn test_prepare_codec_change_discards_old_outbox_packet() {
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let output = test_outbox();
+        let (inbox, output) = test_inbox_outbox();
         let (mut actor, _pool) =
             test_actor_with_builder(inbox, Arc::clone(&output), fake_hardware_builder());
 
@@ -1175,9 +1176,7 @@ mod tests {
     fn test_prepare_fails_instead_of_falling_back_to_software() {
         crate::encode::software::init_api_for_tests();
 
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let output = test_outbox();
+        let (inbox, output) = test_inbox_outbox();
         let (mut actor, _pool) = test_actor_with_builder(
             inbox,
             Arc::clone(&output),
@@ -1222,9 +1221,7 @@ mod tests {
     fn test_prepare_auto_tries_next_candidate_after_build_failure() {
         crate::encode::software::init_api_for_tests();
 
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let output = test_outbox();
+        let (inbox, output) = test_inbox_outbox();
         // 硬编一律建败，软编（走 install_software，不经该工厂）能成
         let (mut actor, _pool) = test_actor_with_builder(
             inbox,
@@ -1260,9 +1257,7 @@ mod tests {
     /// 随载荷析构归还，不会与渲染线程对同一张图并发读写。
     #[test]
     fn test_rebuild_prefix_acks_only_uncoded_frames() {
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let output = test_outbox();
+        let (inbox, output) = test_inbox_outbox();
         let (mut actor, _pool) = fence_actor(inbox.clone(), Arc::clone(&output), true, true);
         let request = tier(1280, 720, 60);
         assert_eq!(
@@ -1295,9 +1290,7 @@ mod tests {
     /// Actor 入口按代次校验：换代窗口内晚到的旧绑定帧不得进入新表
     #[test]
     fn test_stale_binding_frame_is_dropped_at_actor_entry() {
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let output = test_outbox();
+        let (inbox, output) = test_inbox_outbox();
         let (mut actor, _pool) = fence_actor(inbox.clone(), Arc::clone(&output), true, true);
         let request = tier(1280, 720, 60);
         assert_eq!(
@@ -1498,6 +1491,28 @@ mod tests {
         }
     }
 
+    /// 配好 1080p H.264 / Nvenc 并返回该档位请求
+    fn prepare_p1080_h264_nvenc(actor: &mut EncoderActor) -> TierRequest {
+        let p1080 = tier(1920, 1080, 60);
+        assert_eq!(
+            prepare(
+                actor,
+                p1080,
+                VideoCodec::H264,
+                Some(EncodeBackendKind::Nvenc)
+            ),
+            ControlStatus::Ok
+        );
+        p1080
+    }
+
+    /// 下发槽位注销并取回结果码
+    fn clear_slots(actor: &mut EncoderActor, handle: u64) -> ControlStatus {
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        assert!(actor.apply(ControlCommand::ClearVramSlots { handle, reply }));
+        wait_control_reply(rx)
+    }
+
     /// 直接走 Actor 的控制出口配好编码器并取回生效档位、codec 与实际后端身份
     fn prepare_kind(
         actor: &mut EncoderActor,
@@ -1638,9 +1653,8 @@ mod tests {
     fn test_bitrate_cache_follows_rate_control_only() {
         // 软编打底路径要真建 OpenH264 编码器：不依赖其他用例先行装好测试夹具
         crate::encode::software::init_api_for_tests();
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let (mut actor, _pool) = test_actor(inbox, test_outbox());
+        let (inbox, output) = test_inbox_outbox();
+        let (mut actor, _pool) = test_actor(inbox, output);
 
         // 1. 初始为 1080p 档位：走公共缝装配，不直写字段
         let p1080 = tier(1920, 1080, 60);
@@ -1795,18 +1809,11 @@ mod tests {
         import_ok: bool,
         fail_reconfigure: bool,
     ) -> (EncoderActor, Arc<FramePool>) {
-        install_fake_caps();
-        let pool = FramePool::new();
-        let actor = EncoderActor::new_with_hardware_builder(
+        test_actor_with_builder(
             inbox,
             output,
-            Arc::clone(&pool),
-            Arc::new(Heartbeat::new()),
-            Arc::new(StageCell::new()),
-            empty_binding(),
             fence_backend_builder_with(drain_ok, import_ok, fail_reconfigure),
-        );
-        (actor, pool)
+        )
     }
 
     /// 当前绑定（导入成功后取用）
@@ -1868,21 +1875,10 @@ mod tests {
     /// 导入完成后关窗，新槽位帧恢复编码
     #[test]
     fn test_fence_drops_window_frames_then_admits_new_generation() {
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let output = test_outbox();
+        let (inbox, output) = test_inbox_outbox();
         let (mut actor, pool) = fence_actor(inbox.clone(), output.clone(), true, true);
 
-        let p1080 = tier(1920, 1080, 60);
-        assert_eq!(
-            prepare(
-                &mut actor,
-                p1080,
-                VideoCodec::H264,
-                Some(EncodeBackendKind::Nvenc)
-            ),
-            ControlStatus::Ok
-        );
+        prepare_p1080_h264_nvenc(&mut actor);
         assert!(!actor.rejecting_frames);
         assert_eq!(import_slots(&mut actor, 0), ControlStatus::Ok);
         let old = current_binding(&actor);
@@ -1936,21 +1932,10 @@ mod tests {
     /// 重配触发面的语义洞（几何比对拦不住几何相同的旧帧）由入口拒收堵上
     #[test]
     fn test_fence_covers_same_geometry_codec_change() {
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let output = test_outbox();
+        let (inbox, output) = test_inbox_outbox();
         let (mut actor, _pool) = fence_actor(inbox.clone(), output.clone(), true, true);
 
-        let p1080 = tier(1920, 1080, 60);
-        assert_eq!(
-            prepare(
-                &mut actor,
-                p1080,
-                VideoCodec::H264,
-                Some(EncodeBackendKind::Nvenc)
-            ),
-            ControlStatus::Ok
-        );
+        let p1080 = prepare_p1080_h264_nvenc(&mut actor);
         assert_eq!(import_slots(&mut actor, 3), ControlStatus::Ok);
         let old = current_binding(&actor);
 
@@ -1988,21 +1973,10 @@ mod tests {
     /// 此后导入一律失败，自愈（重启引擎）是唯一恢复路径
     #[test]
     fn test_fence_closes_window_when_import_drain_fails() {
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let output = test_outbox();
+        let (inbox, output) = test_inbox_outbox();
         let (mut actor, pool) = fence_actor(inbox.clone(), output.clone(), false, true);
 
-        let p1080 = tier(1920, 1080, 60);
-        assert_eq!(
-            prepare(
-                &mut actor,
-                p1080,
-                VideoCodec::H264,
-                Some(EncodeBackendKind::Nvenc)
-            ),
-            ControlStatus::Ok
-        );
+        prepare_p1080_h264_nvenc(&mut actor);
         let request720 = tier(1280, 720, 60);
         let p720 = request720.derive(VideoCodec::H264, 62).unwrap();
         let _ = switch_profile(&mut actor, request720);
@@ -2038,31 +2012,15 @@ mod tests {
     /// 用例 4：清空槽位表后，显存帧拒收直到下一次导入
     #[test]
     fn test_slots_cleared_rejects_until_next_import() {
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let output = test_outbox();
+        let (inbox, output) = test_inbox_outbox();
         let (mut actor, _pool) = fence_actor(inbox.clone(), output.clone(), true, true);
 
-        let p1080 = tier(1920, 1080, 60);
-        assert_eq!(
-            prepare(
-                &mut actor,
-                p1080,
-                VideoCodec::H264,
-                Some(EncodeBackendKind::Nvenc)
-            ),
-            ControlStatus::Ok
-        );
+        prepare_p1080_h264_nvenc(&mut actor);
         assert!(!actor.rejecting_frames);
         assert_eq!(import_slots(&mut actor, 2), ControlStatus::Ok);
         let old = current_binding(&actor);
 
-        let (reply, rx) = std::sync::mpsc::sync_channel(1);
-        assert!(actor.apply(ControlCommand::ClearVramSlots {
-            handle: old.handle(),
-            reply
-        }));
-        assert_eq!(wait_control_reply(rx), ControlStatus::Ok);
+        assert_eq!(clear_slots(&mut actor, old.handle()), ControlStatus::Ok);
         assert!(actor.rejecting_frames);
 
         inbox.push(vram_frame(&old, 2, 9));
@@ -2088,51 +2046,28 @@ mod tests {
     /// 用例 4b：旧轮次的注销不得改动当前轮次的拒收状态
     #[test]
     fn test_stale_clear_is_noop() {
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let output = test_outbox();
+        let (inbox, output) = test_inbox_outbox();
         let (mut actor, _pool) = fence_actor(inbox.clone(), output.clone(), true, true);
 
-        let p1080 = tier(1920, 1080, 60);
-        assert_eq!(
-            prepare(
-                &mut actor,
-                p1080,
-                VideoCodec::H264,
-                Some(EncodeBackendKind::Nvenc)
-            ),
-            ControlStatus::Ok
-        );
+        prepare_p1080_h264_nvenc(&mut actor);
         assert_eq!(import_slots(&mut actor, 0), ControlStatus::Ok);
         assert!(!actor.rejecting_frames);
         let current = current_binding(&actor);
         let stale = current.handle() + 1_000;
 
         // 旧句柄注销：回报 Ok（旧导入已随旧实例销毁），但不得把当前轮次打成拒收
-        let (reply, rx) = std::sync::mpsc::sync_channel(1);
-        assert!(actor.apply(ControlCommand::ClearVramSlots {
-            handle: stale,
-            reply
-        }));
-        assert_eq!(wait_control_reply(rx), ControlStatus::Ok);
+        assert_eq!(clear_slots(&mut actor, stale), ControlStatus::Ok);
         assert!(!actor.rejecting_frames, "旧轮次注销不得阻断当前轮次");
 
         // 当前轮次注销：正常进入拒收，等待下一次当前轮次导入
-        let (reply, rx) = std::sync::mpsc::sync_channel(1);
-        assert!(actor.apply(ControlCommand::ClearVramSlots {
-            handle: current.handle(),
-            reply
-        }));
-        assert_eq!(wait_control_reply(rx), ControlStatus::Ok);
+        assert_eq!(clear_slots(&mut actor, current.handle()), ControlStatus::Ok);
         assert!(actor.rejecting_frames);
     }
 
     /// 用例 4c：槽位索引超出掩码容量时整批拒绝，不进入导入
     #[test]
     fn test_import_rejects_slot_index_beyond_mask_capacity() {
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let output = test_outbox();
+        let (inbox, output) = test_inbox_outbox();
         let (mut actor, _pool) = fence_actor(inbox, output, true, true);
 
         let (reply, rx) = std::sync::mpsc::sync_channel(1);
@@ -2162,21 +2097,10 @@ mod tests {
     /// 旧代帧；恢复只认导入
     #[test]
     fn test_fps_only_change_keeps_rejecting_until_import() {
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let output = test_outbox();
+        let (inbox, output) = test_inbox_outbox();
         let (mut actor, _pool) = fence_actor(inbox.clone(), output.clone(), true, true);
 
-        let p1080 = tier(1920, 1080, 60);
-        assert_eq!(
-            prepare(
-                &mut actor,
-                p1080,
-                VideoCodec::H264,
-                Some(EncodeBackendKind::Nvenc)
-            ),
-            ControlStatus::Ok
-        );
+        let p1080 = prepare_p1080_h264_nvenc(&mut actor);
         assert_eq!(import_slots(&mut actor, 1), ControlStatus::Ok);
         let old = current_binding(&actor);
 
@@ -2217,9 +2141,7 @@ mod tests {
     /// 重建失败即后端不可用：Actor 必须摘除绑定并拒收显存帧，等待重新协商
     #[test]
     fn test_retier_rebuild_failure_detaches_binding() {
-        let bell = Arc::new(Notify::new());
-        let inbox = Arc::new(FrameInbox::new(Arc::clone(&bell)));
-        let output = test_outbox();
+        let (inbox, output) = test_inbox_outbox();
         let (mut actor, _pool) = fence_actor_with(inbox.clone(), output, true, true, true);
 
         assert_eq!(

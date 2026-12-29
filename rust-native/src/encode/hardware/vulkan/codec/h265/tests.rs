@@ -3,7 +3,6 @@ use super::params::*;
 use super::*;
 
 use crate::encode::hardware::vulkan::codec::VideoSessionParameters;
-use crate::encode::hardware::vulkan::device::VideoDevice;
 use crate::encode::hardware::vulkan::session::VideoSession;
 use ash::vk::TaggedStructure;
 use ash::vk::native::{
@@ -13,11 +12,8 @@ use ash::vk::native::{
 
 use crate::encode::VideoCodec;
 use crate::encode::hardware::vulkan::codec::{H265SequenceConfig, SequenceConfig};
-use crate::encode::hardware::vulkan::context::VulkanInstance;
-use crate::encode::hardware::vulkan::encoder::{
-    make_noisy_frame, test_session_config, test_vulkan_encoder,
-};
-use crate::encode::hardware::vulkan::{codec::caps, test_support};
+use crate::encode::hardware::vulkan::encoder::make_noisy_frame;
+use crate::encode::hardware::vulkan::test_support;
 
 /// VUI：BT.709 + Limited Range
 #[test]
@@ -212,30 +208,12 @@ fn test_pointers_target_parts() {
 #[test]
 #[ignore = "requires GPU"]
 fn test_vulkan_video_h265_session_parameters() {
-    let Ok(ctx) = VulkanInstance::new("Vistrel-S4") else {
-        println!("Vulkan 不可用，跳过");
+    let Some((_ctx, caps, device)) = test_support::setup("Vistrel-S4", VideoCodec::H265, "H.265")
+    else {
         return;
     };
-    let caps = match caps::probe_codec(&ctx, VideoCodec::H265) {
-        Ok(caps) => caps,
-        Err(e) => {
-            println!("H.265 能力探测失败，跳过: {e}");
-            return;
-        }
-    };
-    let device = match VideoDevice::new(&ctx, VideoCodec::H265) {
-        Ok(device) => device,
-        Err(e) => {
-            println!("设备创建失败，跳过: {e}");
-            return;
-        }
-    };
-    let config = match test_session_config(&caps, 60) {
-        Ok(config) => config,
-        Err(e) => {
-            println!("会话配置构造失败，跳过: {e}");
-            return;
-        }
+    let Some(config) = test_support::session_config(&caps, 60) else {
+        return;
     };
     let session = match VideoSession::new(&device, &config) {
         Ok(session) => session,
@@ -304,30 +282,12 @@ fn test_vulkan_video_h265_session_parameters() {
 #[test]
 #[ignore = "requires GPU"]
 fn test_vulkan_video_h265_encode_idr() {
-    let Ok(ctx) = VulkanInstance::new("Vistrel-S4") else {
-        println!("Vulkan 不可用，跳过");
+    let Some((_ctx, caps, device)) = test_support::setup("Vistrel-S4", VideoCodec::H265, "H.265")
+    else {
         return;
     };
-    let caps = match caps::probe_codec(&ctx, VideoCodec::H265) {
-        Ok(caps) => caps,
-        Err(e) => {
-            println!("H.265 能力探测失败，跳过: {e}");
-            return;
-        }
-    };
-    let device = match VideoDevice::new(&ctx, VideoCodec::H265) {
-        Ok(device) => device,
-        Err(e) => {
-            println!("设备创建失败，跳过: {e}");
-            return;
-        }
-    };
-    let mut encoder = match test_vulkan_encoder(&device, &caps, 15) {
-        Ok(encoder) => encoder,
-        Err(e) => {
-            println!("H.265 编码器初始化失败: {e}");
-            return;
-        }
+    let Some(mut encoder) = test_support::encoder(&device, &caps, 15) else {
+        return;
     };
     let extent = encoder.extent();
 
