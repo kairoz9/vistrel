@@ -5,14 +5,12 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
 import kairo.vistrel.Constants;
 import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable;
-import kairo.vistrel.streaming.http.HttpRouteTable.AsyncHttpRouteHandler;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
+import kairo.vistrel.streaming.http.HttpRouteTable.HttpRouteHandler;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRouteMiddleware;
 import kairo.vistrel.streaming.http.HttpWire;
 
@@ -24,7 +22,7 @@ public final class HttpEndpoints {
             (request, next) -> {
         String path = request.path();
         return path.contains("..") || path.contains("\\")
-                ? CompletableFuture.completedFuture(new HttpResponse.Error(HttpResponseStatus.FORBIDDEN))
+                ? new HttpResponse.Error(HttpResponseStatus.FORBIDDEN)
                 : next.handle(request);
     };
     private static final HttpRouteMiddleware BEARER_GUARD = new AuthMiddleware();
@@ -71,13 +69,9 @@ public final class HttpEndpoints {
         private static final String BEARER_PREFIX = "Bearer ";
 
         @Override
-        public CompletionStage<HttpResponse> handle(HttpRequest request, AsyncHttpRouteHandler next) {
+        public HttpResponse handle(HttpRequest request, HttpRouteHandler next) {
             if (!validBearer(request.header("authorization"))) {
-                return CompletableFuture.completedFuture(HttpWire.error(
-                        HttpResponseStatus.UNAUTHORIZED,
-                        "unauthorized",
-                        "认证失效，请重新连接"
-                ));
+                return HttpWire.error(HttpResponseStatus.UNAUTHORIZED, "unauthorized", "认证失效，请重新连接");
             }
             return next.handle(request);
         }

@@ -22,6 +22,7 @@ import kairo.vistrel.util.Addresses;
  */
 public final class NativeSessionServer implements SessionServer {
     private final SignalingServer signalingServer;
+    private final ChannelPipelineFactory pipelineFactory;
     private final EmbeddedHttpServer httpServer;
     private volatile boolean running = false;
 
@@ -66,7 +67,7 @@ public final class NativeSessionServer implements SessionServer {
                 NativeBridge.closeSession();
             }
         }, profile, textInput, List.of());
-        ChannelPipelineFactory pipelineFactory = new ChannelPipelineFactory(routeTable);
+        this.pipelineFactory = new ChannelPipelineFactory(routeTable);
         this.httpServer = new EmbeddedHttpServer(
                 () -> pipelineFactory.pipeline(signalingServer),
                 signalingServer::closeActiveSession
@@ -112,6 +113,7 @@ public final class NativeSessionServer implements SessionServer {
         try {
             AccessTokens.rotateKey();
             httpServer.stop();
+            pipelineFactory.shutdown();
             NativeBridge.stopEngine();
         } catch (Throwable t) {
             Constants.LOG.warn("停止 NativeSessionServer 时发生异常: {}", t.getMessage());

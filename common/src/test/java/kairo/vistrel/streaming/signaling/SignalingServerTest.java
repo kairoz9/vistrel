@@ -379,6 +379,24 @@ class SignalingServerTest {
     }
 
     /**
+     * 等待异步 HTTP 路由把响应写回 EmbeddedChannel 的事件循环
+     */
+    private static ByteBuf awaitResponse(EmbeddedChannel ch) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        for (; ; ) {
+            ch.runPendingTasks();
+            ByteBuf resp = ch.readOutbound();
+            if (resp != null) {
+                return resp;
+            }
+            if (System.nanoTime() >= deadline) {
+                return null;
+            }
+            Thread.yield();
+        }
+    }
+
+    /**
      * 以普通 GET 访问指定路径，返回完整响应文本
      */
     private static String httpGet(TestServer server, String uri) {
@@ -386,7 +404,7 @@ class SignalingServerTest {
         ch.writeInbound(Unpooled.wrappedBuffer(("GET " + uri + " HTTP/1.1\r\nHost: embedded\r\n\r\n")
             .getBytes(StandardCharsets.ISO_8859_1)
         ));
-        ByteBuf resp = ch.readOutbound();
+        ByteBuf resp = awaitResponse(ch);
         Assertions.assertNotNull(resp, "GET 必须产生响应");
         String response = resp.toString(StandardCharsets.ISO_8859_1);
         resp.release();
@@ -627,7 +645,7 @@ class SignalingServerTest {
         ch.writeInbound(Unpooled.wrappedBuffer("GET /../secret.txt HTTP/1.1\r\nHost: embedded\r\n\r\n"
             .getBytes(StandardCharsets.ISO_8859_1)
         ));
-        ByteBuf resp = ch.readOutbound();
+        ByteBuf resp = awaitResponse(ch);
         Assertions.assertNotNull(resp);
         Assertions.assertTrue(
                 resp.toString(StandardCharsets.ISO_8859_1).startsWith("HTTP/1.1 403"),
@@ -1217,7 +1235,7 @@ class SignalingServerTest {
         ch.writeInbound(Unpooled.wrappedBuffer((method + " " + uri + " HTTP/1.1\r\nHost: embedded\r\n\r\n")
             .getBytes(StandardCharsets.ISO_8859_1)
         ));
-        ByteBuf resp = ch.readOutbound();
+        ByteBuf resp = awaitResponse(ch);
         Assertions.assertNotNull(resp, "请求必须产生响应");
         String response = resp.toString(StandardCharsets.ISO_8859_1);
         resp.release();
@@ -1513,7 +1531,7 @@ class SignalingServerTest {
         ch.writeInbound(Unpooled.wrappedBuffer("ab".getBytes(StandardCharsets.ISO_8859_1)));
         Assertions.assertNull(ch.readOutbound(), "正文跨包时同样不得提前派发");
         ch.writeInbound(Unpooled.wrappedBuffer("cde".getBytes(StandardCharsets.ISO_8859_1)));
-        ByteBuf resp = ch.readOutbound();
+        ByteBuf resp = awaitResponse(ch);
         Assertions.assertNotNull(resp, "正文收全后必须派发并写出响应");
         String response = resp.toString(StandardCharsets.ISO_8859_1);
         resp.release();
@@ -1580,7 +1598,7 @@ class SignalingServerTest {
     private static String httpRaw(TestServer server, String requestText) {
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
         ch.writeInbound(Unpooled.wrappedBuffer(requestText.getBytes(StandardCharsets.ISO_8859_1)));
-        ByteBuf resp = ch.readOutbound();
+        ByteBuf resp = awaitResponse(ch);
         Assertions.assertNotNull(resp, "请求必须产生响应");
         String response = resp.toString(StandardCharsets.ISO_8859_1);
         resp.release();
@@ -1604,7 +1622,7 @@ class SignalingServerTest {
     }
 
     private static String readHttpResponse(EmbeddedChannel ch) {
-        ByteBuf resp = ch.readOutbound();
+        ByteBuf resp = awaitResponse(ch);
         Assertions.assertNotNull(resp, "必须产生 HTTP 响应");
         String response = resp.toString(StandardCharsets.ISO_8859_1);
         resp.release();

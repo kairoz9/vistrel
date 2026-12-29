@@ -2,13 +2,11 @@ package kairo.vistrel.streaming.http.endpoints;
 
 import com.google.gson.JsonObject;
 import io.netty.handler.codec.http.HttpResponseStatus;
+import io.netty.util.concurrent.DefaultEventExecutorGroup;
+import io.netty.util.concurrent.EventExecutor;
+import io.netty.util.concurrent.ImmediateEventExecutor;
 import java.util.List;
 import java.util.Objects;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
-import java.util.concurrent.Executor;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
@@ -44,13 +42,13 @@ public final class OpenH264HttpEndpoint {
      * 库操作的串行执行器：哈希与落盘是阻塞 I/O，绝不占用信令事件循环；
      * 单线程让状态查询与安装互不交错，守护线程不阻止 JVM 退出
      */
-    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(runnable -> {
+    private static final DefaultEventExecutorGroup WORKER = new DefaultEventExecutorGroup(1, runnable -> {
         Thread thread = new Thread(runnable, "vistrel-openh264-http");
         thread.setDaemon(true);
         return thread;
     });
     private final Library library;
-    private final Executor executor;
+    private final EventExecutor executor;
 
     /**
      * 以系统 OpenH264 安装器构造端点
@@ -66,14 +64,14 @@ public final class OpenH264HttpEndpoint {
             public OpenH264Loader.InstallResult install(byte[] data) {
                 return OpenH264Loader.install(data);
             }
-        }, WORKER);
+        }, WORKER.next());
     }
 
     OpenH264HttpEndpoint(Library library) {
-        this(library, Runnable::run);
+        this(library, ImmediateEventExecutor.INSTANCE);
     }
 
-    OpenH264HttpEndpoint(Library library, Executor executor) {
+    OpenH264HttpEndpoint(Library library, EventExecutor executor) {
         this.library = Objects.requireNonNull(library, "library");
         this.executor = Objects.requireNonNull(executor, "executor");
     }
@@ -85,13 +83,16 @@ public final class OpenH264HttpEndpoint {
      */
     public List<HttpRoute> routes() {
         return List.of(
-                HttpRoute.getAsync(STATUS_PATH, this::handleStatus),
-                HttpRoute.postAsync(INSTALL_PATH, this::handleInstall)
+                HttpRoute.get(STATUS_PATH, this::handleStatus),
+                HttpRoute.post(INSTALL_PATH, this::handleInstall)
         );
     }
 
-    private CompletionStage<HttpResponse> handleStatus(HttpRequest request) {
-        return CompletableFuture.supplyAsync(() -> statusResponse(library.status()), executor);
+    private HttpResponse handleStatus(HttpRequest request) {
+        return executor
+            .submit(() -> statusResponse(library.status()))
+            .awaitUninterruptibly()
+            .getNow();
     }
 
     private static HttpResponse statusResponse(OpenH264Loader.Status status) {
@@ -107,14 +108,17 @@ public final class OpenH264HttpEndpoint {
         return HttpWire.json(HttpResponseStatus.OK, body);
     }
 
-    private CompletionStage<HttpResponse> handleInstall(HttpRequest request) {
+    private HttpResponse handleInstall(HttpRequest request) {
         // 作用域内借用请求体：哈希与落盘是阻塞 I/O，整体挪到 worker 执行器
-        return CompletableFuture.supplyAsync(() -> request.withBody(data -> {
-            if (data.length == 0) {
-                return HttpWire.error(HttpResponseStatus.BAD_REQUEST, "empty_body", "请求体为空");
-            }
-            return installResponse(library.install(data));
-        }), executor);
+        return executor
+            .submit(() -> request.withBody(data -> {
+                if (data.length == 0) {
+                    return HttpWire.error(HttpResponseStatus.BAD_REQUEST, "empty_body", "请求体为空");
+                }
+                return installResponse(library.install(data));
+            }))
+            .awaitUninterruptibly()
+            .getNow();
     }
 
     private HttpResponse installResponse(OpenH264Loader.InstallResult result) {

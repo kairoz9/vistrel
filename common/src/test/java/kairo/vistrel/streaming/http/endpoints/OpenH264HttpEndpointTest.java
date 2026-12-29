@@ -9,7 +9,9 @@ import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.natives.OpenH264Loader;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -17,6 +19,12 @@ import org.junit.jupiter.api.Test;
  */
 class OpenH264HttpEndpointTest {
     private static final byte[] BODY = {1, 2, 3, 4};
+
+    @BeforeEach
+    @AfterEach
+    void resetStaticTokens() {
+        AccessTokens.rotateKey();
+    }
 
     private static final class FakeLibrary implements OpenH264HttpEndpoint.Library {
         OpenH264Loader.Status status;
@@ -66,7 +74,7 @@ class OpenH264HttpEndpointTest {
     }
 
     private static HttpResponse respond(HttpRoute route, HttpRequest request) {
-        return route.handle(request).toCompletableFuture().join();
+        return route.handle(request);
     }
 
     private static JsonObject json(HttpResponse response) {
@@ -216,25 +224,24 @@ class OpenH264HttpEndpointTest {
     }
 
     @Test
-    void testLibraryWorkCompletesOnInjectedExecutor() throws Exception {
+    void testLibraryWorkCompletesOnInjectedExecutor() {
         AuthHttpEndpoint auth = new AuthHttpEndpoint(() -> "");
         String token = auth.issueToken();
         FakeLibrary library = new FakeLibrary();
         library.status = status(false, false);
-        java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        io.netty.util.concurrent.DefaultEventExecutorGroup executor =
+                new io.netty.util.concurrent.DefaultEventExecutorGroup(1);
         try {
-            OpenH264HttpEndpoint endpoint = new OpenH264HttpEndpoint(library, executor);
+            OpenH264HttpEndpoint endpoint = new OpenH264HttpEndpoint(library, executor.next());
             HttpRoute statusRoute = route(endpoint, "GET", OpenH264HttpEndpoint.STATUS_PATH);
 
-            HttpResponse response = statusRoute
-                .handle(request("GET", OpenH264HttpEndpoint.STATUS_PATH, "Bearer " + token, new byte[0]))
-                .toCompletableFuture()
-                .get(5, java.util.concurrent.TimeUnit.SECONDS);
+            HttpResponse response =
+                    statusRoute.handle(request("GET", OpenH264HttpEndpoint.STATUS_PATH, "Bearer " + token, new byte[0]));
 
             Assertions.assertEquals(HttpResponseStatus.OK, ((HttpResponse.Bytes) response).status());
             Assertions.assertEquals(1, library.statusCalls);
         } finally {
-            executor.shutdownNow();
+            executor.shutdownGracefully(0, 2, java.util.concurrent.TimeUnit.SECONDS).awaitUninterruptibly();
         }
     }
 

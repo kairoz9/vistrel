@@ -10,8 +10,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import kairo.vistrel.streaming.http.HttpRequest;
@@ -60,23 +58,20 @@ public final class AuthHttpEndpoint {
             String ip = Objects.requireNonNullElse(request.clientIp(), "unknown");
             AuthThrottle.Attempt attempt = throttle.tryBegin(ip);
             if (attempt == null) {
-                return CompletableFuture.completedFuture(new HttpResponse.Error(HttpResponseStatus.TOO_MANY_REQUESTS));
+                return HttpWire.error(HttpResponseStatus.TOO_MANY_REQUESTS, "too_many_requests", "认证请求过于频繁，请稍后重试");
             }
-            CompletionStage<HttpResponse> stage;
-            try {
-                stage = next.handle(request);
-            } catch (Throwable t) {
-                attempt.close();
-                return CompletableFuture.failedFuture(t);
-            }
-            return stage.whenComplete((response, error) -> {
-                attempt.close();
-                if (error == null && response != null && response.status().code() < 400) {
+            try (attempt) {
+                HttpResponse response = next.handle(request);
+                if (response.status().code() < 400) {
                     throttle.onSuccess(ip);
                 } else {
                     throttle.onFailure(ip);
                 }
-            });
+                return response;
+            } catch (Throwable t) {
+                throttle.onFailure(ip);
+                throw t;
+            }
         };
     }
 

@@ -16,11 +16,12 @@ import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolConfig;
 import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolHandler;
 import io.netty.util.ReferenceCountUtil;
+import io.netty.util.concurrent.DefaultEventExecutorGroup;
+import io.netty.util.concurrent.Future;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -48,12 +49,25 @@ public final class ChannelPipelineFactory {
     private final HttpRouteTable routeTable;
     // 连接并发闸的共享计数：所有连接各自新建的 ConnectionGuard 共用此实例
     private final ConnectionLimiter limiter = new ConnectionLimiter();
+    // HTTP 路由执行器：全部 HTTP 请求在事件循环外处理，WS 信令仍留在事件循环
+    private final DefaultEventExecutorGroup ioGroup = new DefaultEventExecutorGroup(4, runnable -> {
+        Thread thread = new Thread(runnable, "Vistrel-HttpIo");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     /**
      * @param routeTable HTTP 路由表，由各连接的 HTTP 请求 handler 共用
      */
     public ChannelPipelineFactory(HttpRouteTable routeTable) {
         this.routeTable = Objects.requireNonNull(routeTable, "routeTable");
+    }
+
+    /**
+     * 关闭 HTTP 阻塞工作执行器；应在服务停止接客、连接关闭后调用，幂等
+     */
+    public void shutdown() {
+        ioGroup.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly(2, TimeUnit.SECONDS);
     }
 
     /**
@@ -73,7 +87,7 @@ public final class ChannelPipelineFactory {
                 HttpResponse.sendError(ctx, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE);
             }
         },
-                new HttpRequestHandler(routeTable),
+                new HttpRequestHandler(routeTable, ioGroup),
                 new UpgradeAuthGuard(),
                 new WebSocketServerProtocolHandler(WebSocketServerProtocolConfig
             .newBuilder()
@@ -368,15 +382,17 @@ public final class ChannelPipelineFactory {
         }
 
         private void handleRoute(ChannelHandlerContext ctx, HttpRoute route, HttpRequest request) {
-            CompletionStage<HttpResponse> stage;
+            Future<HttpResponse> stage;
             try {
-                stage = route.handle(request);
+                stage = ioGroup.submit(() -> route.handle(request));
             } catch (Throwable t) {
                 Constants.LOG.error("HTTP 路由处理异常: {}", request.path(), t);
                 HttpResponse.sendError(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR);
                 return;
             }
-            stage.whenComplete((response, error) -> {
+            stage.addListener(ignored -> {
+                Throwable error = stage.cause();
+                HttpResponse response = error != null ? null : stage.getNow();
                 if (ctx.executor().inEventLoop()) {
                     finishRoute(ctx, request, response, error);
                 } else {

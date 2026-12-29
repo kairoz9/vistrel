@@ -1,6 +1,7 @@
 package kairo.vistrel.streaming.http.endpoints;
 
 import io.netty.handler.codec.http.HttpResponseStatus;
+import java.io.IOException;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
