@@ -74,7 +74,7 @@ public final class ChannelPipelineFactory {
             }
         },
                 new HttpRequestHandler(routeTable),
-                new UpgradeAuthGuard(server),
+                new UpgradeAuthGuard(),
                 new WebSocketServerProtocolHandler(WebSocketServerProtocolConfig
             .newBuilder()
             .websocketPath(SignalingMessages.WEBSOCKET_PATH)
@@ -86,6 +86,7 @@ public final class ChannelPipelineFactory {
             .sendCloseFrame(null)
             .build()
         ),
+                new SessionActivationHandler(server),
                 server
         };
     }
@@ -210,12 +211,6 @@ public final class ChannelPipelineFactory {
      * WS 升级准入闸门：仅接收分流后的 /ws 升级请求，核验同源与令牌
      */
     private static final class UpgradeAuthGuard extends ChannelInboundHandlerAdapter {
-        private final SignalingServer server;
-
-        UpgradeAuthGuard(SignalingServer server) {
-            this.server = server;
-        }
-
         @Override
         public void channelRead(ChannelHandlerContext ctx, Object msg) {
             if (!(msg instanceof FullHttpRequest req)) {
@@ -229,27 +224,26 @@ public final class ChannelPipelineFactory {
                 reject(req, ctx, HttpResponseStatus.FORBIDDEN);
                 return;
             }
-            String sessionId = subprotocolSessionId(req.headers().get(HttpHeaderNames.SEC_WEBSOCKET_PROTOCOL));
-            if (sessionId == null) {
+            if (subprotocolSessionId(req.headers().get(HttpHeaderNames.SEC_WEBSOCKET_PROTOCOL)) == null) {
                 reject(req, ctx, HttpResponseStatus.UNAUTHORIZED);
                 return;
             }
-            server.activateSession(ctx.channel());
-            ctx
-                .channel()
-                .closeFuture()
-                .addListener(ignored -> AccessTokens.revoke(sessionId));
             ctx.fireChannelRead(req);
         }
 
-        private String subprotocolSessionId(String header) {
+        private static String subprotocolSessionId(String header) {
             if (header == null) {
                 return null;
             }
+            boolean subprotocolPresent = false;
             String sessionId = null;
             for (String part : header.split(",")) {
                 String value = part.trim();
-                if (value.isEmpty() || SignalingMessages.SUBPROTOCOL.equals(value)) {
+                if (value.isEmpty()) {
+                    continue;
+                }
+                if (SignalingMessages.SUBPROTOCOL.equals(value)) {
+                    subprotocolPresent = true;
                     continue;
                 }
                 if (sessionId != null) {
@@ -260,7 +254,7 @@ public final class ChannelPipelineFactory {
                     return null;
                 }
             }
-            return sessionId;
+            return subprotocolPresent ? sessionId : null;
         }
 
         private void reject(FullHttpRequest req, ChannelHandlerContext ctx, HttpResponseStatus status) {
@@ -270,14 +264,46 @@ public final class ChannelPipelineFactory {
     }
 
     /**
+     * 握手成功后的活跃会话激活：握手失败的连接不会抢占旧会话，也不会误吊销令牌
+     */
+    private static final class SessionActivationHandler extends ChannelInboundHandlerAdapter {
+        private final SignalingServer server;
+
+        SessionActivationHandler(SignalingServer server) {
+            this.server = server;
+        }
+
+        @Override
+        public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+            if (evt instanceof WebSocketServerProtocolHandler.HandshakeComplete complete) {
+                String sessionId =
+                        UpgradeAuthGuard.subprotocolSessionId(complete
+                    .requestHeaders()
+                    .get(HttpHeaderNames.SEC_WEBSOCKET_PROTOCOL)
+                );
+                if (sessionId != null) {
+                    server.activateSession(ctx.channel());
+                    ctx
+                        .channel()
+                        .closeFuture()
+                        .addListener(ignored -> AccessTokens.revoke(sessionId));
+                }
+            }
+            ctx.fireUserEventTriggered(evt);
+        }
+    }
+
+    /**
      * HTTP/WS 分流：仅放行 WS 升级请求，其余直接按路由表分发
      */
     private static final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
         private final HttpRouteTable routeTable;
+        private final DefaultEventExecutorGroup ioGroup;
         private boolean responded = false;
 
-        HttpRequestHandler(HttpRouteTable routeTable) {
+        HttpRequestHandler(HttpRouteTable routeTable, DefaultEventExecutorGroup ioGroup) {
             this.routeTable = routeTable;
+            this.ioGroup = ioGroup;
         }
 
         @Override

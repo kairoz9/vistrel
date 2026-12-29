@@ -1730,6 +1730,59 @@ class SignalingServerTest {
     }
 
     /**
+     * 畸形升级请求（缺 vistrel 子协议、不支持的版本、非法方法、缺密钥）不得抢占活跃会话或吊销令牌
+     */
+    @Test
+    void testMalformedWebSocketUpgradeDoesNotPreemptActiveSession() throws Exception {
+        TestServer server = newTestServer(new RecordingDelegate());
+        setPassword("pass123");
+        AuthSession active = authenticatedSession(server);
+        Path file = tempDir.resolve("active.png");
+        Files.write(file, new byte[] {1, 2, 3});
+        try {
+            String token = active.token();
+            String common =
+                    "Host: embedded\r\n"
+                    + "Upgrade: websocket\r\n"
+                    + "Connection: Upgrade\r\n"
+                    + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+            List<String> malformed = List.of(
+                    "GET /ws HTTP/1.1\r\n" + common + "Sec-WebSocket-Version: 13\r\n" + "Sec-WebSocket-Protocol: " + token + "\r\n\r\n",
+                    "GET /ws HTTP/1.1\r\n"
+                    + common
+                    + "Sec-WebSocket-Version: 9\r\n"
+                    + "Sec-WebSocket-Protocol: vistrel, "
+                    + token
+                    + "\r\n\r\n",
+                    "POST /ws HTTP/1.1\r\n"
+                    + common
+                    + "Sec-WebSocket-Version: 13\r\n"
+                    + "Sec-WebSocket-Protocol: vistrel, "
+                    + token
+                    + "\r\n\r\n",
+                    "GET /ws HTTP/1.1\r\nHost: embedded\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                    + "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: vistrel, "
+                    + token
+                    + "\r\n\r\n"
+            );
+            for (String request : malformed) {
+                String response = httpRaw(server, request);
+                Assertions.assertFalse(response.startsWith("HTTP/1.1 101"), "畸形升级不得握手成功: " + response);
+                Assertions.assertTrue(active.channel().isActive(), "畸形升级不得抢占活跃会话");
+                Assertions.assertNull(active.channel().readOutbound(), "活跃会话不得收到抢占关闭帧");
+                Assertions.assertTrue(
+                        bearerGet(server, DownloadHttpEndpoint.PATH_PREFIX + "active.png", token).startsWith(
+                                "HTTP/1.1 200 OK"
+                        ),
+                        "畸形升级不得吊销活跃令牌"
+                );
+            }
+        } finally {
+            active.channel().finishAndReleaseAll();
+        }
+    }
+
+    /**
      * T4：畸形 WS 握手（不支持的版本）返回 426，不影响后续正常握手
      */
     @Test
