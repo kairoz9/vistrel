@@ -258,18 +258,17 @@ impl HostBuffer {
 
 impl Drop for HostBuffer {
     fn drop(&mut self) {
-        // 析构可能落在任意线程：先等设备空闲，确保没有在途命令还在读写这块缓冲
-        let device = self.device.device();
-        // SAFETY: 各句柄均由本结构创建且尚未销毁，此处各归还一次；解映射必须在
-        // 释放显存之前——`vkFreeMemory` 虽会隐式解映射，但那样指针的失效时机就只
-        // 写在规范里，不写在代码里
-        unsafe {
-            if !self.device.is_poisoned() {
+        // 析构可能落在任意线程：先等设备空闲，确保没有在途命令仍在读写
+        if let Some(device) = self.device.live_device() {
+            // SAFETY: 各句柄均由本结构创建且尚未销毁，此处各归还一次；解映射必须在
+            // 释放显存之前——`vkFreeMemory` 虽会隐式解映射，但那样指针的失效时机就只
+            // 写在规范里，不写在代码里
+            unsafe {
                 let _ = device.device_wait_idle();
+                device.unmap_memory(self.memory);
+                device.destroy_buffer(self.buffer, None);
+                device.free_memory(self.memory, None);
             }
-            device.unmap_memory(self.memory);
-            device.destroy_buffer(self.buffer, None);
-            device.free_memory(self.memory, None);
         }
     }
 }

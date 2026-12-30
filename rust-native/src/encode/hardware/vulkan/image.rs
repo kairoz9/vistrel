@@ -196,16 +196,14 @@ impl OwnedImage {
 impl Drop for OwnedImage {
     fn drop(&mut self) {
         // 析构可能落在任意线程：先等设备空闲，再逆序销毁
-        let device = self.device.device();
-        unsafe {
-            // SAFETY: 各句柄均由本结构在 new 中创建且尚未销毁；设备毒化时跳过
-            // 无超时等待，此处各销毁一次
-            if !self.device.is_poisoned() {
+        if let Some(device) = self.device.live_device() {
+            unsafe {
+                // SAFETY: 各句柄均由本结构在 new 中创建且尚未销毁，此处各销毁一次
                 let _ = device.device_wait_idle();
+                device.destroy_image_view(self.view, None);
+                device.destroy_image(self.image, None);
+                device.free_memory(self.memory, None);
             }
-            device.destroy_image_view(self.view, None);
-            device.destroy_image(self.image, None);
-            device.free_memory(self.memory, None);
         }
     }
 }

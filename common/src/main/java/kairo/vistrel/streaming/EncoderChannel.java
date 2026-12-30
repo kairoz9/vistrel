@@ -81,8 +81,9 @@ public interface EncoderChannel {
      * @param semHandle 时间线信号量句柄；OpenGL 后端无信号量，固定为 0
      * @param width     纹理宽度（像素）
      * @param height    纹理高度（像素）
-     * @param sizeBytes 外部显存总大小（字节）；OpenGL 后端固定为 0
-     * @param offset    纹理在外部显存中的字节偏移；OpenGL 后端固定为 0
+     * @param sizeBytes      外部显存总大小（字节）；OpenGL 后端固定为 0
+     * @param offset         纹理在外部显存中的字节偏移；OpenGL 后端固定为 0
+     * @param memoryTypeIndex 导出侧实际 memory type index；不透明句柄须原样使用（VUID-01742/01743）
      */
     record VramSlotDescriptor(
             int slotIdx,
@@ -91,7 +92,8 @@ public interface EncoderChannel {
             int width,
             int height,
             long sizeBytes,
-            long offset
+            long offset,
+            int memoryTypeIndex
     ) {
         public VramSlotDescriptor {
             if (slotIdx < 0) {
@@ -105,6 +107,9 @@ public interface EncoderChannel {
             }
             if (sizeBytes < 0L || offset < 0L) {
                 throw new IllegalArgumentException("槽位 " + slotIdx + " 大小/偏移不能为负");
+            }
+            if (memoryTypeIndex < 0) {
+                throw new IllegalArgumentException("槽位 " + slotIdx + " memoryTypeIndex 不能为负");
             }
         }
     }

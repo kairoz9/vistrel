@@ -338,8 +338,8 @@ impl VideoEncodeBackend for VulkanVideoBackend {
     /// 编码逐帧同步：`encode` 在时间线信号量上等到 2s 上限才返回码流，返回时没有在途
     /// 任务，所以正常路径下这里无须等任何东西。
     ///
-    /// 不在这里 `device_wait_idle`：毒化时那会阻塞到那个卡住的提交有个结果（设备已
-    /// lost 时可能就是不返回），代价比保留资源更大。
+    /// 不在这里 `device_wait_idle`：毒化时那会阻塞到那个卡住的提交有个结果；整套
+    /// 对象图已隔离至进程退出，既不等待也不销毁在途资源（见 `submit` 模块文档）。
     fn drain(&mut self) -> Result<(), String> {
         if self.device.is_poisoned() || self.encoder.is_poisoned() {
             return Err("设备因等待超时毒化：仍有在途命令缓冲，须整体重建".to_string());

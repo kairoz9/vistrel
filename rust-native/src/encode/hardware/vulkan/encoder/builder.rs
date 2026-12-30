@@ -66,23 +66,24 @@ impl EncoderBuildGuard {
 
 impl Drop for EncoderBuildGuard {
     fn drop(&mut self) {
-        // 构造期没有提交过任何命令，不需要 `device_wait_idle`。
-        // SAFETY: 句柄均由本守卫在构造期创建且尚未交出，此处各销毁一次；
-        // 命令缓冲随命令池一并回收，不需要单独销毁
-        unsafe {
-            let device = self.device.device();
-            if let Some(sem) = self.timeline_sem.take() {
-                device.destroy_semaphore(sem, None);
-            }
-            if let Some(pool) = self.pool.take() {
-                device.destroy_command_pool(pool, None);
-            }
-            if let Some(query_pool) = self.query_pool.take() {
-                device.destroy_query_pool(query_pool, None);
-            }
-            #[cfg(test)]
-            if let Some(ts_pool) = self.ts_pool.take() {
-                device.destroy_query_pool(ts_pool, None);
+        // 构造期没有提交过任何命令，不需要 `device_wait_idle`
+        if let Some(device) = self.device.live_device() {
+            // SAFETY: 句柄均由本守卫在构造期创建且尚未交出，此处各销毁一次；
+            // 命令缓冲随命令池一并回收，不需要单独销毁
+            unsafe {
+                if let Some(sem) = self.timeline_sem.take() {
+                    device.destroy_semaphore(sem, None);
+                }
+                if let Some(pool) = self.pool.take() {
+                    device.destroy_command_pool(pool, None);
+                }
+                if let Some(query_pool) = self.query_pool.take() {
+                    device.destroy_query_pool(query_pool, None);
+                }
+                #[cfg(test)]
+                if let Some(ts_pool) = self.ts_pool.take() {
+                    device.destroy_query_pool(ts_pool, None);
+                }
             }
         }
     }
@@ -283,19 +284,18 @@ impl VulkanEncoder {
 
 impl Drop for VulkanEncoder {
     fn drop(&mut self) {
-        // SAFETY: 未毒化时先等设备空闲再逆序销毁；毒化时跳过无超时等待，各句柄
-        // 均由本结构创建且只销毁一次
-        let device = self.device.device();
-        unsafe {
-            if !self.device.is_poisoned() {
+        // 先等设备空闲再逆序销毁
+        if let Some(device) = self.device.live_device() {
+            unsafe {
+                // SAFETY: 各句柄均由本结构创建且尚未销毁，此处各销毁一次
                 let _ = device.device_wait_idle();
-            }
-            device.destroy_semaphore(self.timeline_sem, None);
-            device.destroy_command_pool(self.pool, None);
-            device.destroy_query_pool(self.query_pool, None);
-            #[cfg(test)]
-            if let Some(ts_pool) = self.ts_pool.take() {
-                device.destroy_query_pool(ts_pool, None);
+                device.destroy_semaphore(self.timeline_sem, None);
+                device.destroy_command_pool(self.pool, None);
+                device.destroy_query_pool(self.query_pool, None);
+                #[cfg(test)]
+                if let Some(ts_pool) = self.ts_pool.take() {
+                    device.destroy_query_pool(ts_pool, None);
+                }
             }
         }
         // 码流缓冲（含持久映射与显存）由 `HostBuffer` 自己的 Drop 归还；

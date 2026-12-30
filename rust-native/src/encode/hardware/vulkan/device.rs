@@ -81,7 +81,7 @@ struct DeviceInner {
     /// 走哪条通路下发 push descriptor
     push_descriptor: PushDescriptor,
     enabled_extensions: Vec<&'static str>,
-    /// 等待超时后存在在途命令缓冲：禁止 device_wait_idle 与设备复用
+    /// 等待超时后存在在途命令缓冲：整套对象图隔离至进程退出，禁止等待、销毁与复用
     poisoned: AtomicBool,
     /// 视频编码队列族的时间戳有效位数；0 表示该族不能写时间戳
     ///
@@ -99,6 +99,11 @@ struct DeviceInner {
 
 impl Drop for DeviceInner {
     fn drop(&mut self) {
+        if self.poisoned.load(std::sync::atomic::Ordering::Acquire) {
+            // 保留一份实例引用，使实例亦随设备图一并隔离，不触发 vkDestroyInstance
+            std::mem::forget(self.instance.clone());
+            return;
+        }
         // SAFETY: device 由 `VideoDevice::new` 创建且只在此处销毁一次；此时所有
         // 依赖该设备的子对象（会话、图像、队列）都已随各自的 Arc 引用先行释放
         unsafe {
@@ -461,6 +466,34 @@ impl VideoDevice {
         &self.inner.device
     }
 
+    /// 未毒化时返回设备句柄；毒化后所有销毁路径借此统一短路
+    pub(crate) fn live_device(&self) -> Option<&ash::Device> {
+        (!self.is_poisoned()).then_some(&self.inner.device)
+    }
+
+    /// 校验协议传来的导出侧 `memoryTypeIndex` 在本设备合法且被图像需求允许
+    ///
+    /// 不透明句柄不可反查内存类型（VUID-00666 / -00674），且 VUID-01742/01743
+    /// 要求导入侧原样使用导出侧的索引。
+    pub(crate) fn validate_imported_memory_type(
+        &self,
+        index: u32,
+        memory_type_bits: u32,
+    ) -> Result<u32, String> {
+        if index >= self.inner.memory_properties.memory_type_count {
+            return Err(format!(
+                "导出侧 memoryTypeIndex {index} 超出设备内存类型数 {}",
+                self.inner.memory_properties.memory_type_count
+            ));
+        }
+        if memory_type_bits & (1 << index) == 0 {
+            return Err(format!(
+                "导出侧 memoryTypeIndex {index} 不在图像需求的 memoryTypeBits {memory_type_bits:#x} 内"
+            ));
+        }
+        Ok(index)
+    }
+
     /// 建一块主机可见、一致的缓冲并**立刻映射一次**，映射持续到析构
     ///
     /// 见 [`HostBuffer`]。
@@ -519,6 +552,10 @@ impl VideoDevice {
     /// 表里的函数指针是空指针，构造不报错、调用才崩。调用方必须先查 `has_extension`。
     pub(crate) fn instance(&self) -> &ash::Instance {
         self.inner.instance.instance()
+    }
+
+    pub(crate) fn physical_device(&self) -> vk::PhysicalDevice {
+        self.inner.instance.physical_device()
     }
 
     pub fn video_queue(&self) -> vk::Queue {
@@ -623,7 +660,7 @@ impl VideoDevice {
         self.inner.poisoned.store(true, Ordering::Release);
     }
 
-    /// 设备是否已因等待超时毒化；为真时禁止 `device_wait_idle` 与复用
+    /// 设备是否已因等待超时毒化；为真时整套对象图隔离
     pub(crate) fn is_poisoned(&self) -> bool {
         self.inner.poisoned.load(Ordering::Acquire)
     }

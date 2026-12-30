@@ -262,11 +262,11 @@ public class NativeBridge {
     /**
      * 批量注册全部显存槽位与同步原语 (JNI 原语层)。
      *
-     * <p>协议与结果码（7 元组字段序、{@link kairo.vistrel.streaming.ControlStatus}）
+     * <p>协议与结果码（8 元组字段序、{@link kairo.vistrel.streaming.ControlStatus}）
      * 只在 {@link NativeWireContract} 定义一次，与 Native 侧
      * {@code encode::hardware::slots::FLAT_STRIDE} 是同一条约定的两端。
      *
-     * @param slots 扁平 long[]：逐槽位依序排列的 7 元组，字段序见
+     * @param slots 扁平 long[]：逐槽位依序排列的 8 元组，字段序见
      *              {@link NativeWireContract}
      * @return 统一信封；成功时 {@code data} 是
      *         {@code {"code":0,"handle":<绑定句柄>}}；失败时 {@code code} 为非零结果码

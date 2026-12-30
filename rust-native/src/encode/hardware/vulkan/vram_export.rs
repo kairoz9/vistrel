@@ -55,6 +55,8 @@ pub(crate) struct VramSlotProducer {
     semaphores: Vec<Option<vk::Semaphore>>,
     /// 每张导出显存的分配字节数：CUDA 导入端按它声明外部内存大小
     slot_sizes: Vec<u64>,
+    /// 导出池使用的真实 memoryTypeIndex：VUID-01742/01743 要求导入侧原样使用
+    memory_type_index: u32,
 }
 
 impl VramSlotProducer {
@@ -87,6 +89,7 @@ impl VramSlotProducer {
             memories: (0..Self::SLOT_COUNT).map(|_| None).collect(),
             semaphores: (0..Self::SLOT_COUNT).map(|_| None).collect(),
             slot_sizes: vec![0; Self::SLOT_COUNT],
+            memory_type_index: u32::MAX,
         };
         for idx in 0..Self::SLOT_COUNT {
             producer.build_slot(idx, fail_after_memory && idx == 0)?;
@@ -153,6 +156,7 @@ impl VramSlotProducer {
         let memory = unsafe { device.allocate_memory(&alloc_info, None) }
             .map_err(|e| format!("槽位 {idx} 导出显存分配失败: {e:?}"))?;
         self.memories[idx] = Some(memory);
+        self.memory_type_index = memory_type;
         // SAFETY: image 与 memory 均刚创建成功；专用分配 offset 固定为 0
         unsafe { device.bind_image_memory(image, memory, 0) }
             .map_err(|e| format!("槽位 {idx} 导出显存绑定失败: {e:?}"))?;
@@ -239,6 +243,7 @@ impl VramSlotProducer {
                 height: self.height,
                 size_bytes: self.slot_sizes[idx] as usize,
                 offset: 0,
+                memory_type_index: self.memory_type_index,
                 handles_taken: false,
             });
         }
@@ -279,6 +284,7 @@ impl VramSlotProducer {
                 height: self.height,
                 size_bytes: self.slot_sizes[idx] as usize,
                 offset: 0,
+                memory_type_index: self.memory_type_index,
                 handles_taken: false,
             });
         }
@@ -405,6 +411,8 @@ impl VramSlotProducer {
             // SAFETY: submit 引用的 cmd 在调用期间存活；compute 族支持拷贝命令
             unsafe { device.queue_submit(self.device.compute_queue(), &[submit], fence) }
                 .map_err(|e| format!("槽位 {idx} 填充提交失败: {e:?}"))?;
+            // SAFETY: fence 为上一条有效提交关联且尚未等待的信号量，ACK_TIMEOUT_NS
+            // 为有界超时；无论成功或超时，fence 与命令缓冲统一在下方回收一次
             unsafe { device.wait_for_fences(&[fence], true, ACK_TIMEOUT_NS) }
                 .map_err(|e| format!("槽位 {idx} 填充未完成: {e:?}"))?;
             Ok(())
@@ -421,19 +429,20 @@ impl VramSlotProducer {
 
 impl Drop for VramSlotProducer {
     fn drop(&mut self) {
-        let device = self.device.device();
-        // SAFETY: 句柄均由 build_slot 创建且只销毁一次；编码器已导入的副本按
-        // 外部显存的物理页引用计数独立存活，不受导出方析构影响
-        unsafe {
-            let _ = device.device_wait_idle();
-            for semaphore in self.semaphores.drain(..).flatten() {
-                device.destroy_semaphore(semaphore, None);
-            }
-            for image in self.images.drain(..).flatten() {
-                device.destroy_image(image, None);
-            }
-            for memory in self.memories.drain(..).flatten() {
-                device.free_memory(memory, None);
+        if let Some(device) = self.device.live_device() {
+            // SAFETY: 句柄均由 build_slot 创建且只销毁一次；编码器已导入的副本按
+            // 外部显存的物理页引用计数独立存活，不受导出方析构影响
+            unsafe {
+                let _ = device.device_wait_idle();
+                for semaphore in self.semaphores.drain(..).flatten() {
+                    device.destroy_semaphore(semaphore, None);
+                }
+                for image in self.images.drain(..).flatten() {
+                    device.destroy_image(image, None);
+                }
+                for memory in self.memories.drain(..).flatten() {
+                    device.free_memory(memory, None);
+                }
             }
         }
     }

@@ -200,14 +200,16 @@ impl VideoSession {
 
 impl Drop for VideoSession {
     fn drop(&mut self) {
-        // SAFETY: 先销毁会话再释放其内存块，符合 VkVideoSessionKHR 的生命周期要求；
-        // 各句柄均由本结构创建且只销毁一次
-        unsafe {
-            self.device
-                .video_queue_table()
-                .destroy_video_session(self.session, None);
-            for &memory in &self.memory {
-                self.device.device().free_memory(memory, None);
+        if let Some(device) = self.device.live_device() {
+            // SAFETY: 先销毁会话再释放其内存块，符合 VkVideoSessionKHR 的生命周期要求；
+            // 各句柄均由本结构创建且只销毁一次
+            unsafe {
+                self.device
+                    .video_queue_table()
+                    .destroy_video_session(self.session, None);
+                for &memory in &self.memory {
+                    device.free_memory(memory, None);
+                }
             }
         }
     }
@@ -240,17 +242,19 @@ impl SessionGuard {
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        if let Some(session) = self.session.take() {
-            // SAFETY: 会话尚未交出，在此销毁一次
-            unsafe {
-                self.device
-                    .video_queue_table()
-                    .destroy_video_session(session, None);
+        if let Some(device) = self.device.live_device() {
+            if let Some(session) = self.session.take() {
+                // SAFETY: 会话尚未交出，在此销毁一次
+                unsafe {
+                    self.device
+                        .video_queue_table()
+                        .destroy_video_session(session, None);
+                }
             }
-        }
-        for &memory in &self.memory {
-            // SAFETY: 内存块已从驱动分配成功且尚未释放
-            unsafe { self.device.device().free_memory(memory, None) };
+            for &memory in &self.memory {
+                // SAFETY: 内存块已从驱动分配成功且尚未释放
+                unsafe { device.free_memory(memory, None) };
+            }
         }
     }
 }

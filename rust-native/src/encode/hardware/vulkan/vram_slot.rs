@@ -73,19 +73,18 @@ impl VramSlot {
 
 impl Drop for VramSlot {
     fn drop(&mut self) {
-        let device = self.device.device();
-        unsafe {
-            // SAFETY: 句柄均由本结构在 import 中创建且尚未销毁；设备毒化时跳过
-            // 无超时等待，避免关停挂起，各处各销毁一次
-            if !self.device.is_poisoned() {
+        // 先等设备空闲再逆序销毁
+        if let Some(device) = self.device.live_device() {
+            unsafe {
+                // SAFETY: 句柄均由本结构在 import 中创建且尚未销毁，各处各销毁一次
                 let _ = device.device_wait_idle();
+                if self.semaphore != vk::Semaphore::null() {
+                    device.destroy_semaphore(self.semaphore, None);
+                }
+                device.destroy_image_view(self.view, None);
+                device.destroy_image(self.image, None);
+                device.free_memory(self.memory, None);
             }
-            if self.semaphore != vk::Semaphore::null() {
-                device.destroy_semaphore(self.semaphore, None);
-            }
-            device.destroy_image_view(self.view, None);
-            device.destroy_image(self.image, None);
-            device.free_memory(self.memory, None);
         }
     }
 }
@@ -162,30 +161,83 @@ impl SlotImportGuard {
 
 impl Drop for SlotImportGuard {
     fn drop(&mut self) {
-        let device = self.device.device();
+        // 系统句柄不归 Vulkan 设备所有，无论毒化与否都必须归还
         unsafe {
-            // SAFETY: 以下句柄均由导入流程创建且尚未销毁，此处各处理一次；
-            // 系统句柄仅在驱动尚未接管时关闭，避免 double-close
+            // SAFETY: 以下系统句柄仅在驱动尚未接管时关闭，避免 double-close
             if let Some(h) = self.sem_handle.take() {
                 close_raw_handle(h);
             }
             if let Some(h) = self.mem_handle.take() {
                 close_raw_handle(h);
             }
-            if let Some(semaphore) = self.semaphore.take() {
-                device.destroy_semaphore(semaphore, None);
-            }
-            if let Some(view) = self.view.take() {
-                device.destroy_image_view(view, None);
-            }
-            if let Some(image) = self.image.take() {
-                device.destroy_image(image, None);
-            }
-            if let Some(memory) = self.memory.take() {
-                device.free_memory(memory, None);
+        }
+        if let Some(device) = self.device.live_device() {
+            unsafe {
+                // SAFETY: 以下句柄均由导入流程创建且尚未销毁，此处各处理一次
+                if let Some(semaphore) = self.semaphore.take() {
+                    device.destroy_semaphore(semaphore, None);
+                }
+                if let Some(view) = self.view.take() {
+                    device.destroy_image_view(view, None);
+                }
+                if let Some(image) = self.image.take() {
+                    device.destroy_image(image, None);
+                }
+                if let Some(memory) = self.memory.take() {
+                    device.free_memory(memory, None);
+                }
             }
         }
     }
+}
+
+/// 外部图像句柄类型的构造期能力预检（VUID-VkImageCreateInfo-pNext-00990）
+///
+/// 用与目标图像一致的 format / type / tiling / usage 查询物理设备，
+/// 确认 `handleTypes` 落在 `compatibleHandleTypes` 内且驱动声明 `IMPORTABLE`。
+fn validate_external_image_format(
+    device: &VideoDevice,
+    handle_type: vk::ExternalMemoryHandleTypeFlags,
+) -> Result<(), String> {
+    let mut ext_info =
+        vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(handle_type);
+    let format_info = vk::PhysicalDeviceImageFormatInfo2::default()
+        .format(vk::Format::R8G8B8A8_UNORM)
+        .ty(vk::ImageType::TYPE_2D)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::SAMPLED)
+        .push(&mut ext_info);
+    let mut ext_props = vk::ExternalImageFormatProperties::default();
+    let mut props = vk::ImageFormatProperties2::default().push(&mut ext_props);
+    // SAFETY: format_info 与 props 的 pNext 链在调用期间存活，out 为合法出参槽位
+    unsafe {
+        device
+            .instance()
+            .get_physical_device_image_format_properties2(
+                device.physical_device(),
+                &format_info,
+                &mut props,
+            )
+    }
+    .map_err(|e| format!("查询外部图像格式能力失败 ({handle_type:?}): {e:?}"))?;
+
+    let ext = ext_props.external_memory_properties;
+    if !ext.compatible_handle_types.contains(handle_type) {
+        return Err(format!(
+            "设备不支持外部图像句柄类型 {handle_type:?}（compatible: {:?}）",
+            ext.compatible_handle_types
+        ));
+    }
+    if !ext
+        .external_memory_features
+        .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+    {
+        return Err(format!(
+            "设备声明 {handle_type:?} 不可导入（features: {:?}）",
+            ext.external_memory_features
+        ));
+    }
+    Ok(())
 }
 
 /// 导入一个外部显存槽位
@@ -223,6 +275,8 @@ pub fn import(device: &VideoDevice, desc: &mut VramSlotDescriptor) -> Result<Vra
     let handle_type = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
     #[cfg(target_os = "windows")]
     let handle_type = vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32;
+
+    validate_external_image_format(device, handle_type)?;
 
     let mut ext_img_info = vk::ExternalMemoryImageCreateInfo::default().handle_types(handle_type);
     let img_info = vk::ImageCreateInfo::default()
@@ -265,22 +319,13 @@ pub fn import(device: &VideoDevice, desc: &mut VramSlotDescriptor) -> Result<Vra
             desc.offset
         ));
     }
+    // 直接采用并校验导出侧索引；不透明句柄不可反查内存类型
+    let memory_type = device
+        .validate_imported_memory_type(desc.memory_type_index, requirements.memory_type_bits)?;
 
     // 4. 导入外部显存
     #[cfg(target_os = "linux")]
     {
-        let memory_type = device
-            .find_memory_type(
-                requirements.memory_type_bits,
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            )
-            .ok_or_else(|| {
-                format!(
-                    "槽位 {slot_idx} 找不到匹配的 DEVICE_LOCAL 显存类型 (bits: {:#x})",
-                    requirements.memory_type_bits
-                )
-            })?;
-
         let mut import_info = vk::ImportMemoryFdInfoKHR::default()
             .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD)
             .fd(mem_handle as i32);
@@ -301,20 +346,6 @@ pub fn import(device: &VideoDevice, desc: &mut VramSlotDescriptor) -> Result<Vra
 
     #[cfg(target_os = "windows")]
     {
-        // OPAQUE_WIN32 句柄禁止调用 vkGetMemoryWin32HandlePropertiesKHR（VUID-00666）：
-        // 显存类型位直接取自图像内存需求
-        let memory_type = device
-            .find_memory_type(
-                requirements.memory_type_bits,
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            )
-            .ok_or_else(|| {
-                format!(
-                    "槽位 {slot_idx} 找不到匹配的 DEVICE_LOCAL 显存类型 (bits: {:#x})",
-                    requirements.memory_type_bits
-                )
-            })?;
-
         let mut import_info = vk::ImportMemoryWin32HandleInfoKHR::default()
             .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32)
             .handle(mem_handle as vk::HANDLE);
@@ -482,7 +513,10 @@ mod tests {
     use crate::encode::VideoCodec;
     use crate::encode::hardware::vulkan::test_support;
 
-    fn descriptor(mem_handle: i64, sem_handle: i64) -> VramSlotDescriptor {
+    fn descriptor(device: &VideoDevice, mem_handle: i64, sem_handle: i64) -> VramSlotDescriptor {
+        let memory_type_index = device
+            .find_memory_type(u32::MAX, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .unwrap_or(0);
         VramSlotDescriptor {
             slot_idx: 0,
             mem_handle,
@@ -491,6 +525,7 @@ mod tests {
             height: 256,
             size_bytes: 256 * 256 * 4,
             offset: 0,
+            memory_type_index,
             handles_taken: false,
         }
     }
@@ -505,7 +540,7 @@ mod tests {
         let Some(device) = test_support::device(&ctx, VideoCodec::H264) else {
             return;
         };
-        let mut desc = descriptor(-1, -1);
+        let mut desc = descriptor(&device, -1, -1);
         let res = import(&device, &mut desc);
         assert!(res.is_err(), "非法句柄必须被优雅拦截");
         assert!(!desc.handles_taken, "校验失败时描述符仍是句柄所有者");
@@ -532,7 +567,7 @@ mod tests {
         }
 
         // 999999 是一个几乎必然无效的 fd：图像能建出来，导入内存必然失败
-        let mut desc = descriptor(999_999, -1);
+        let mut desc = descriptor(&device, 999_999, -1);
         match import(&device, &mut desc) {
             Ok(_) => println!("意外成功：fd 999999 竟然被接受"),
             Err(e) => println!("导入按预期失败: {e}"),

@@ -1864,6 +1864,7 @@ mod tests {
                 height: 720,
                 size_bytes: 0,
                 offset: 0,
+                memory_type_index: 0,
                 handles_taken: true,
             }],
             reply,
@@ -2081,6 +2082,7 @@ mod tests {
                 height: 720,
                 size_bytes: 0,
                 offset: 0,
+                memory_type_index: 0,
                 handles_taken: true,
             }],
             reply

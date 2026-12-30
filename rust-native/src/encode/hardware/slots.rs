@@ -16,7 +16,7 @@ unsafe extern "system" {
 }
 
 /// 协议中每个槽位占用的 `long` (i64) 数。
-pub const FLAT_STRIDE: usize = 7;
+pub const FLAT_STRIDE: usize = 8;
 
 /// 待导入 VRAM 槽位的描述符。
 #[derive(Debug)]
@@ -35,14 +35,16 @@ pub struct VramSlotDescriptor {
     pub size_bytes: usize,
     /// 纹理在外部显存中的字节偏移
     pub offset: u64,
+    /// 导出侧实际 memory type index；不透明句柄不可反查，须原样使用（VUID-01742/01743）
+    pub memory_type_index: u32,
     /// 句柄是否已被导入路径接管。导入路径无论成败都会释放句柄，进入导入
     /// 即置位；只有从未进入导入的槽位才落到 `Drop` 的关闭分支
     pub handles_taken: bool,
 }
 
 impl VramSlotDescriptor {
-    /// 从协议的 7 元组还原描述符。字段顺序即协议顺序：
-    /// `slot_idx, mem_handle, sem_handle, width, height, size_bytes, offset`
+    /// 从协议的 8 元组还原描述符。字段顺序即协议顺序：
+    /// `slot_idx, mem_handle, sem_handle, width, height, size_bytes, offset, memory_type_index`
     pub fn from_flat(chunk: &[i64]) -> Self {
         debug_assert_eq!(chunk.len(), FLAT_STRIDE, "调用方须用 chunks_exact 切分");
         Self {
@@ -53,6 +55,7 @@ impl VramSlotDescriptor {
             height: chunk[4] as u32,
             size_bytes: chunk[5] as usize,
             offset: chunk[6] as u64,
+            memory_type_index: chunk[7] as u32,
             handles_taken: false,
         }
     }
@@ -409,7 +412,7 @@ mod tests {
         assert!(VramSlotDescriptor::parse_batch(&[]).is_none());
         assert!(VramSlotDescriptor::parse_batch(&[1, 2, 3]).is_none());
 
-        let flat = vec![0, 10, 20, 1920, 1080, 3110400, 0];
+        let flat = vec![0, 10, 20, 1920, 1080, 3110400, 0, 3];
         let mut batch = VramSlotDescriptor::parse_batch(&flat).expect("必须成功解析");
         // 假句柄不属于本进程，禁止 Drop 关闭真实 fd
         for desc in &mut batch {
@@ -423,6 +426,7 @@ mod tests {
         assert_eq!(batch[0].height, 1080);
         assert_eq!(batch[0].size_bytes, 3110400);
         assert_eq!(batch[0].offset, 0);
+        assert_eq!(batch[0].memory_type_index, 3);
     }
 
     fn geo_desc(slot_idx: u32, width: u32, height: u32) -> VramSlotDescriptor {
@@ -434,6 +438,7 @@ mod tests {
             height,
             size_bytes: 0,
             offset: 0,
+            memory_type_index: 0,
             handles_taken: true,
         }
     }
@@ -476,6 +481,7 @@ mod tests {
                 height: 1080,
                 size_bytes: 8294400,
                 offset: 0,
+                memory_type_index: 0,
                 handles_taken: true,
             },
             VramSlotDescriptor {
@@ -486,6 +492,7 @@ mod tests {
                 height: 1080,
                 size_bytes: 8294400,
                 offset: 0,
+                memory_type_index: 0,
                 handles_taken: true,
             },
         ];
@@ -596,9 +603,19 @@ mod tests {
             any::<u32>(),
             prop::num::u64::ANY,
             prop::num::u64::ANY,
+            any::<u32>(),
         )
             .prop_map(
-                |(slot_idx, mem_handle, sem_handle, width, height, size_bytes, offset)| {
+                |(
+                    slot_idx,
+                    mem_handle,
+                    sem_handle,
+                    width,
+                    height,
+                    size_bytes,
+                    offset,
+                    memory_type_index,
+                )| {
                     VramSlotDescriptor {
                         slot_idx,
                         mem_handle,
@@ -607,6 +624,7 @@ mod tests {
                         height,
                         size_bytes: size_bytes as usize,
                         offset,
+                        memory_type_index,
                         handles_taken: true,
                     }
                 },
@@ -630,6 +648,7 @@ mod tests {
                     d.height as i64,
                     d.size_bytes as i64,
                     d.offset as i64,
+                    d.memory_type_index as i64,
                 ]);
             }
             let mut parsed = VramSlotDescriptor::parse_batch(&flat).expect("整步长形状必须解析成功");

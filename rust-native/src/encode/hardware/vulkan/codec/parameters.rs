@@ -159,12 +159,14 @@ impl VideoSessionParameters {
 
 impl Drop for VideoSessionParameters {
     fn drop(&mut self) {
-        // SAFETY: params 由本结构创建且只销毁一次；必须在所属 VideoSession 之前释放，
-        // 这一点由持有顺序保证（参数对象持有 device 的 Arc，但不持有会话）
-        unsafe {
-            self.device
-                .video_queue_table()
-                .destroy_video_session_parameters(self.params, None);
+        if self.device.live_device().is_some() {
+            // SAFETY: params 由本结构创建且只销毁一次；必须在所属 VideoSession 之前释放，
+            // 这一点由持有顺序保证（参数对象持有 device 的 Arc，但不持有会话）
+            unsafe {
+                self.device
+                    .video_queue_table()
+                    .destroy_video_session_parameters(self.params, None);
+            }
         }
     }
 }

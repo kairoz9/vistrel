@@ -25,11 +25,11 @@ final class NativeWireContract {
     /**
      * 数据面协议版本。当前不做运行时握手；该值仅用于日志/诊断与后续演进占位。
      */
-    public static final int PROTOCOL_VERSION = 5;
+    public static final int PROTOCOL_VERSION = 6;
     /**
-     * 显存槽位扁平协议每槽位的 long 数。
+     * 显存槽位扁平协议每槽位的 long 数（末字段为导出侧 memoryTypeIndex）。
      */
-    public static final int VRAM_SLOT_STRIDE = 7;
+    public static final int VRAM_SLOT_STRIDE = 8;
     /**
      * 掩码容量：与 Rust {@code MAX_VRAM_SLOTS} 同一条约定。
      */
