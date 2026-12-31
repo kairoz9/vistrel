@@ -16,8 +16,6 @@ use openh264_sys2::{
 };
 use parking_lot::Mutex;
 
-#[cfg(test)]
-use crate::encode::encoder::BackendStageTimings;
 use crate::encode::encoder::{EncodeBackendKind, VideoEncodeBackend};
 use crate::encode::frame::FramePayload;
 use crate::encode::hardware::slots::VramSlotDescriptor;
@@ -198,8 +196,6 @@ pub struct SoftwareBackend {
     initialized: bool,
     u_plane: Vec<u8>,
     v_plane: Vec<u8>,
-    #[cfg(test)]
-    benchmark_stages: BackendStageTimings,
 }
 
 /// OpenH264 2.6.0 的编译期线程上限（`MAX_THREADS_NUM`）；超出部分会被库静默钳掉
@@ -209,21 +205,6 @@ impl SoftwareBackend {
     /// 构造软编码器：目标 slice 数与 4 线程上限对齐
     pub fn new(profile: StreamingProfile, codec: VideoCodec) -> Result<Self, String> {
         Self::build_with(profile, codec, |config| config)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn encode_nv12_for_test(&mut self, nv12: &[u8]) -> Result<(Vec<u8>, bool), String> {
-        self.encode_nv12(nv12)
-    }
-
-    /// 测试专用：在构建期覆盖 OpenH264 配置
-    #[cfg(test)]
-    pub(crate) fn new_with_tuning(
-        profile: StreamingProfile,
-        codec: VideoCodec,
-        tune: impl FnOnce(EncoderConfig) -> EncoderConfig,
-    ) -> Result<Self, String> {
-        Self::build_with(profile, codec, tune)
     }
 
     fn build_with(
@@ -286,8 +267,6 @@ impl SoftwareBackend {
             initialized: false,
             u_plane: vec![0u8; uv_len],
             v_plane: vec![0u8; uv_len],
-            #[cfg(test)]
-            benchmark_stages: BackendStageTimings::default(),
         })
     }
 
@@ -408,18 +387,12 @@ impl SoftwareBackend {
             v: &self.v_plane,
         };
 
-        #[cfg(test)]
-        let encode_start = std::time::Instant::now();
         // 首帧 InitializeExt 触及全局线程池单例
         let encoder = self.encoder.as_mut().expect("编码器在析构前应始终存在");
         let (nalu, is_keyframe) = {
             let _guard = (!self.initialized).then(|| OPENH264_GLOBAL_LOCK.lock());
             encode_i420(encoder, &source)?
         };
-        #[cfg(test)]
-        {
-            self.benchmark_stages.encode_ns = encode_start.elapsed().as_nanos() as u64;
-        }
 
         // 首帧编码成功后底层才真正 Initialize，也才能接受 SetOption
         self.initialized = true;
@@ -566,10 +539,6 @@ impl VideoEncodeBackend for SoftwareBackend {
         force_idr: bool,
         _frame_idx: u64,
     ) -> Result<(Bytes, bool), String> {
-        #[cfg(test)]
-        {
-            self.benchmark_stages = BackendStageTimings::default();
-        }
         if force_idr {
             self.force_intra_frame();
         }
@@ -623,11 +592,6 @@ impl VideoEncodeBackend for SoftwareBackend {
 
     fn drain(&mut self) -> Result<(), String> {
         Ok(())
-    }
-
-    #[cfg(test)]
-    fn benchmark_stages(&self) -> BackendStageTimings {
-        self.benchmark_stages
     }
 }
 

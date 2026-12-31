@@ -15,8 +15,6 @@ use ash::vk::{self, TaggedStructure};
 
 use super::{PendingUpload, Scope, VulkanEncoder};
 use crate::encode::hardware::vulkan::codec::{CodecGopRemaining, CodecRateControl};
-#[cfg(test)]
-use crate::encode::hardware::vulkan::sync::VIDEO_ENCODE_STAGE;
 
 // ---- 执行管线：录制、提交、读回 ----
 
@@ -97,27 +95,6 @@ impl From<String> for SubmitFailure {
         Self::NotSubmitted(e)
     }
 }
-
-/// GPU 时间戳探针：一次提交里写下的五个边界点（顺序即录制顺序）
-///
-/// 前两个在编码作用域之内、后两个夹住整个作用域，因此
-/// `ENCODE_START → ENCODE_END` 就是 `vkCmdEncodeVideoKHR` 本身的 GPU 时间，
-/// `SCOPE_START → SCOPE_END` 是 Nsight 里「Video Coding」那一段的等价物。
-/// `FRAME_START` 录在命令缓冲最前面，`FRAME_START → SCOPE_END` 才是整帧的 GPU 工作
-/// （含输入图上传与 CSC）——Pool 路径的 CSC 在编码作用域之外，只看作用域会漏掉它。
-#[cfg(test)]
-const TS_SCOPE_START: u32 = 0;
-#[cfg(test)]
-const TS_ENCODE_START: u32 = 1;
-#[cfg(test)]
-const TS_ENCODE_END: u32 = 2;
-#[cfg(test)]
-const TS_SCOPE_END: u32 = 3;
-#[cfg(test)]
-const TS_FRAME_START: u32 = 4;
-/// 时间戳查询池的查询数量
-#[cfg(test)]
-pub(super) const TS_COUNT: u32 = 5;
 
 /// 码流落盘的开关：环境变量给出路径时才启用（如 `VISTREL_DUMP_IVF=vistrel-av1.ivf`）
 ///
@@ -262,10 +239,6 @@ impl VulkanEncoder {
             csc.finish();
         }
 
-        // 本帧的 GPU 时间戳：提交已完成，五个查询必然可用
-        #[cfg(test)]
-        self.read_gpu_timings()?;
-
         // 读 feedback：布局见 `EncodeFeedback`
         let mut feedback = EncodeFeedback::new(self.feedback_has_overrides);
         let size = feedback.size();
@@ -313,81 +286,6 @@ impl VulkanEncoder {
             );
         }
         Ok(bytes_written)
-    }
-
-    /// 写入一个 GPU 时间戳边界点
-    ///
-    /// `stage` 必须是单一阶段且属于命令池所在队列族（VUID-03859 / 03860）：
-    /// 时间戳的第一同步范围只覆盖该阶段，因此上传之后取 `TRANSFER`、编码前后取
-    /// `VIDEO_ENCODE_BIT_KHR`，不能用 `ALL_COMMANDS`。
-    #[cfg(test)]
-    fn write_timestamp(&self, query: u32, stage: vk::PipelineStageFlags2) {
-        let Some(pool) = self.ts_pool else {
-            return;
-        };
-        // SAFETY: 命令缓冲处于录制态且由本结构独占；pool 由本结构创建并在整个
-        // 结构存活期内有效；query 由五个 `TS_*` 常量给出，均 < TS_COUNT；
-        // stage 为调用点指定的单阶段，队列族已在设备准入时校验
-        unsafe {
-            self.device
-                .device()
-                .cmd_write_timestamp2(self.cmd, stage, pool, query);
-        }
-    }
-
-    /// 读回本帧的五个 GPU 时间戳并折算成纳秒
-    ///
-    /// 视频队列族的时间戳位数常常不足 64（NVIDIA 给 32 位），因此差值必须先按有效位数
-    /// 截断再做回绕减法：高位是垃圾，不截断会把几毫秒算成几十秒。回绕周期 = 2^bits 个
-    /// tick（本机 1ns/tick 下约 4.3 秒），单帧跨度远小于它，回绕减法不会歧义。
-    #[cfg(test)]
-    fn read_gpu_timings(&mut self) -> Result<(), String> {
-        let Some(pool) = self.ts_pool else {
-            return Ok(());
-        };
-        let mut stamps = [0u64; TS_COUNT as usize];
-        let size = std::mem::size_of_val(&stamps);
-        let fp = self.device.device().fp_v1_0();
-        // 刻意不用 `WAIT`：查询意外不可用时它会永久阻塞编码线程。时间线信号量已经等到，
-        // 结果必然可用，这里只做有限次轮询——读不到就报错，绝不挂死。
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
-        loop {
-            // SAFETY: stamps 是 5 个 u64，data_size 与 stride 都按它给出；device 存活
-            let res = unsafe {
-                (fp.get_query_pool_results)(
-                    self.device.device().handle(),
-                    pool,
-                    0,
-                    TS_COUNT,
-                    size,
-                    stamps.as_mut_ptr().cast(),
-                    std::mem::size_of::<u64>() as u64,
-                    vk::QueryResultFlags::TYPE_64,
-                )
-            };
-            match res {
-                vk::Result::SUCCESS => break,
-                vk::Result::NOT_READY if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_micros(200));
-                }
-                other => return Err(format!("读取 GPU 时间戳失败: {other:?}")),
-            }
-        }
-        let bits = self.device.timestamp_valid_bits();
-        let mask = if bits >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << bits) - 1
-        };
-        let period_ns = f64::from(self.device.timestamp_period_ns());
-        let span = |from: u32, to: u32| {
-            let ticks = stamps[to as usize].wrapping_sub(stamps[from as usize]) & mask;
-            (ticks as f64 * period_ns) as u64
-        };
-        self.last_timings.gpu_scope_ns = span(TS_SCOPE_START, TS_SCOPE_END);
-        self.last_timings.gpu_encode_ns = span(TS_ENCODE_START, TS_ENCODE_END);
-        self.last_timings.gpu_frame_ns = span(TS_FRAME_START, TS_SCOPE_END);
-        Ok(())
     }
 
     /// 录制本帧的全部命令，提交一次并等栅栏
@@ -495,16 +393,6 @@ impl VulkanEncoder {
                 )
                 .map_err(|e| format!("命令缓冲开始失败: {e:?}"))?;
 
-            // 时间戳池必须先重置：所有 `write_timestamp` 都录制在本命令缓冲里，
-            // 重置也必须录在这里、且要排在它们之前
-            #[cfg(test)]
-            if let Some(ts_pool) = self.ts_pool {
-                device.cmd_reset_query_pool(self.cmd, ts_pool, 0, TS_COUNT);
-            }
-            // 全程起点：本提交中还没有前置命令
-            #[cfg(test)]
-            self.write_timestamp(TS_FRAME_START, VIDEO_ENCODE_STAGE);
-
             // 1. 本帧的输入图上传。与编码同处一次提交，拷贝完 GPU 直接进编码，
             //    中间没有「提交 → 等栅栏 → 再提交」的 CPU 往返
             let cmd = self.cmd;
@@ -521,10 +409,6 @@ impl VulkanEncoder {
             self.dpb.ensure_layout(cmd)?;
 
             device.cmd_reset_query_pool(self.cmd, self.query_pool, 0, 1);
-
-            // 作用域起点：上传拷贝在 TRANSFER 阶段完成
-            #[cfg(test)]
-            self.write_timestamp(TS_SCOPE_START, vk::PipelineStageFlags2::TRANSFER);
 
             self.device
                 .video_queue_table()
@@ -552,27 +436,15 @@ impl VulkanEncoder {
             // 否则驱动拿到的是没有会话的编码查询
             device.cmd_begin_query(self.cmd, self.query_pool, 0, vk::QueryControlFlags::empty());
 
-            // 只夹住 `vkCmdEncodeVideoKHR` 本身：feedback 查询的 begin/end 落在两个
-            // 时间戳之外，省的把它们几微秒的录制开销算进编码时间
-            #[cfg(test)]
-            self.write_timestamp(TS_ENCODE_START, VIDEO_ENCODE_STAGE);
-
             self.device
                 .video_encode_queue_table()
                 .cmd_encode_video(self.cmd, encode_info);
-
-            #[cfg(test)]
-            self.write_timestamp(TS_ENCODE_END, VIDEO_ENCODE_STAGE);
 
             device.cmd_end_query(self.cmd, self.query_pool, 0);
 
             self.device
                 .video_queue_table()
                 .cmd_end_video_coding(self.cmd, &end_info);
-
-            // 作用域终点：与 Nsight 的「Video Coding」范围同一口径
-            #[cfg(test)]
-            self.write_timestamp(TS_SCOPE_END, VIDEO_ENCODE_STAGE);
 
             device
                 .end_command_buffer(self.cmd)
@@ -597,16 +469,10 @@ impl VulkanEncoder {
                 .signal_semaphore_infos(&signal_slice);
             // SAFETY: submit 及其引用的 cmds / wait_one 在调用期间均存活；
             // 同步通过时间线信号量保证，不传递 VkFence
-            #[cfg(test)]
-            let t_sub = std::time::Instant::now();
             device
                 .queue_submit2(self.device.video_queue(), &[submit], vk::Fence::null())
                 .map_err(|e| format!("编码提交失败: {e:?}"))?;
-            #[cfg(test)]
-            let submit_ns = t_sub.elapsed().as_nanos() as u64;
 
-            #[cfg(test)]
-            let t_wait = std::time::Instant::now();
             let sems = [self.timeline_sem];
             let vals = [signal_timeline];
             let wait_info = vk::SemaphoreWaitInfo::default()
@@ -621,14 +487,6 @@ impl VulkanEncoder {
                 return Err(SubmitFailure::InFlight(format!(
                     "等待编码完成超时（2s）: {e:?}；目标时间线={signal_timeline}，当前值={current_val}"
                 )));
-            }
-            #[cfg(test)]
-            let wait_fence_ns = t_wait.elapsed().as_nanos() as u64;
-
-            #[cfg(test)]
-            {
-                self.last_timings.submit_ns = submit_ns;
-                self.last_timings.wait_fence_ns = wait_fence_ns;
             }
         }
 

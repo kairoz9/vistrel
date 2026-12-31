@@ -15,8 +15,6 @@ use super::session_params::{
     apply_refresh_and_level, build_encoder_config, open_encoder, vbv_buffer_bits,
 };
 use super::{BitstreamHandle, EncoderHandle, InputSpec, RegisteredResource};
-#[cfg(test)]
-use crate::encode::encoder::BackendStageTimings;
 use crate::encode::hardware::nvenc::nvfn;
 use crate::encode::hardware::nvenc::session_params::build_pic_params;
 use crate::encode::{EncodeStage, StageCell, StreamingProfile, VideoCodec};
@@ -118,8 +116,6 @@ pub(crate) struct NvencSession {
     codec: VideoCodec,
     config: Box<NV_ENC_CONFIG>,
     init_params: NV_ENC_INITIALIZE_PARAMS,
-    #[cfg(test)]
-    benchmark_stages: BackendStageTimings,
 }
 
 // SAFETY: 成员均为可跨线程移动的值——函数表是加载后只读的 'static 引用（Send/Sync
@@ -128,14 +124,6 @@ pub(crate) struct NvencSession {
 // 的线程亲和约束不属于 Rust 内存安全不变量，由编码 actor 单线程所有权保证；
 // Send 只用于装配点到编码 actor 的一次性所有权移交
 unsafe impl Send for NvencSession {}
-
-#[cfg(test)]
-impl NvencSession {
-    /// 上一帧各阶段耗时（全程由本会话在编码路径上写入）
-    pub(super) fn benchmark_stages(&self) -> BackendStageTimings {
-        self.benchmark_stages
-    }
-}
 
 impl Drop for NvencSession {
     fn drop(&mut self) {
@@ -249,8 +237,6 @@ impl NvencSession {
             codec,
             config,
             init_params,
-            #[cfg(test)]
-            benchmark_stages: BackendStageTimings::default(),
         };
         session.bind_io_stream()?;
         Ok(session)
@@ -489,11 +475,6 @@ impl NvencSession {
         let mut map_params: NV_ENC_MAP_INPUT_RESOURCE = unsafe { std::mem::zeroed() };
         map_params.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
         map_params.registeredResource = registered.as_raw();
-
-        #[cfg(test)]
-        {
-            self.benchmark_stages = BackendStageTimings::default();
-        }
         unsafe {
             // SAFETY: registered 由调用方持有且尚未注销
             let res = map(self.encoder.as_raw(), &mut map_params);
@@ -521,8 +502,6 @@ impl NvencSession {
             &mut pic_params,
             Some(mapped_ptr),
             stage,
-            #[cfg(test)]
-            &mut self.benchmark_stages,
         );
         self.recycle_bitstream(handle);
         probe_slow_encode(encode_started);
@@ -605,7 +584,6 @@ pub(super) fn encode_and_lock(
     pic_params: &mut NV_ENC_PIC_PARAMS,
     mapped: Option<*mut c_void>,
     stage: &StageCell,
-    #[cfg(test)] stages: &mut BackendStageTimings,
 ) -> Result<(Vec<u8>, bool), String> {
     let encode_picture = nvfn!(driver, nvEncEncodePicture);
     let lock_bitstream = nvfn!(driver, nvEncLockBitstream);
@@ -621,8 +599,6 @@ pub(super) fn encode_and_lock(
     };
 
     // 1. 提交编码（失败路径直接返回，收尾交给 inflight 的 Drop）
-    #[cfg(test)]
-    let submit_start = std::time::Instant::now();
     stage.set(EncodeStage::EncodeSubmit);
     let res = unsafe {
         // SAFETY: pic_params 完全初始化且 outputBitstream 为刚取出的有效句柄；
@@ -635,10 +611,6 @@ pub(super) fn encode_and_lock(
             res,
             last_error(driver, encoder)
         ));
-    }
-    #[cfg(test)]
-    {
-        stages.submit_ns = submit_start.elapsed().as_nanos() as u64;
     }
 
     // 2. 锁定输出码流（阻塞至本帧完成）
@@ -659,18 +631,11 @@ pub(super) fn encode_and_lock(
     lock_params.version = NV_ENC_LOCK_BITSTREAM_VER;
     lock_params.outputBitstream = handle.as_raw();
 
-    #[cfg(test)]
-    let lock_start = std::time::Instant::now();
-
     stage.set(EncodeStage::LockBitstream);
     let res = unsafe {
         // SAFETY: outputBitstream 为刚提交过编码的有效码流缓冲
         lock_bitstream(inflight.encoder.as_raw(), &mut lock_params)
     };
-    #[cfg(test)]
-    {
-        stages.wait_ns = lock_start.elapsed().as_nanos() as u64;
-    }
 
     if res == NVENCSTATUS::NV_ENC_ERR_NEED_MORE_INPUT {
         return Err("nvEncLockBitstream returned NEED_MORE_INPUT in blocking mode".into());

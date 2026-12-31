@@ -39,8 +39,6 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use cudarc::driver::{CudaContext, CudaStream};
 
-#[cfg(test)]
-use crate::encode::encoder::BackendStageTimings;
 use crate::encode::encoder::{EncodeBackendKind, VideoEncodeBackend};
 use crate::encode::hardware::slots::{SlotTable, VramSlotDescriptor, ensure_batch_geometry};
 use crate::encode::pool::{HOST_SLOT_BYTES, HostBlock, POOL_DEPTH};
@@ -591,15 +589,6 @@ impl VideoEncodeBackend for NvencBackend {
             }
             std::thread::sleep(DRAIN_POLL_INTERVAL);
         }
-    }
-
-    #[cfg(test)]
-    fn benchmark_stages(&self) -> BackendStageTimings {
-        // 系统内存输入路径没有 H2D：input_copy_ns 固定为 0 是路径事实
-        self.session
-            .as_ref()
-            .map(|session| session.benchmark_stages())
-            .unwrap_or_default()
     }
 }
 

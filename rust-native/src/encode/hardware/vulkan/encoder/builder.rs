@@ -6,11 +6,7 @@
 
 use ash::vk::{self, TaggedStructure};
 
-#[cfg(test)]
-use super::FrameProfileTimings;
 use super::VulkanEncoder;
-#[cfg(test)]
-use super::submit::TS_COUNT;
 use crate::encode::hardware::vulkan::codec::CodecState;
 use crate::encode::hardware::vulkan::codec::ProfilePart;
 use crate::encode::hardware::vulkan::codec::VideoSessionParameters;
@@ -24,15 +20,13 @@ use crate::encode::hardware::vulkan::session::VideoSession;
 
 /// `VulkanEncoder` 构造期的资源守卫
 ///
-/// `query_pool` / `ts_pool` / `pool` / `cmd` / `timeline_sem` 是裸句柄，`new` 里
+/// `query_pool` / `pool` / `cmd` / `timeline_sem` 是裸句柄，`new` 里
 /// 任一步失败都要逆序归还。用 `Option` 表达「已创建」：`finish` 里 `take()` 之后
 /// 守卫不再持有任何东西，失败路径则靠 `Drop` 自动清理。会话、图像、暂存缓冲本身
 /// 已是 RAII 类型，不在守卫里。
 struct EncoderBuildGuard {
     device: VideoDevice,
     query_pool: Option<vk::QueryPool>,
-    #[cfg(test)]
-    ts_pool: Option<vk::QueryPool>,
     pool: Option<vk::CommandPool>,
     cmd: Option<vk::CommandBuffer>,
     timeline_sem: Option<vk::Semaphore>,
@@ -43,8 +37,6 @@ impl EncoderBuildGuard {
         Self {
             device: device.clone(),
             query_pool: None,
-            #[cfg(test)]
-            ts_pool: None,
             pool: None,
             cmd: None,
             timeline_sem: None,
@@ -54,9 +46,6 @@ impl EncoderBuildGuard {
     fn finish(mut self) -> EncoderParts {
         EncoderParts {
             query_pool: self.query_pool.take().expect("feedback 查询池已创建"),
-            // 时间戳池是可选能力：队列族不支持时它从未被创建
-            #[cfg(test)]
-            ts_pool: self.ts_pool.take(),
             pool: self.pool.take().expect("命令池已创建"),
             cmd: self.cmd.take().expect("命令缓冲已分配"),
             timeline_sem: self.timeline_sem.take().expect("时间线信号量已创建"),
@@ -80,10 +69,6 @@ impl Drop for EncoderBuildGuard {
                 if let Some(query_pool) = self.query_pool.take() {
                     device.destroy_query_pool(query_pool, None);
                 }
-                #[cfg(test)]
-                if let Some(ts_pool) = self.ts_pool.take() {
-                    device.destroy_query_pool(ts_pool, None);
-                }
             }
         }
     }
@@ -92,8 +77,6 @@ impl Drop for EncoderBuildGuard {
 /// 构造完成、可以交给 `VulkanEncoder` 的裸句柄集合
 struct EncoderParts {
     query_pool: vk::QueryPool,
-    #[cfg(test)]
-    ts_pool: Option<vk::QueryPool>,
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     timeline_sem: vk::Semaphore,
@@ -200,23 +183,6 @@ impl VulkanEncoder {
                 .map_err(|e| format!("feedback 查询池创建失败: {e:?}"))?,
         );
 
-        // GPU 时间戳探针：只在队列族声明了非零 `timestampValidBits` 时建池。
-        // 位数为 0 时 `vkCmdWriteTimestamp` 属于非法用法
-        // （VUID-vkCmdWriteTimestamp-timestampValidBits-00829），因此不建池、不测量，
-        // 编码路径照常跑；矩阵里该列于是显示为「—」
-        #[cfg(test)]
-        if device.timestamp_valid_bits() > 0 {
-            let ts_info = vk::QueryPoolCreateInfo::default()
-                .query_type(vk::QueryType::TIMESTAMP)
-                .query_count(TS_COUNT);
-            // SAFETY: ts_info 已完整初始化且无 pNext；池句柄交给构造期守卫，
-            // 后续任一步失败都会在 Drop 里销毁
-            res.ts_pool = Some(
-                unsafe { device.device().create_query_pool(&ts_info, None) }
-                    .map_err(|e| format!("时间戳查询池创建失败: {e:?}"))?,
-            );
-        }
-
         // 命令池挂在视频编码队列族上
         let cmd_pool_info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
@@ -269,15 +235,11 @@ impl VulkanEncoder {
             intra_refresh_cycle: config.intra_refresh_cycle(),
             intra_refresh_index: 0,
             query_pool: res.query_pool,
-            #[cfg(test)]
-            ts_pool: res.ts_pool,
             pool: res.pool,
             cmd: res.cmd,
             timeline_sem: res.timeline_sem,
             timeline_value: 0,
             poisoned: false,
-            #[cfg(test)]
-            last_timings: FrameProfileTimings::default(),
         })
     }
 }
@@ -292,10 +254,6 @@ impl Drop for VulkanEncoder {
                 device.destroy_semaphore(self.timeline_sem, None);
                 device.destroy_command_pool(self.pool, None);
                 device.destroy_query_pool(self.query_pool, None);
-                #[cfg(test)]
-                if let Some(ts_pool) = self.ts_pool.take() {
-                    device.destroy_query_pool(ts_pool, None);
-                }
             }
         }
         // 码流缓冲（含持久映射与显存）由 `HostBuffer` 自己的 Drop 归还；

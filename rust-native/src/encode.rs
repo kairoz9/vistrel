@@ -4,8 +4,6 @@ pub(crate) mod control;
 pub(crate) mod encoder;
 pub mod frame;
 pub mod hardware;
-#[cfg(test)]
-mod perf;
 pub mod pipeline;
 pub(crate) mod pool;
 pub(crate) mod progress;

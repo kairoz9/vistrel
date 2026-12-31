@@ -45,11 +45,6 @@ pub struct QueueFamilyInfo {
     pub flags: vk::QueueFlags,
     /// 该族声明支持的视频编解码操作；非视频族为空
     pub video_codec_operations: vk::VideoCodecOperationFlagsKHR,
-    /// 该族时间戳的有效位数（`timestampValidBits`）；0 表示该族不能写时间戳
-    ///
-    /// 只在测试构建里采集：GPU 时间戳探针是性能剖析设施，生产路径不发查询。
-    #[cfg(test)]
-    pub timestamp_valid_bits: u32,
 }
 
 impl QueueFamilyInfo {
@@ -453,19 +448,6 @@ impl VulkanInstance {
             .map(|f| f.index)
     }
 
-    /// 指定队列族的时间戳有效位数；未知族按 0（不支持）返回
-    ///
-    /// 只服务测试构建的 GPU 时间戳探针：`vkCmdWriteTimestamp` 要求命令池所属队列族的
-    /// `timestampValidBits` 非零（VUID-vkCmdWriteTimestamp-timestampValidBits-00829）。
-    #[cfg(test)]
-    pub fn queue_family_timestamp_valid_bits(&self, index: u32) -> u32 {
-        self.inner
-            .queue_families
-            .iter()
-            .find(|f| f.index == index)
-            .map_or(0, |f| f.timestamp_valid_bits)
-    }
-
     /// 通用计算队列族：优先选同时带 GRAPHICS 的族（避免落到视频专用族上）
     pub fn compute_family(&self) -> Option<u32> {
         self.inner
@@ -568,11 +550,6 @@ unsafe fn snapshot_queue_families(
         .iter()
         .map(|p| p.queue_family_properties.queue_flags)
         .collect();
-    #[cfg(test)]
-    let timestamp_valid_bits: Vec<u32> = props
-        .iter()
-        .map(|p| p.queue_family_properties.timestamp_valid_bits)
-        .collect();
     drop(props);
 
     flags
@@ -582,8 +559,6 @@ unsafe fn snapshot_queue_families(
             index: index as u32,
             flags,
             video_codec_operations: video_props[index].video_codec_operations,
-            #[cfg(test)]
-            timestamp_valid_bits: timestamp_valid_bits[index],
         })
         .collect()
 }

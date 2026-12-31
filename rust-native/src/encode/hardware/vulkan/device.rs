@@ -83,14 +83,6 @@ struct DeviceInner {
     enabled_extensions: Vec<&'static str>,
     /// 等待超时后存在在途命令缓冲：整套对象图隔离至进程退出，禁止等待、销毁与复用
     poisoned: AtomicBool,
-    /// 视频编码队列族的时间戳有效位数；0 表示该族不能写时间戳
-    ///
-    /// 只在测试构建里采集：GPU 时间戳探针是性能剖析设施，生产路径不发查询。
-    #[cfg(test)]
-    timestamp_valid_bits: u32,
-    /// 时间戳每 tick 的纳秒数（`VkPhysicalDeviceLimits::timestampPeriod`）
-    #[cfg(test)]
-    timestamp_period_ns: f32,
     /// 测试并发闸：`DeviceInner::drop` 先销毁 `VkDevice`，字段析构时才归还闸位
     #[cfg(test)]
     #[allow(dead_code)]
@@ -293,14 +285,6 @@ impl VideoDevice {
         // 这里只做转存；查询与启用必须使用同一份数据，否则会「查到支持但没开启」
         let intra_refresh = intra_refresh_supported;
 
-        // GPU 时间戳探针的两项准入：队列族的 validBits 决定能不能写时间戳，
-        // `timestampPeriod` 决定 tick 怎么折算成纳秒。两者在建设备前就能读到，
-        // 存下来避免逐帧再查
-        #[cfg(test)]
-        let timestamp_valid_bits = instance.queue_family_timestamp_valid_bits(video_family);
-        #[cfg(test)]
-        let timestamp_period_ns = instance.properties().limits.timestamp_period;
-
         // CSC 输出平面的 storage image 格式能力。逐格式查，不假设「有 R8 就有 R8G8」
         let storage_formats = StorageFormatSupport {
             // SAFETY: 纯查询，pd 来自同一 instance 且此刻有效
@@ -360,10 +344,6 @@ impl VideoDevice {
                 push_descriptor,
                 enabled_extensions: extensions,
                 poisoned: AtomicBool::new(false),
-                #[cfg(test)]
-                timestamp_valid_bits,
-                #[cfg(test)]
-                timestamp_period_ns,
                 #[cfg(test)]
                 gpu_slot,
             }),
@@ -572,18 +552,6 @@ impl VideoDevice {
 
     pub fn compute_queue_family(&self) -> u32 {
         self.inner.compute_queue_family
-    }
-
-    /// 视频编码队列族的时间戳有效位数；0 表示该族不允许写时间戳
-    #[cfg(test)]
-    pub fn timestamp_valid_bits(&self) -> u32 {
-        self.inner.timestamp_valid_bits
-    }
-
-    /// 时间戳每 tick 的纳秒数
-    #[cfg(test)]
-    pub fn timestamp_period_ns(&self) -> f32 {
-        self.inner.timestamp_period_ns
     }
 
     #[cfg(test)]

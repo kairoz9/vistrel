@@ -15,13 +15,8 @@ mod encoder;
 mod image;
 mod session;
 mod sync;
-/// 显存槽位导出侧替身：只有 `encode::perf` 的性能矩阵消费它，生产构建里不存在
-#[cfg(test)]
-pub(crate) mod vram_export;
 mod vram_slot;
 
-#[cfg(test)]
-use crate::encode::encoder::BackendStageTimings;
 use crate::encode::encoder::{EncodeBackendKind, VideoEncodeBackend};
 use crate::encode::hardware::slots::{SlotTable, VramSlotDescriptor, ensure_batch_geometry};
 use crate::encode::pool::{HOST_SLOT_BYTES, HostBlock, POOL_DEPTH};
@@ -443,20 +438,6 @@ impl VideoEncodeBackend for VulkanVideoBackend {
                 }
                 result
             }
-        }
-    }
-
-    #[cfg(test)]
-    fn benchmark_stages(&self) -> BackendStageTimings {
-        let timings = self.encoder.last_timings();
-        BackendStageTimings {
-            input_copy_ns: timings.stage_ns,
-            submit_ns: timings.submit_ns,
-            wait_ns: timings.wait_fence_ns,
-            gpu_scope_ns: timings.gpu_scope_ns,
-            gpu_encode_ns: timings.gpu_encode_ns,
-            gpu_frame_ns: timings.gpu_frame_ns,
-            ..BackendStageTimings::default()
         }
     }
 }
