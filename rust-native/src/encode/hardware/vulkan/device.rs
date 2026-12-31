@@ -91,7 +91,7 @@ struct DeviceInner {
 
 impl Drop for DeviceInner {
     fn drop(&mut self) {
-        if self.poisoned.load(std::sync::atomic::Ordering::Acquire) {
+        if self.poisoned.load(Ordering::Acquire) {
             // 保留一份实例引用，使实例亦随设备图一并隔离，不触发 vkDestroyInstance
             std::mem::forget(self.instance.clone());
             return;

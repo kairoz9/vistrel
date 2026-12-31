@@ -337,6 +337,20 @@ impl Drop for SlotImportGuard {
     }
 }
 
+/// 导入成功后释放原始系统句柄：Unix fd 由驱动接管，Windows HANDLE 仍由本侧关闭
+fn release_imported_handle(handle: &mut Option<i64>) {
+    let Some(h) = handle.take() else {
+        return;
+    };
+    #[cfg(windows)]
+    unsafe {
+        // SAFETY: Win32 HANDLE 不随导入转移所有权，此刻仍归本守卫且尚未关闭
+        close_raw_handle(h);
+    }
+    #[cfg(not(windows))]
+    let _ = h;
+}
+
 /// 把一枚显存槽位描述符整体导入 CUDA 侧：校验 → 接管句柄 → 导入外部显存 →
 /// 映射 RGBA8 数组（取 level 0）→ 导入时间线信号量
 ///
@@ -404,17 +418,9 @@ pub(crate) fn import_cuda_slot(slot: &mut VramSlotDescriptor) -> Result<VramSlot
     }
     guard.ext_mem = NonNull::new(ext_mem);
 
-    // Unix: cuImportExternalMemory 成功即接管 OPAQUE_FD 所有权（CUDA §6.18），
-    // 之后 close 是 UB；Windows: HANDLE 不转移，仍由本侧关闭
-    #[cfg(windows)]
-    if let Some(h) = guard.mem_handle.take() {
-        unsafe {
-            // SAFETY: Win32 HANDLE 不随导入转移所有权，此刻仍归本守卫且尚未关闭
-            close_raw_handle(h);
-        }
-    }
-    #[cfg(unix)]
-    let _ = guard.mem_handle.take();
+    // Unix: 导入成功即接管 fd 所有权（CUDA §6.18），之后 close 是 UB；
+    // Windows: HANDLE 不转移，仍由本侧关闭
+    release_imported_handle(&mut guard.mem_handle);
 
     // 2. 映射为 CUDA 2D 纹理数组 (CUmipmappedArray -> CUarray)
     //
@@ -501,15 +507,7 @@ pub(crate) fn import_cuda_slot(slot: &mut VramSlotDescriptor) -> Result<VramSlot
 
     // Unix: TIMELINE_SEMAPHORE_FD 导入成功即由驱动接管（CUDA §6.18）；
     // Windows: Win32 HANDLE 仍由本侧关闭
-    #[cfg(windows)]
-    if let Some(h) = guard.sem_handle.take() {
-        unsafe {
-            // SAFETY: Win32 HANDLE 不随导入转移所有权，此刻仍归本守卫且尚未关闭
-            close_raw_handle(h);
-        }
-    }
-    #[cfg(unix)]
-    let _ = guard.sem_handle.take();
+    release_imported_handle(&mut guard.sem_handle);
 
     guard.finish(cu_array, width, height)
 }

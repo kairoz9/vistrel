@@ -12,14 +12,12 @@ use ash::vk::{self, TaggedStructure};
 /// 的那一位，避免顺手启用一堆没验证过的特性。
 pub(in crate::encode::hardware::vulkan) struct Features {
     features: vk::PhysicalDeviceVideoEncodeAV1FeaturesKHR<'static>,
-    supported: bool,
 }
 
 impl Features {
     pub(in crate::encode::hardware::vulkan) fn new() -> Self {
         Self {
             features: vk::PhysicalDeviceVideoEncodeAV1FeaturesKHR::default(),
-            supported: false,
         }
     }
 
@@ -33,26 +31,23 @@ impl Features {
 
     /// 查询后的收敛与准入：缺 feature 位即 fail-closed，阻断 AV1 会话/图像/查询池创建
     pub(in crate::encode::hardware::vulkan) fn finish(&mut self) -> Result<(), String> {
-        self.supported = self.features.video_encode_av1 == vk::TRUE;
-        if !self.supported {
+        if self.features.video_encode_av1 != vk::TRUE {
             return Err(
                 "设备未声明 videoEncodeAV1 feature 位，不能创建 AV1 会话/图像/查询池".to_string(),
             );
         }
-        self.features = vk::PhysicalDeviceVideoEncodeAV1FeaturesKHR::default();
-        self.features.video_encode_av1 = vk::TRUE;
+        self.features = vk::PhysicalDeviceVideoEncodeAV1FeaturesKHR {
+            video_encode_av1: vk::TRUE,
+            ..Default::default()
+        };
         Ok(())
     }
 
-    /// 把已确认支持的 feature 位挂进设备创建链；不支持时原样返回
+    /// 把已确认支持的 feature 位挂进设备创建链
     pub(in crate::encode::hardware::vulkan) fn push_enable<'a>(
         &'a mut self,
         info: vk::DeviceCreateInfo<'a>,
     ) -> vk::DeviceCreateInfo<'a> {
-        if self.supported {
-            info.push(&mut self.features)
-        } else {
-            info
-        }
+        info.push(&mut self.features)
     }
 }

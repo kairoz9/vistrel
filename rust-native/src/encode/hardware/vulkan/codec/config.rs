@@ -128,10 +128,7 @@ impl SessionConfig {
                 }
             }
             IntraRefreshPolicy::Fixed(cycle) => {
-                if available_mode.is_none()
-                    || !caps.supports_intra_refresh()
-                    || !device_supports_intra_refresh
-                {
+                if !caps.supports_intra_refresh() || !device_supports_intra_refresh {
                     return Err(
                         "驱动未提供 intra-refresh（能力查询或设备 feature 位不成立），不能启用"
                             .to_string(),

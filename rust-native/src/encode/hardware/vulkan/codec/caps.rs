@@ -334,12 +334,12 @@ fn validate_picture_format(
     codec: VideoCodec,
 ) -> Result<(), String> {
     const PICTURE_FORMAT: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
+    let mut profile_part = super::ProfilePart::new(codec);
+    let profile = profile_part.attach(super::base_profile(codec));
     for (usage, label) in [
         (vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR, "编码输入"),
         (vk::ImageUsageFlags::VIDEO_ENCODE_DPB_KHR, "DPB"),
     ] {
-        let mut profile_part = super::ProfilePart::new(codec);
-        let profile = profile_part.attach(super::base_profile(codec));
         let mut profile_list =
             vk::VideoProfileListInfoKHR::default().profiles(std::slice::from_ref(&profile));
         let format_info = vk::PhysicalDeviceVideoFormatInfoKHR::default()

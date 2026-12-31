@@ -36,6 +36,11 @@ public final class VramExportScope implements AutoCloseable {
      * 创建路径，也不会波及别的纹理分配。
      */
     private static final String LABEL_PREFIX = "Vistrel Vulkan Dedicated Frame ";
+    /**
+     * 槽位纹理格式与用途：导出校验与实际创建共用，避免两处漂移
+     */
+    static final int SLOT_FORMAT = VK10.VK_FORMAT_R8G8B8A8_UNORM;
+    static final int SLOT_USAGE = VK10.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK10.VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     private static final ThreadLocal<VramExportScope> CURRENT = new ThreadLocal<>();
     private final long exportPool;
     private final VramExportScope previous;
@@ -150,10 +155,10 @@ public final class VramExportScope implements AutoCloseable {
             VkPhysicalDeviceImageFormatInfo2 formatInfo = VkPhysicalDeviceImageFormatInfo2
                 .calloc(stack)
                 .sType$Default()
-                .format(VK10.VK_FORMAT_R8G8B8A8_UNORM)
+                .format(SLOT_FORMAT)
                 .type(VK10.VK_IMAGE_TYPE_2D)
                 .tiling(VK10.VK_IMAGE_TILING_OPTIMAL)
-                .usage(VK10.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK10.VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+                .usage(SLOT_USAGE)
                 .pNext(extInfo.address());
             VkExternalImageFormatProperties extProps = VkExternalImageFormatProperties.calloc(stack).sType$Default();
             VkImageFormatProperties2 formatProps =
@@ -191,9 +196,9 @@ public final class VramExportScope implements AutoCloseable {
             throw new IllegalStateException("Failed to enumerate Vulkan physical devices: vkResult=" + res);
         }
         String deviceName = vulkanDevice.getDeviceInfo().name();
+        VkPhysicalDeviceProperties props = VkPhysicalDeviceProperties.calloc(stack);
         for (int i = 0; i < devices.remaining(); i++) {
             VkPhysicalDevice candidate = new VkPhysicalDevice(devices.get(i), vkInstance);
-            VkPhysicalDeviceProperties props = VkPhysicalDeviceProperties.calloc(stack);
             VK10.vkGetPhysicalDeviceProperties(candidate, props);
             if (deviceName.equals(props.deviceNameString())) {
                 return candidate;

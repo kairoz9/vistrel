@@ -162,15 +162,8 @@ impl SlotImportGuard {
 impl Drop for SlotImportGuard {
     fn drop(&mut self) {
         // 系统句柄不归 Vulkan 设备所有，无论毒化与否都必须归还
-        unsafe {
-            // SAFETY: 以下系统句柄仅在驱动尚未接管时关闭，避免 double-close
-            if let Some(h) = self.sem_handle.take() {
-                close_raw_handle(h);
-            }
-            if let Some(h) = self.mem_handle.take() {
-                close_raw_handle(h);
-            }
-        }
+        self.close_sem_handle();
+        self.close_mem_handle();
         if let Some(device) = self.device.live_device() {
             unsafe {
                 // SAFETY: 以下句柄均由导入流程创建且尚未销毁，此处各处理一次

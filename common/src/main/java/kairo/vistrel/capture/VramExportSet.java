@@ -85,7 +85,6 @@ public final class VramExportSet {
      */
     private final long[] exportedMemHandles = new long[SLOT_COUNT];
     private final long[] exportedSemHandles = new long[SLOT_COUNT];
-    private boolean handlesReleased = false;
     private long exportPool = 0L;
     private int memoryTypeIndex = -1;
     private VkExportMemoryAllocateInfoKHR exportAllocInfo = null;
@@ -120,13 +119,13 @@ public final class VramExportSet {
                     .calloc(stack)
                     .sType$Default()
                     .imageType(VK10.VK_IMAGE_TYPE_2D)
-                    .format(VK10.VK_FORMAT_R8G8B8A8_UNORM)
+                    .format(VramExportScope.SLOT_FORMAT)
                     .extent(e -> e.set(width, height, 1))
                     .mipLevels(1)
                     .arrayLayers(1)
                     .samples(VK10.VK_SAMPLE_COUNT_1_BIT)
                     .tiling(VK10.VK_IMAGE_TILING_OPTIMAL)
-                    .usage(VK10.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK10.VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+                    .usage(VramExportScope.SLOT_USAGE);
 
                 VkExternalMemoryImageCreateInfo extImageInfo = VkExternalMemoryImageCreateInfo
                     .calloc(stack)
@@ -219,7 +218,6 @@ public final class VramExportSet {
                                 );
                             }
                             memHandle = pHandle.get(0);
-                            exportedMemHandles[i] = memHandle;
                         } else {
                             IntBuffer pFd = stack.callocInt(1);
                             VkMemoryGetFdInfoKHR getFdInfo = VkMemoryGetFdInfoKHR
@@ -235,8 +233,8 @@ public final class VramExportSet {
                                 );
                             }
                             memHandle = pFd.get(0);
-                            exportedMemHandles[i] = memHandle;
                         }
+                        exportedMemHandles[i] = memHandle;
                     }
 
                     long vkSemaphore = 0L;
@@ -287,7 +285,6 @@ public final class VramExportSet {
                                 );
                             }
                             semHandle = pSemHandle.get(0);
-                            exportedSemHandles[i] = semHandle;
                         } else {
                             int[] pSemFd = new int[1];
                             VkSemaphoreGetFdInfoKHR getSemFdInfo = VkSemaphoreGetFdInfoKHR
@@ -303,8 +300,8 @@ public final class VramExportSet {
                                 );
                             }
                             semHandle = pSemFd[0];
-                            exportedSemHandles[i] = semHandle;
                         }
+                        exportedSemHandles[i] = semHandle;
                     }
 
                     built.add(
@@ -371,8 +368,7 @@ public final class VramExportSet {
      */
     private void closeResources() {
         // 未提交给 Native 的句柄仍归本类；已提交的由 Native 描述符收尾，禁止双重关闭
-        if (!submitted && !handlesReleased) {
-            handlesReleased = true;
+        if (!submitted) {
             ExportedHandleCloser.closeAll(exportedMemHandles, exportedSemHandles);
         }
         for (int i = 0; i < SLOT_COUNT; i++) {

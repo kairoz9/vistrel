@@ -54,7 +54,6 @@ pub(in crate::encode::hardware::vulkan) fn picture_resource(
 /// 其余帧按周期推进（见 `finish_frame`）。周期必须与建会话时选定的一致。
 pub(in crate::encode::hardware::vulkan) struct IntraRefresh {
     info: Option<vk::VideoEncodeIntraRefreshInfoKHR<'static>>,
-    flags: vk::VideoEncodeFlagsKHR,
 }
 
 impl IntraRefresh {
@@ -72,16 +71,15 @@ impl IntraRefresh {
                     .intra_refresh_index(index)
             })
         };
-        let flags = if info.is_some() {
-            vk::VideoEncodeFlagsKHR::INTRA_REFRESH
-        } else {
-            vk::VideoEncodeFlagsKHR::empty()
-        };
-        Self { info, flags }
+        Self { info }
     }
 
     pub(in crate::encode::hardware::vulkan) fn flags(&self) -> vk::VideoEncodeFlagsKHR {
-        self.flags
+        if self.info.is_some() {
+            vk::VideoEncodeFlagsKHR::INTRA_REFRESH
+        } else {
+            vk::VideoEncodeFlagsKHR::empty()
+        }
     }
 
     pub(in crate::encode::hardware::vulkan) fn info_mut(

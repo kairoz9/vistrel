@@ -76,7 +76,7 @@ public final class NativeEncoderChannel implements EncoderChannel, InputEventSou
     }
 
     /**
-     * 把类型化槽位描述编码成 JNI 的 7 元组扁平数组。
+     * 把类型化槽位描述编码成 JNI 的 8 元组扁平数组。
      *
      * <p>包私有供测试直接钉住字段序，不依赖 JNI。
      *
@@ -101,7 +101,7 @@ public final class NativeEncoderChannel implements EncoderChannel, InputEventSou
     }
 
     /**
-     * 关闭尚未交给 {@link #importVramSlots} 的原始系统句柄，由 Java 侧按平台直接关闭
+     * 关闭尚未交给 {@link #bindVram} 的原始系统句柄，由 Java 侧按平台直接关闭
      */
     private static void closeExportedHandles(List<VramSlotDescriptor> slots) {
         for (VramSlotDescriptor slot : slots) {

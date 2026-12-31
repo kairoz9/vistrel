@@ -20,25 +20,21 @@ public final class ExportedHandleCloser {
      * 保活符号查找所用的 Arena，使动态库在本类生命周期内保持加载
      */
     private static final Arena LIBRARY_ARENA = Arena.ofAuto();
-    private static final MethodHandle CLOSE_FD;
-    private static final MethodHandle CLOSE_HANDLE;
+    private static final MethodHandle CLOSE = initClose();
 
-    static {
+    private static MethodHandle initClose() {
         Linker linker = Linker.nativeLinker();
         if (Constants.IS_WINDOWS) {
             SymbolLookup kernel32 = SymbolLookup.libraryLookup("kernel32.dll", LIBRARY_ARENA);
-            CLOSE_HANDLE = linker.downcallHandle(
+            return linker.downcallHandle(
                     kernel32.find("CloseHandle").orElseThrow(),
                     FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG)
             );
-            CLOSE_FD = null;
-        } else {
-            CLOSE_HANDLE = null;
-            CLOSE_FD = linker.downcallHandle(
-                    linker.defaultLookup().find("close").orElseThrow(),
-                    FunctionDescriptor.ofVoid(ValueLayout.JAVA_INT)
-            );
         }
+        return linker.downcallHandle(
+                linker.defaultLookup().find("close").orElseThrow(),
+                FunctionDescriptor.ofVoid(ValueLayout.JAVA_INT)
+        );
     }
 
     private ExportedHandleCloser() {
@@ -55,9 +51,9 @@ public final class ExportedHandleCloser {
         }
         try {
             if (Constants.IS_WINDOWS) {
-                CLOSE_HANDLE.invokeExact(handle);
+                CLOSE.invokeExact(handle);
             } else {
-                CLOSE_FD.invokeExact((int) handle);
+                CLOSE.invokeExact((int) handle);
             }
         } catch (Throwable ignored) {
             // 关闭失败不影响导出集其余资源的释放

@@ -250,10 +250,12 @@ impl NvencSession {
     /// SIGSEGV，FFmpeg 同样传 `&ctx->cu_stream`），且驱动在调用期间拷走句柄值，
     /// 因此把 `io_stream` 存为会话的稳定字段并传其地址
     fn bind_io_stream(&self) -> Result<(), String> {
-        let slot = &raw const self.io_stream as *const CUstream as *mut c_void;
+        let slot = std::ptr::from_ref(&self.io_stream)
+            .cast_mut()
+            .cast::<c_void>();
         let set_streams = nvfn!(self.driver, nvEncSetIOCudaStreams);
+        // SAFETY: encoder 由 self 持有且存活；slot 指向会话字段，在会话存续期间有效
         unsafe {
-            // SAFETY: encoder 由 self 持有且存活；slot 指向会话字段，在会话存续期间有效
             let res = set_streams(self.encoder.as_raw(), slot, slot);
             if res != NVENCSTATUS::NV_ENC_SUCCESS {
                 return Err(format!("nvEncSetIOCudaStreams failed: {res:?}"));
@@ -272,17 +274,14 @@ impl NvencSession {
             return;
         };
 
-        // SAFETY: C 侧按全零位初始化，仅写入两个标量字段；不以 Rust 类型 assume_init
-        // 读取包含 1 起始枚举（pictureStruct）的全零内存
+        // C 侧要求全零位初始化；结构含 1 起始枚举，不能以零值 assume_init
         let mut pic_params = std::mem::MaybeUninit::<NV_ENC_PIC_PARAMS>::zeroed();
+        // SAFETY: encoder 由 self 独占持有且存活；pic_params 为全零 + version/EOS 的合法
+        // C 结构（SDK §5.1），调用期间字段指针有效
         unsafe {
-            // SAFETY: 两个指针均指向本 MaybeUninit 分配的字段，调用期间有效
             let ptr = pic_params.as_mut_ptr();
             (*ptr).version = NV_ENC_PIC_PARAMS_VER;
             (*ptr).encodePicFlags = NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_EOS as u32;
-
-            // SAFETY: encoder 由 self 独占持有且存活；pic_params 为全零 + version/EOS
-            // 的合法 C 结构，符合 SDK §5.1 的 EOS 契约
             let res = encode_picture(self.encoder.as_raw(), ptr);
             if res != NVENCSTATUS::NV_ENC_SUCCESS {
                 log::error!(
