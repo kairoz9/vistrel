@@ -13,7 +13,7 @@ use super::hardware::nvenc::NvencBackend;
 use super::hardware::vulkan::VulkanVideoBackend;
 use super::software::SoftwareBackend;
 use crate::encode::hardware::slots::VramSlotDescriptor;
-use crate::encode::pool::{HostBlock, heap_blocks_for};
+use crate::encode::pool::{FramePool, HostBlock, heap_blocks_for};
 use crate::encode::{FramePayload, StageCell, StreamingProfile, VideoCodec};
 
 /// 编码后端身份
@@ -114,10 +114,13 @@ pub(crate) trait VideoEncodeBackend {
 
 /// 统一编码器门面：一切后端（NVENC / Vulkan Video / OpenH264）之上的唯一策略层
 ///
-/// 持有帧计数、强制 IDR 意图及其失败回滚（编码失败即意图未兑现，还原待重试）与
-/// 档位缓存；后端差异由各实现诚实作答，策略不下沉。实现体被编码线程独占，终生不跨线程
+/// 持有帧计数、强制 IDR 意图及其失败回滚（编码失败即意图未兑现，还原待重试）、
+/// 档位缓存与帧池；后端差异由各实现诚实作答，策略不下沉。实现体被编码线程
+/// 独占，终生不跨线程——帧池的装批、收陈旧块与清池也只从这组方法进入，
+/// 因而块的新建/换批/释放全部落在编码线程
 pub(crate) struct VideoEncoder {
     backend: Box<dyn VideoEncodeBackend>,
+    pool: Arc<FramePool>,
     frame_counter: u64,
     force_keyframe: bool,
     profile: StreamingProfile,
@@ -128,26 +131,27 @@ pub(crate) struct VideoEncoder {
 impl VideoEncoder {
     /// 软编入口：OpenH264 + 堆帧块，无硬件依赖、随时就绪（系统默认底座）
     ///
-    /// 连同新分配的堆块一并返回，调用方负责装进帧池；软编不进硬件能力快照，
-    /// 构造不产生全局发布副作用
+    /// 新分配的堆块随构造装进 `pool`；软编不进硬件能力快照，构造不产生全局发布副作用
     pub(crate) fn new_software(
         profile: StreamingProfile,
         codec: VideoCodec,
-    ) -> Result<(Self, Vec<HostBlock>), String> {
-        Self::new_backend(profile, codec, EncodeBackendKind::Software, None)
+        pool: Arc<FramePool>,
+    ) -> Result<Self, String> {
+        Self::new_backend(profile, codec, EncodeBackendKind::Software, None, pool)
     }
 
     /// 按显式后端类型构建
     ///
     /// 生产路径经 [`Self::new_software`] 与 Actor 的硬编工厂进入；后端生命周期用例
     /// 借此直接指定目标后端（请求即所得）。硬编种类必须携带阶段出口，缺它直接报错——
-    /// 停滞时需要知道后端卡在哪一步。
+    /// 停滞时需要知道后端卡在哪一步。新批帧块随构造装进 `pool`。
     pub(crate) fn new_backend(
         profile: StreamingProfile,
         codec: VideoCodec,
         kind: EncodeBackendKind,
         stage: Option<Arc<StageCell>>,
-    ) -> Result<(Self, Vec<HostBlock>), String> {
+        pool: Arc<FramePool>,
+    ) -> Result<Self, String> {
         // 硬件后端在自己的设备/上下文上分配帧块并随构造一并交回（失败即整体构造失败）；
         // 软编吃堆块，走的是同一个池——帧只有一条路，按块家族区分而已
         let (backend, blocks): (Box<dyn VideoEncodeBackend>, Vec<HostBlock>) = match kind {
@@ -167,17 +171,16 @@ impl VideoEncoder {
             ),
         };
 
-        Ok((
-            Self {
-                backend,
-                frame_counter: 0,
-                // 初值 true：新编码器首帧必须是 IDR
-                force_keyframe: true,
-                profile,
-                codec,
-            },
-            blocks,
-        ))
+        pool.attach(blocks);
+        Ok(Self {
+            backend,
+            pool,
+            frame_counter: 0,
+            // 初值 true：新编码器首帧必须是 IDR
+            force_keyframe: true,
+            profile,
+            codec,
+        })
     }
 
     /// 测试用：绕过探测与全局后端发布，直接用给定后端装配门面
@@ -186,9 +189,13 @@ impl VideoEncoder {
         profile: StreamingProfile,
         codec: VideoCodec,
         backend: Box<dyn VideoEncodeBackend>,
+        pool: Arc<FramePool>,
+        blocks: Vec<HostBlock>,
     ) -> Self {
+        pool.attach(blocks);
         Self {
             backend,
+            pool,
             frame_counter: 0,
             force_keyframe: true,
             profile,
@@ -205,6 +212,7 @@ impl VideoEncoder {
         payload: &FramePayload,
         force_keyframe: bool,
     ) -> Result<(Bytes, bool), String> {
+        self.pool.drain_stale();
         self.frame_counter += 1;
         let pending_forced = std::mem::take(&mut self.force_keyframe);
         let is_keyframe = force_keyframe || pending_forced || self.frame_counter == 1;
@@ -241,14 +249,15 @@ impl VideoEncoder {
 
     /// 动态档位/codec 重配
     ///
-    /// 返回空批＝批次未变；非空则调用方必须把新批装进帧池（旧批已失效）。
+    /// 后端换批时新批帧块在本调用内装进帧池；旧批就地释放，在途旧帧归还后
+    /// 随 [`Self::reclaim_frames`] 回收。
     pub(crate) fn reconfigure(
         &mut self,
         new_profile: StreamingProfile,
         new_codec: VideoCodec,
-    ) -> Result<Vec<HostBlock>, String> {
+    ) -> Result<(), String> {
         if self.profile == new_profile && self.codec == new_codec {
-            return Ok(Vec::new());
+            return Ok(());
         }
         log::info!(
             "Streaming profile changed from {:?} ({:?}) to {:?} ({:?}), reconfiguring encoder session",
@@ -258,11 +267,23 @@ impl VideoEncoder {
             new_codec
         );
         let blocks = self.backend.reconfigure(new_profile, new_codec)?;
+        self.pool.attach(blocks);
         self.profile = new_profile;
         self.codec = new_codec;
         // 几何或 codec 变了，旧 GOP 的参考帧不再可靠：下一帧必须是 IDR
         self.force_keyframe = true;
-        Ok(blocks)
+        Ok(())
+    }
+
+    /// 取走迟到归还的陈旧帧块并在编码线程释放（空闲期主循环每轮调用）
+    pub(crate) fn reclaim_frames(&self) {
+        self.pool.drain_stale();
+    }
+
+    /// 关闭后端会话并清空帧池：停机/换后端前在编码线程调用
+    pub(crate) fn shutdown(&mut self) {
+        self.backend.shutdown_session();
+        self.pool.clear();
     }
 
     /// 查询当前后端是否为硬件编码
@@ -273,11 +294,6 @@ impl VideoEncoder {
     /// 后端当前是否仍可编码；重建失败后为 `false`
     pub(crate) fn is_usable(&self) -> bool {
         self.backend.is_usable()
-    }
-
-    /// 提前关闭后端会话但保留设备块本体（退役前释放并发会话配额）
-    pub(crate) fn shutdown_session(&mut self) {
-        self.backend.shutdown_session();
     }
 
     /// 排空当前编码后端的所有在途任务并等待硬件闲置
@@ -326,13 +342,7 @@ mod tests {
 
     use super::*;
     use crate::encode::VideoCodec;
-    use crate::encode::pool::test_support::pool_with;
-    use crate::encode::pool::{FramePool, heap_blocks_for};
-
-    /// 测试用堆块批：按档位尺寸分配
-    fn test_blocks(profile: &StreamingProfile) -> Vec<HostBlock> {
-        heap_blocks_for(profile, (1, 1))
-    }
+    use crate::encode::pool::FramePool;
 
     /// 取一块并写满 `color`，交给编码器
     fn host_frame(pool: &Arc<FramePool>, bytes: usize, color: u8) -> FramePayload {
@@ -372,9 +382,9 @@ mod tests {
         crate::encode::software::init_api_for_tests();
         let (w, h) = (1280usize, 720usize);
         let profile = StreamingProfile::new(w, h, 60, 4_000_000);
-        let pool = pool_with(test_blocks(&profile));
-        let (mut encoder, _blocks) =
-            VideoEncoder::new_software(profile, VideoCodec::H264).expect("软编初始化应当成功");
+        let pool = FramePool::new();
+        let mut encoder = VideoEncoder::new_software(profile, VideoCodec::H264, Arc::clone(&pool))
+            .expect("软编初始化应当成功");
         let payload = host_frame(&pool, w * h * 3 / 2, 128);
 
         let (nalu, is_keyframe) = encoder
@@ -389,24 +399,25 @@ mod tests {
     fn test_unified_encoder_reconfigure() {
         crate::encode::software::init_api_for_tests();
         let profile = StreamingProfile::new(1280, 720, 60, 4_000_000);
-        let pool = pool_with(test_blocks(&profile));
-        let (mut encoder, _blocks) =
-            VideoEncoder::new_software(profile, VideoCodec::H264).expect("软编初始化应当成功");
+        let pool = FramePool::new();
+        let mut encoder = VideoEncoder::new_software(profile, VideoCodec::H264, Arc::clone(&pool))
+            .expect("软编初始化应当成功");
         let payload = host_frame(&pool, 1280 * 720 * 3 / 2, 0);
         let _ = encoder.encode(&payload, false);
 
         let new_profile = StreamingProfile::new(1600, 900, 30, 3_000_000);
-        let fresh = encoder
+        encoder
             .reconfigure(new_profile, VideoCodec::H264)
             .expect("软编重配不应失败");
-        assert_eq!(fresh.len(), crate::encode::pool::POOL_DEPTH);
-        assert!(
-            fresh
-                .iter()
-                .all(|b| b.capacity() == crate::encode::pool::slot_bytes(&new_profile, (1, 1))),
-            "几何变化后软编必须交回新尺寸堆块"
-        );
         assert_eq!(encoder.profile(), new_profile, "重配后门面档位必须同步");
+        assert_eq!(
+            pool.len(),
+            crate::encode::pool::POOL_DEPTH,
+            "重配后池必须装上新几何的块批"
+        );
+        let payload = host_frame(&pool, 1600 * 900 * 3 / 2, 0);
+        let (nalu, _) = encoder.encode(&payload, true).expect("新几何编码必须成功");
+        assert!(!nalu.is_empty());
     }
 
     /// 软编必须接受运行期改码率：`SoftwareBackend` 的 SetOption 走 openh264 官方入口，
@@ -416,9 +427,9 @@ mod tests {
         crate::encode::software::init_api_for_tests();
         let (w, h) = (1280usize, 720usize);
         let profile = StreamingProfile::new(w, h, 60, 4_000_000);
-        let pool = pool_with(test_blocks(&profile));
-        let (mut encoder, _blocks) =
-            VideoEncoder::new_software(profile, VideoCodec::H264).expect("软编初始化应当成功");
+        let pool = FramePool::new();
+        let mut encoder = VideoEncoder::new_software(profile, VideoCodec::H264, Arc::clone(&pool))
+            .expect("软编初始化应当成功");
         let payload = host_frame(&pool, w * h * 3 / 2, 0);
         encoder.encode(&payload, true).expect("首帧编码应当成功");
 

@@ -169,9 +169,10 @@ pub(crate) fn enumerate_devices() -> Vec<CudaDeviceInfo> {
 /// PCIe DMA 从同一个指针读帧（`backend.rs` 的系统内存输入缓冲路径）。
 ///
 /// 本体存放在 `Arc` 中，由 NVENC 后端与交付帧池的 [`PinnedHostHandle`] 共享持有；
-/// 最后一个引用在编码线程（后端析构或帧池清 stale）释放时分配内存本体回收。
+/// 句柄同时持有分配时的 CUDA 上下文，最后一个引用释放时先绑定上下文再回收内存。
 /// 读写通过裸指针由帧池的单槽租借协议保证互斥。
 struct PinnedHost {
+    ctx: Arc<CudaContext>,
     ptr: NonNull<c_void>,
     cap: usize,
 }
@@ -186,9 +187,12 @@ impl std::fmt::Debug for PinnedHost {
 
 impl Drop for PinnedHost {
     fn drop(&mut self) {
+        if let Err(e) = self.ctx.bind_to_thread() {
+            log::warn!("锁页块释放前绑定 CUDA 上下文失败: {e}");
+        }
         unsafe {
             // SAFETY: ptr 由 cuMemAllocHost_v2 成功分配且尚未释放，此处释放一次；
-            // 本值不跨线程，当前线程的上下文由所属后端长期绑定
+            // ctx 字段保证上下文活到此次释放之后，且已绑定到当前线程
             let _ = cuMemFreeHost(self.ptr.as_ptr());
         }
     }
@@ -196,9 +200,7 @@ impl Drop for PinnedHost {
 
 impl PinnedHost {
     /// 分配 `cap` 字节锁页内存；容量不足或驱动拒绝时返回错误，由调用方决定是否降级
-    ///
-    /// 调用方须已在当前线程绑定所属 CUDA 上下文（编码线程的长期绑定由后端建立）。
-    pub(crate) fn alloc(cap: usize) -> Result<Self, String> {
+    pub(crate) fn alloc(cap: usize, ctx: Arc<CudaContext>) -> Result<Self, String> {
         if cap == 0 {
             return Err("锁页缓冲容量不能为 0".to_string());
         }
@@ -212,7 +214,7 @@ impl PinnedHost {
         }
         let ptr =
             NonNull::new(ptr).ok_or_else(|| format!("cuMemAllocHost_v2 返回空指针 (cap {cap})"))?;
-        Ok(Self { ptr, cap })
+        Ok(Self { ctx, ptr, cap })
     }
 
     #[inline]
@@ -226,9 +228,9 @@ impl PinnedHost {
     }
 }
 
-// SAFETY: 结构体只承载不可变的基址与容量；跨线程读写通过帧池租借协议保证同一块
-// 不会同时被写，裸指针访问不属于 Rust 借用约束；真正的释放动作在最后一个引用
-// 释放时发生，正常路径落在绑定 CUDA 上下文的编码线程（后端析构/清 stale）。
+// SAFETY: 结构体只承载不可变的基址与容量以及上下文引用；跨线程读写通过帧池租借
+// 协议保证同一块不会同时被写，裸指针访问不属于 Rust 借用约束；真正的释放动作在
+// 最后一个引用释放时发生，释放前显式绑定所持上下文。
 unsafe impl Send for PinnedHost {}
 unsafe impl Sync for PinnedHost {}
 
@@ -240,9 +242,9 @@ unsafe impl Sync for PinnedHost {}
 pub(crate) struct PinnedHostHandle(Arc<PinnedHost>);
 
 impl PinnedHostHandle {
-    /// 分配 `cap` 字节锁页内存；调用方须已绑定 CUDA 上下文（编码线程）
-    pub(crate) fn alloc(cap: usize) -> Result<Self, String> {
-        Ok(Self(Arc::new(PinnedHost::alloc(cap)?)))
+    /// 分配 `cap` 字节锁页内存；调用方须已绑定 `ctx`（编码线程）
+    pub(crate) fn alloc(cap: usize, ctx: Arc<CudaContext>) -> Result<Self, String> {
+        Ok(Self(Arc::new(PinnedHost::alloc(cap, ctx)?)))
     }
 
     #[inline]

@@ -2,14 +2,14 @@
 //!
 //! 采集侧取用主机帧的统一入口：渲染线程从中取块写入整帧，编码后端从块里读。
 //! 块由后端在**自己的设备/上下文**上分配，经 [`FramePool::attach`] 装进池；池负责取用
-//! 与归还。CUDA 锁页块的本体由 NVENC 后端独占持有，池与帧缓冲只传递无 `Drop` 的
-//! `(ptr, cap)` 句柄；Vulkan 块随 [`HostBuffer`] 自身持有资源。
+//! 与归还。块本体由 `HostBlock` 自身持有的所有权句柄管理（CUDA 锁页块共享持有、
+//! Vulkan 块随 [`HostBuffer`] 持有设备引用），池只记录批次代次与在途归属。
 //!
 //! 三条不变量：
 //! 1. **块的身份随块走**：`attach` 给整批块绑定同一个 [`BatchLease`]，池据此把归还的
-//!    块分回 `current` 或 `stale`，编码线程也据此判断何时可析构退役后端。
+//!    块分回 `current` 或 `stale`。
 //! 2. **任何线程都可以归还块**（[`FrameBuf`] 的 `Drop`），但**只进列表、不碰设备**；
-//!    设备的等待与释放全部发生在编码线程取回退役块时；帧缓冲只持弱引用，不延长池寿命。
+//!    设备的等待与释放全部发生在编码线程取回陈旧块时；帧缓冲只持弱引用，不延长池寿命。
 //! 3. **换代只在池内发生**：后端换批时把新批交给池，旧批连同 `stale` 在编码线程释放。
 use std::sync::{Arc, Weak};
 
@@ -36,7 +36,7 @@ pub(crate) fn slot_bytes(profile: &StreamingProfile, align: (u32, u32)) -> usize
 }
 
 /// 一批主机帧块的共享寿命凭证：`strong_count == 1` 即该批全部块句柄已消失
-pub(crate) type BatchLease = Arc<()>;
+type BatchLease = Arc<()>;
 
 /// 池中的一块主机帧内存
 ///
@@ -242,11 +242,6 @@ impl FramePool {
             std::mem::take(&mut state.stale)
         };
         drop(stale);
-    }
-
-    /// 当前批凭证的克隆：退役后端据此等待该批块全部消失
-    pub(crate) fn current_lease(&self) -> Option<BatchLease> {
-        self.state.lock().current_lease.clone()
     }
 
     /// 归还一块：任意线程，只进列表
@@ -685,38 +680,38 @@ mod tests {
         );
     }
 
-    /// 批次凭证在旧块全部离开池与在途帧后才结清
+    /// 换批后在途旧帧归入 stale，不得混回当前批；陈旧块由编码线程收走释放
     #[test]
-    fn test_batch_lease_settles_after_old_handles_gone() {
+    fn test_attach_retires_inflight_old_batch_into_stale() {
         let pool = pool_with(test_blocks());
-        let lease = pool.current_lease().expect("装批后必须有当前批凭证");
-        assert!(Arc::strong_count(&lease) > 1, "池内仍有旧批块");
-
         let in_flight = pool.acquire().expect("池里必须有块");
         pool.attach(test_blocks());
-        assert!(
-            Arc::strong_count(&lease) > 1,
-            "在途帧仍持有旧批块，不得结清"
-        );
+        assert_eq!(pool.len(), POOL_DEPTH, "换批后当前批满池");
+        assert_eq!(pool.stale_len(), 0, "旧批在途帧尚未归还");
 
         drop(in_flight);
         assert_eq!(pool.stale_len(), 1, "晚归的旧批块只能进 stale");
+        assert_eq!(pool.len(), POOL_DEPTH, "旧批块不得挤进当前批");
+
         pool.drain_stale();
-        assert_eq!(Arc::strong_count(&lease), 1, "旧批句柄全部消失后即结清");
+        assert_eq!(pool.stale_len(), 0, "陈旧块在编码线程释放");
     }
 
     /// 空批是「沿用当前批」，绝不能换批或把当前批清掉
     #[test]
     fn test_attach_empty_keeps_current_batch() {
         let pool = pool_with(test_blocks());
-        let before = pool.current_lease().expect("装批后必须有当前批凭证");
+        let in_flight = pool.acquire().expect("池里必须有块");
         pool.attach(Vec::new());
-        assert!(
-            Arc::ptr_eq(&before, &pool.current_lease().expect("当前批不得被清")),
-            "空批不得换批"
+        assert_eq!(pool.len(), POOL_DEPTH - 1, "空批不得补块");
+
+        drop(in_flight);
+        assert_eq!(
+            pool.len(),
+            POOL_DEPTH,
+            "旧批块仍属当前批，归还后回到可再取队列"
         );
-        assert_eq!(pool.len(), POOL_DEPTH);
-        assert!(pool.acquire().is_some());
+        assert_eq!(pool.stale_len(), 0, "空批不得换批");
     }
 }
 

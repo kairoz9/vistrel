@@ -622,7 +622,7 @@ mod tests {
     use crate::encode::hardware::nvenc::new_cuda_context;
     use crate::encode::hardware::slots::VramBinding;
     use crate::encode::pool::test_support::{host_payload, pool_with};
-    use crate::encode::pool::{HostBlock, POOL_DEPTH, heap_blocks_for};
+    use crate::encode::pool::{FramePool, POOL_DEPTH, heap_blocks_for};
     use crate::encode::{FramePayload, StageCell, StreamingProfile};
 
     use super::*;
@@ -632,14 +632,21 @@ mod tests {
         std::sync::Arc::new(StageCell::new())
     }
 
-    /// 建测试后端；硬件缺席时打印原因并返回 `None`，由调用方跳过
+    /// 建测试后端并把新批帧块装进给定帧池；硬件缺席时打印原因并返回 `None`，由调用方跳过
     fn new_test_backend(
         profile: StreamingProfile,
         codec: VideoCodec,
         kind: EncodeBackendKind,
-    ) -> Option<(VideoEncoder, Vec<HostBlock>)> {
-        match VideoEncoder::new_backend(profile, codec, kind, Some(test_stage())) {
-            Ok(pair) => Some(pair),
+        pool: &std::sync::Arc<FramePool>,
+    ) -> Option<VideoEncoder> {
+        match VideoEncoder::new_backend(
+            profile,
+            codec,
+            kind,
+            Some(test_stage()),
+            std::sync::Arc::clone(pool),
+        ) {
+            Ok(encoder) => Some(encoder),
             Err(e) => {
                 if kind == EncodeBackendKind::Nvenc {
                     testing::fail_if_cuda_ready("NVENC 后端构造", &e);
@@ -788,21 +795,21 @@ mod tests {
         for codec in [VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1] {
             if supported.contains(&codec) {
                 let profile = StreamingProfile::new(320, 180, 60, 1_000_000);
-                let Some((mut encoder, blocks)) =
-                    new_test_backend(profile, codec, EncodeBackendKind::VulkanVideo)
+                let pool = FramePool::new();
+                let Some(mut encoder) =
+                    new_test_backend(profile, codec, EncodeBackendKind::VulkanVideo, &pool)
                 else {
                     continue;
                 };
-                let pool = pool_with(blocks);
                 assert_eq!(encoder.backend_kind(), EncodeBackendKind::VulkanVideo);
                 assert_eq!(encoder.profile(), profile);
 
-                // 测试重配分辨率 (320x180 -> 640x360)：几何变化换了设备，后端交回新批
+                // 测试重配分辨率 (320x180 -> 640x360)：几何变化换了设备，门面把新批装进池
                 let new_profile = StreamingProfile::new(640, 360, 60, 2_000_000);
-                let fresh = encoder
+                encoder
                     .reconfigure(new_profile, codec)
                     .expect("重配必须成功");
-                pool.attach(fresh);
+                assert_eq!(pool.len(), POOL_DEPTH, "重配后池必须装着新设备块批");
                 assert_eq!(encoder.profile(), new_profile);
             }
         }
@@ -813,8 +820,9 @@ mod tests {
     #[ignore = "requires GPU"]
     fn test_new_backend_keeps_requested_profile() {
         let profile = StreamingProfile::new(320, 180, 60, 1_000_000);
-        let Some((encoder, _blocks)) =
-            new_test_backend(profile, VideoCodec::H264, EncodeBackendKind::Nvenc)
+        let pool = FramePool::new();
+        let Some(encoder) =
+            new_test_backend(profile, VideoCodec::H264, EncodeBackendKind::Nvenc, &pool)
         else {
             return;
         };
@@ -829,26 +837,23 @@ mod tests {
             println!("无 CUDA 环境，跳过重配存活用例");
             return;
         }
-        let Some((mut encoder, blocks)) = new_test_backend(
+        let pool = FramePool::new();
+        let Some(mut encoder) = new_test_backend(
             StreamingProfile::new(320, 180, 60, 1_000_000),
             VideoCodec::H264,
             EncodeBackendKind::Nvenc,
+            &pool,
         ) else {
             return;
         };
-        let pool = pool_with(blocks);
 
-        let fresh = encoder
+        encoder
             .reconfigure(
                 StreamingProfile::new(640, 360, 60, 2_000_000),
                 VideoCodec::H264,
             )
             .expect("NVENC 重配失败");
-        assert!(
-            !fresh.is_empty(),
-            "几何扩大超过现有块容量，后端必须交回新尺寸块批"
-        );
-        pool.attach(fresh);
+        assert_eq!(pool.len(), POOL_DEPTH, "扩容换批后池必须重新装满");
         assert_eq!(encoder.profile().width(), 640);
 
         // 重配后编码路径仍然可用：产出有效码流
@@ -860,27 +865,35 @@ mod tests {
         assert!(!nalu.is_empty());
     }
 
-    /// 后端把自己的块交回：硬编一批设备块，软编一批堆块，池不关心是哪族
+    /// 硬编一批设备块，软编一批堆块：门面把各自块批装进帧池，池不关心是哪族
     #[test]
     #[ignore = "requires GPU"]
     fn test_backend_supplies_blocks_for_the_pool() {
         crate::encode::software::init_api_for_tests();
         let profile = StreamingProfile::new(320, 180, 60, 1_000_000);
 
-        if let Some((_hw, blocks)) =
-            new_test_backend(profile, VideoCodec::H264, EncodeBackendKind::VulkanVideo)
-        {
-            assert_eq!(blocks.len(), POOL_DEPTH, "硬编必须交回一整批块");
-            let pool = pool_with(blocks);
-            assert!(pool.acquire().is_some(), "装进池后必须能取到块");
+        let hw_pool = FramePool::new();
+        if let Some(_hw) = new_test_backend(
+            profile,
+            VideoCodec::H264,
+            EncodeBackendKind::VulkanVideo,
+            &hw_pool,
+        ) {
+            assert_eq!(hw_pool.len(), POOL_DEPTH, "硬编必须装回一整批块");
+            assert!(hw_pool.acquire().is_some(), "装进池后必须能取到块");
         }
 
-        let (_soft, heap) =
-            VideoEncoder::new_software(profile, VideoCodec::H264).expect("软编必须可建");
-        assert_eq!(heap.len(), POOL_DEPTH, "软编交回的是一整批堆块");
+        let soft_pool = FramePool::new();
+        let _soft = VideoEncoder::new_software(
+            profile,
+            VideoCodec::H264,
+            std::sync::Arc::clone(&soft_pool),
+        )
+        .expect("软编必须可建");
+        assert_eq!(soft_pool.len(), POOL_DEPTH, "软编装回的是一整批堆块");
+        let frame = soft_pool.acquire().expect("软编池必须能取到块");
         assert!(
-            heap.iter()
-                .all(|b| b.cuda_ptr().is_none() && b.vulkan_buffer().is_none()),
+            frame.cuda_ptr().is_none() && frame.vulkan_buffer().is_none(),
             "软编的块不得持有任何设备内存"
         );
     }
@@ -890,22 +903,21 @@ mod tests {
     #[ignore = "requires GPU"]
     fn test_geometry_change_moves_old_blocks_to_stale() {
         use crate::encode::VideoCodec::H264;
-        let Some((mut encoder, blocks)) = new_test_backend(
+        let pool = FramePool::new();
+        let Some(mut encoder) = new_test_backend(
             StreamingProfile::new(320, 180, 60, 1_000_000),
             H264,
             EncodeBackendKind::VulkanVideo,
+            &pool,
         ) else {
             return;
         };
-        let pool = pool_with(blocks);
         // 旧域在途帧：还回时域已变，只能进 stale
         let in_flight = pool.acquire().expect("池里必须有余量");
 
-        let fresh = encoder
+        encoder
             .reconfigure(StreamingProfile::new(640, 360, 60, 2_000_000), H264)
             .expect("几何变化必须能重配");
-        assert!(!fresh.is_empty(), "几何变化换了设备，后端必须交回新批块");
-        pool.attach(fresh);
         assert_eq!(pool.stale_len(), 0, "换批时池里旧域的块必须已释放");
         assert_eq!(pool.len(), POOL_DEPTH, "当前批是全新的一批");
 
@@ -922,12 +934,12 @@ mod tests {
         for encoder_type in [EncodeBackendKind::Nvenc, EncodeBackendKind::VulkanVideo] {
             let (w, h) = (320usize, 180usize);
             let profile = StreamingProfile::new(w, h, 60, 1_000_000);
-            let Some((mut encoder, blocks)) =
-                new_test_backend(profile, VideoCodec::H264, encoder_type)
+            let pool = FramePool::new();
+            let Some(mut encoder) =
+                new_test_backend(profile, VideoCodec::H264, encoder_type, &pool)
             else {
                 continue;
             };
-            let pool = pool_with(blocks);
             assert_eq!(encoder.backend_kind(), encoder_type, "请求即所得");
 
             let (cw, ch) = encoder.coded_extent();
@@ -938,13 +950,12 @@ mod tests {
             assert!(is_key, "首帧必须是关键帧");
             assert!(!nalu.is_empty(), "码流不得为空");
 
-            let fresh = encoder
+            encoder
                 .reconfigure(
                     StreamingProfile::new(640, 360, 60, 2_000_000),
                     VideoCodec::H264,
                 )
                 .expect("重配必须成功");
-            pool.attach(fresh);
             encoder.drain().expect("排空必须成功");
         }
     }
@@ -959,12 +970,12 @@ mod tests {
         }
         let (w, h) = (320, 180);
         let profile = StreamingProfile::new(w, h, 60, 1_000_000);
-        let Some((mut encoder, blocks)) =
-            new_test_backend(profile, VideoCodec::H264, EncodeBackendKind::Nvenc)
+        let pool = FramePool::new();
+        let Some(mut encoder) =
+            new_test_backend(profile, VideoCodec::H264, EncodeBackendKind::Nvenc, &pool)
         else {
             return;
         };
-        let pool = pool_with(blocks);
 
         let (cw, ch) = encoder.coded_extent();
         let payload = host_payload(&pool, vec![128u8; crate::encode::nv12_len(cw, ch)]);
@@ -986,12 +997,15 @@ mod tests {
     fn test_vulkan_video_encodes_heap_frame() {
         let (w, h) = (320, 180);
         let profile = StreamingProfile::new(w, h, 60, 1_000_000);
-        let Some((mut encoder, blocks)) =
-            new_test_backend(profile, VideoCodec::H264, EncodeBackendKind::VulkanVideo)
-        else {
+        let device_pool = FramePool::new();
+        let Some(mut encoder) = new_test_backend(
+            profile,
+            VideoCodec::H264,
+            EncodeBackendKind::VulkanVideo,
+            &device_pool,
+        ) else {
             return;
         };
-        let _device_pool = pool_with(blocks);
 
         let heap_pool = pool_with(heap_blocks_for(&profile, (16, 16)));
         let (cw, ch) = encoder.coded_extent();
@@ -1011,12 +1025,15 @@ mod tests {
     fn test_vulkan_video_encodes_pool_frame() {
         let (w, h) = (320, 180);
         let profile = StreamingProfile::new(w, h, 60, 1_000_000);
-        let Some((mut encoder, blocks)) =
-            new_test_backend(profile, VideoCodec::H264, EncodeBackendKind::VulkanVideo)
-        else {
+        let pool = FramePool::new();
+        let Some(mut encoder) = new_test_backend(
+            profile,
+            VideoCodec::H264,
+            EncodeBackendKind::VulkanVideo,
+            &pool,
+        ) else {
             return;
         };
-        let pool = pool_with(blocks);
         assert_eq!(pool.len(), POOL_DEPTH, "装批后池深度必须等于批大小");
 
         let (cw, ch) = encoder.coded_extent();
@@ -1043,9 +1060,13 @@ mod tests {
     #[ignore = "requires GPU"]
     fn test_vulkan_video_vram_slot_not_found_returns_err() {
         let profile = StreamingProfile::new(320, 180, 60, 1_000_000);
-        let Some((mut encoder, _blocks)) =
-            new_test_backend(profile, VideoCodec::H264, EncodeBackendKind::VulkanVideo)
-        else {
+        let pool = FramePool::new();
+        let Some(mut encoder) = new_test_backend(
+            profile,
+            VideoCodec::H264,
+            EncodeBackendKind::VulkanVideo,
+            &pool,
+        ) else {
             return;
         };
 

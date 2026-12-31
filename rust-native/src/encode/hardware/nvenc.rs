@@ -275,7 +275,7 @@ impl NvencBackend {
             (session, Vec::new())
         } else {
             let new_blocks: Vec<PinnedHostHandle> = (0..POOL_DEPTH)
-                .map(|_| PinnedHostHandle::alloc(needed))
+                .map(|_| PinnedHostHandle::alloc(needed, Arc::clone(&self.cuda_ctx)))
                 .collect::<Result<_, _>>()?;
             let session = NvencSession::new(
                 driver,
@@ -301,9 +301,8 @@ impl NvencBackend {
     /// 按档位构建（主机帧一律 NV12，行距即宽度）
     ///
     /// 帧块必须分配在**本后端自己的 CUDA 上下文**上，且几何一变也不失效
-    /// （`cuda_ctx` 不随会话重建），因此构造时分配一次，块本体归本后端独占，
-    /// 句柄随构造交回、由调用方装进帧池。任一分配或会话建立失败即整体构造失败，
-    /// 已分配的块随构造返回就地析构（仍在编码线程，上下文已绑定）。
+    /// （`cuda_ctx` 不随会话重建），因此构造时分配一次，块句柄随构造交回门面装进帧池。
+    /// 任一分配或会话建立失败即整体构造失败，已分配的块随构造返回就地析构（仍在编码线程）。
     pub(crate) fn new(
         profile: StreamingProfile,
         codec: VideoCodec,
@@ -326,7 +325,7 @@ impl NvencBackend {
         // 会话因此不会出现「已建但还没有输入缓冲」的状态
         let block_bytes = slot_bytes(&profile, (1, 1));
         let blocks: Vec<PinnedHostHandle> = (0..POOL_DEPTH)
-            .map(|_| PinnedHostHandle::alloc(block_bytes))
+            .map(|_| PinnedHostHandle::alloc(block_bytes, Arc::clone(&cuda_ctx)))
             .collect::<Result<_, _>>()?;
         let handles: Vec<HostBlock> = blocks
             .iter()

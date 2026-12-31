@@ -15,7 +15,7 @@ use crate::encode::control::{ControlCommand, ControlStatus, RetierError};
 use crate::encode::frame::{FrameInbox, FrameOutbox, FrameOutcome, VideoFrame};
 use crate::encode::hardware::VramSlotDescriptor;
 use crate::encode::hardware::slots::{MAX_VRAM_SLOTS, VramBinding};
-use crate::encode::pool::{BatchLease, FramePool, HostBlock};
+use crate::encode::pool::FramePool;
 use crate::encode::{
     EncodeStage, FramePayload, Heartbeat, StageCell, StampedVideoPacket, StreamingProfile,
     TierRequest, VideoCodec, VideoPacket, nv12_len,
@@ -23,13 +23,14 @@ use crate::encode::{
 
 use super::encoder::{EncodeBackendKind, VideoEncoder};
 
-/// 后端构建入口：生产固定为真实驱动工厂，测试注入假后端；`kind` 为本次要建的身份
+/// 后端构建入口：生产固定为真实驱动工厂，测试注入假后端；`kind` 为本次要建的身份；
+/// 新编码器的帧块由门面随构造装进其持有的帧池
 type HardwareBuilder = dyn Fn(
         StreamingProfile,
         VideoCodec,
         EncodeBackendKind,
         Arc<StageCell>,
-    ) -> Result<(VideoEncoder, Vec<HostBlock>), String>
+    ) -> Result<VideoEncoder, String>
     + Send
     + Sync;
 
@@ -46,8 +47,6 @@ pub struct EncoderActor {
     pending_keyframe: bool,
     /// 编码器：Hardware 或 Software；无硬件或未就绪时为 None
     encoder: Option<VideoEncoder>,
-    /// 已退役的后端与其块批次凭证：会话已关，等该批结清后再析构
-    retired_encoders: Vec<(VideoEncoder, BatchLease)>,
     /// 编码产物发件箱：管线持有、会话取用。这里只做同步入箱，写轨道由会话自己的写循环
     /// 完成，编码线程永不等待网络
     output: Arc<FrameOutbox>,
@@ -57,8 +56,6 @@ pub struct EncoderActor {
     profile: StreamingProfile,
     /// 生效 codec：协商定死的会话常量，只被协商落账命令改写；重定档按在位值派生
     codec: VideoCodec,
-    /// 主机帧池：持强引用，使池的析构与清空始终落在编码线程，而非管线释放线程
-    pool: Arc<FramePool>,
     /// 编码循环的存活信号：主循环每轮 +1
     heartbeat: Arc<Heartbeat>,
     /// 编码路径的当前阶段：主循环与硬件后端写入
@@ -80,10 +77,10 @@ impl Drop for EncoderActor {
 }
 
 impl EncoderActor {
-    /// 生产构造：注入真实驱动工厂并立即以软编打底，构造完成即具备编码能力
+    /// 生产构造：注入真实驱动工厂，构造完成即具备编码能力
     ///
-    /// 只装配不启动线程，主循环由 [`Self::run`] 在专用线程驱动；后端新分配的帧块
-    /// 随构造装入帧池。测试注入假工厂走 `new_with_hardware_builder`
+    /// 只装配不启动线程，主循环由 [`Self::run`] 在专用线程驱动；帧池交给门面持有，
+    /// 块批次随每个编码器构造/重配自动装配。测试注入假工厂走 `new_with_hardware_builder`
     pub fn new(
         inbox: Arc<FrameInbox>,
         output: Arc<FrameOutbox>,
@@ -92,15 +89,19 @@ impl EncoderActor {
         stage: Arc<StageCell>,
         binding: Arc<ArcSwapOption<VramBinding>>,
     ) -> Self {
+        let builder_pool = pool;
         Self::new_with_hardware_builder(
             inbox,
             output,
-            pool,
             heartbeat,
             stage,
             binding,
-            Arc::new(|profile, codec, kind, stage| {
-                VideoEncoder::new_backend(profile, codec, kind, Some(stage))
+            Arc::new(move |profile, codec, kind, stage| {
+                let pool = Arc::clone(&builder_pool);
+                match kind {
+                    EncodeBackendKind::Software => VideoEncoder::new_software(profile, codec, pool),
+                    _ => VideoEncoder::new_backend(profile, codec, kind, Some(stage), pool),
+                }
             }),
         )
     }
@@ -109,7 +110,6 @@ impl EncoderActor {
     fn new_with_hardware_builder(
         inbox: Arc<FrameInbox>,
         output: Arc<FrameOutbox>,
-        pool: Arc<FramePool>,
         heartbeat: Arc<Heartbeat>,
         stage: Arc<StageCell>,
         binding: Arc<ArcSwapOption<VramBinding>>,
@@ -119,12 +119,10 @@ impl EncoderActor {
             inbox,
             pending_keyframe: true,
             encoder: None,
-            retired_encoders: Vec::new(),
             output,
             bitrate: 0,
             profile: StreamingProfile::default(),
             codec: VideoCodec::H264,
-            pool,
             heartbeat,
             stage,
             binding,
@@ -133,36 +131,7 @@ impl EncoderActor {
         }
     }
 
-    /// 把后端新分配的块装进池，并在本线程释放换下的退役块
-    ///
-    /// 这是唯一的改池动作（线程约束见模块文档不变量 2/3）。
-    fn attach(&self, blocks: Vec<HostBlock>) {
-        self.pool.attach(blocks);
-    }
-
-    /// 取走池中迟到归还的陈旧块并在编码线程上释放（可能含 Vulkan 设备缓冲）
-    fn drain_retired_blocks(&mut self) {
-        self.pool.drain_stale();
-    }
-
-    /// 把一个编码器移入退役：先关会话释放硬件配额，块本体留到其批次结清
-    fn retire_encoder(&mut self, mut encoder: VideoEncoder) {
-        encoder.shutdown_session();
-        if encoder.backend_kind() == EncodeBackendKind::Nvenc
-            && let Some(lease) = self.pool.current_lease()
-        {
-            self.retired_encoders.push((encoder, lease));
-        }
-        self.drain_retired_encoders();
-    }
-
-    /// 释放块批次已结清的退役后端；后端析构即其块内存的唯一释放点
-    fn drain_retired_encoders(&mut self) {
-        self.retired_encoders
-            .retain(|(_, lease)| Arc::strong_count(lease) != 1);
-    }
-
-    /// 停机收尾（幂等）：排空在途帧 → 退役当前编码器 → 回收可释放后端与池中块
+    /// 停机收尾（幂等）：排空在途帧 → 关闭编码器会话并清空帧池
     ///
     /// 正常停机、控制面断流与 panic 展开都经此收尾；设备释放总在编码线程上完成。
     fn finalize(&mut self) {
@@ -171,17 +140,8 @@ impl EncoderActor {
         // 无活动显存绑定时 invalidate_binding 不会清收件箱，这里无条件排空
         self.inbox.clear();
         self.ack_discarded();
-        if let Some(encoder) = self.encoder.take() {
-            self.retire_encoder(encoder);
-        }
-        // 先收回池内当前批与 stale：最后一批块的句柄消失后其批次才会结清
-        self.drain_retired_blocks();
-        self.pool.clear();
-        self.drain_retired_encoders();
-        // 停机时仍有外部线程持有在途帧：宁可泄漏设备块也不释放悬空内存
-        for (encoder, _) in self.retired_encoders.drain(..) {
-            log::warn!("停机时仍有在途帧持有块，退役后端留待进程退出回收");
-            std::mem::forget(encoder);
+        if let Some(mut encoder) = self.encoder.take() {
+            encoder.shutdown();
         }
     }
 
@@ -209,9 +169,10 @@ impl EncoderActor {
             .expect("编码线程 runtime 构建失败");
         runtime.block_on(async move {
             loop {
-                // 0. 回收迟到归还的陈旧块，并释放设备块已全部归还的退役后端
-                self.drain_retired_blocks();
-                self.drain_retired_encoders();
+                // 0. 回收迟到归还的陈旧帧块（由编码器门面在编码线程释放）
+                if let Some(encoder) = &self.encoder {
+                    encoder.reclaim_frames();
+                }
 
                 // 1. 阻塞等待第一个输入。
                 self.stage.set(EncodeStage::Idle);
@@ -511,8 +472,7 @@ impl EncoderActor {
                 Ok(profile) => {
                     if let Some(encoder) = self.encoder.as_mut() {
                         match encoder.reconfigure(profile, preferred_codec) {
-                            Ok(fresh_blocks) => {
-                                self.attach(fresh_blocks);
+                            Ok(()) => {
                                 self.profile = profile;
                                 self.adopt_codec(preferred_codec);
                                 // 同实例重配只保留槽位；几何或 codec 变化会让旧导入失效
@@ -641,32 +601,29 @@ impl EncoderActor {
         // 旧实例即将销毁：先摘除绑定，旧句柄的导入/推送/注销从此刻起全部失效
         self.invalidate_binding();
 
-        // 先关旧会话并移入退役队列：块本体要等其批次结清才能释放，新后端才可开新会话
-        if let Some(old) = self.encoder.take() {
-            self.retire_encoder(old);
+        // 先关旧会话并清池：新后端才可开新会话、装新批
+        if let Some(mut old) = self.encoder.take() {
+            old.shutdown();
         }
         // 只保留目标后端的进程级驱动资源：旧后端已退役，其余后端的缓存立即释放
         crate::encode::hardware::retain_backend_resources(
             (target != EncodeBackendKind::Software).then_some(target),
         );
-        let built = if target == EncodeBackendKind::Software {
-            self.install_software(profile, codec);
-            self.encoder.is_some()
-        } else {
+        let built =
             match (self.hardware_builder.as_ref())(profile, codec, target, Arc::clone(&self.stage))
             {
-                Ok((hw, blocks)) => {
-                    log::debug!("硬件编码器就绪!");
-                    self.attach(blocks);
-                    self.encoder = Some(hw);
+                Ok(encoder) => {
+                    if target != EncodeBackendKind::Software {
+                        log::debug!("硬件编码器就绪!");
+                    }
+                    self.encoder = Some(encoder);
                     true
                 }
                 Err(e) => {
-                    log::error!("硬件编码器初始化失败: {e}");
+                    log::error!("编码器初始化失败 ({target:?}): {e}");
                     false
                 }
-            }
-        };
+            };
 
         if !built {
             // 建成失败意味着此刻没有可用编码器；重配被拒由 retier 的局部错误表达，旧档位仍在
@@ -677,20 +634,6 @@ impl EncoderActor {
         self.profile = profile;
         self.adopt_codec(codec);
         ControlStatus::Ok
-    }
-
-    /// 建软编并把它的堆块装进池
-    fn install_software(&mut self, profile: StreamingProfile, codec: VideoCodec) {
-        match VideoEncoder::new_software(profile, codec) {
-            Ok((encoder, blocks)) => {
-                self.attach(blocks);
-                self.encoder = Some(encoder);
-            }
-            Err(e) => {
-                log::error!("软编码器初始化失败: {}", e);
-                self.encoder = None;
-            }
-        }
     }
 
     /// 应用定档请求，返回**实际生效**的档位或拒绝原因（codec 是会话常量，本命令不改写）
@@ -725,31 +668,27 @@ impl EncoderActor {
         let reconfig = match &mut self.encoder {
             // 在位编码器的 codec 与 self.codec 恒等：唯一改写口是协商落账
             Some(encoder) => encoder.reconfigure(profile, self.codec),
-            None => Ok(Vec::new()),
+            None => Ok(()),
         };
-        let fresh_blocks = match reconfig {
-            Ok(blocks) => blocks,
-            Err(e) => {
-                // 重建失败已拆掉会话与槽位表：绑定立即失效，停止接收旧代显存帧
-                if self
-                    .encoder
-                    .as_ref()
-                    .is_some_and(|encoder| !encoder.is_usable())
-                {
-                    self.invalidate_binding();
-                    self.rejecting_frames = true;
-                    log::error!(
-                        "档位变更失败，编码器会话已拆除，等待重新协商 {:?}: {}",
-                        self.profile,
-                        e
-                    );
-                } else {
-                    log::error!("档位变更失败，维持原档位 {:?}: {}", self.profile, e);
-                }
-                return Err(RetierError::Rejected);
+        if let Err(e) = reconfig {
+            // 重建失败已拆掉会话与槽位表：绑定立即失效，停止接收旧代显存帧
+            if self
+                .encoder
+                .as_ref()
+                .is_some_and(|encoder| !encoder.is_usable())
+            {
+                self.invalidate_binding();
+                self.rejecting_frames = true;
+                log::error!(
+                    "档位变更失败，编码器会话已拆除，等待重新协商 {:?}: {}",
+                    self.profile,
+                    e
+                );
+            } else {
+                log::error!("档位变更失败，维持原档位 {:?}: {}", self.profile, e);
             }
-        };
-        self.attach(fresh_blocks);
+            return Err(RetierError::Rejected);
+        }
 
         self.profile = profile;
         // 几何变化会让旧编码器上的槽位导入失效；fps/bpp 变化只改码控，保留绑定
@@ -898,7 +837,7 @@ mod tests {
     use crate::encode::hardware::VramSlotDescriptor;
     use crate::encode::hardware::slots::VramBinding;
     use crate::encode::pool::test_support::host_payload;
-    use crate::encode::pool::{FramePool, POOL_DEPTH, fake_device_blocks};
+    use crate::encode::pool::{FramePool, HostBlock, POOL_DEPTH, fake_device_blocks};
     use crate::encode::{Heartbeat, StageCell};
 
     use super::*;
@@ -1010,13 +949,34 @@ mod tests {
         }
     }
 
-    /// 假硬编工厂：按给定后端身份交出编码器与新批块，形状与生产入口一致
-    fn fake_hardware_builder() -> Arc<HardwareBuilder> {
+    /// 假硬编工厂：硬编按后端身份交出假后端，软编仍走真实软编，形状与生产入口一致
+    fn fake_hardware_builder(pool: &Arc<FramePool>) -> Arc<HardwareBuilder> {
+        let pool = Arc::clone(pool);
         Arc::new(move |profile, codec, kind, _stage| {
-            Ok((
-                VideoEncoder::from_backend(profile, codec, Box::new(FakeBackend { kind })),
-                fake_device_blocks(&profile),
-            ))
+            if kind == EncodeBackendKind::Software {
+                VideoEncoder::new_software(profile, codec, Arc::clone(&pool))
+            } else {
+                Ok(VideoEncoder::from_backend(
+                    profile,
+                    codec,
+                    Box::new(FakeBackend { kind }),
+                    Arc::clone(&pool),
+                    fake_device_blocks(&profile),
+                ))
+            }
+        })
+    }
+
+    /// 硬编一律建败、软编可成的工厂
+    fn fail_hardware_builder(pool: &Arc<FramePool>) -> Arc<HardwareBuilder> {
+        let pool = Arc::clone(pool);
+        Arc::new(move |profile, codec, kind, _stage| {
+            if kind == EncodeBackendKind::Software {
+                crate::encode::software::init_api_for_tests();
+                VideoEncoder::new_software(profile, codec, Arc::clone(&pool))
+            } else {
+                Err("硬编构建失败".to_string())
+            }
         })
     }
 
@@ -1034,36 +994,34 @@ mod tests {
         }]);
     }
 
-    /// 建一个测试 Actor：池由测试与 Actor 共享持有（与生产一致）
+    /// 建一个测试 Actor：池由测试持有，编码器工厂捕获同一个池
     fn test_actor(
         inbox: Arc<FrameInbox>,
         output: Arc<FrameOutbox>,
     ) -> (EncoderActor, Arc<FramePool>) {
-        test_actor_with_builder(
-            inbox,
-            output,
-            Arc::new(|profile, codec, kind, stage| {
-                VideoEncoder::new_backend(profile, codec, kind, Some(stage))
-            }),
-        )
+        test_actor_with_builder(inbox, output, |pool| {
+            let pool = Arc::clone(pool);
+            Arc::new(move |profile, codec, kind, stage| {
+                VideoEncoder::new_backend(profile, codec, kind, Some(stage), Arc::clone(&pool))
+            })
+        })
     }
 
     /// 注入自定义硬编工厂的 Actor 构造
     fn test_actor_with_builder(
         inbox: Arc<FrameInbox>,
         output: Arc<FrameOutbox>,
-        hardware_builder: Arc<HardwareBuilder>,
+        make_builder: impl FnOnce(&Arc<FramePool>) -> Arc<HardwareBuilder>,
     ) -> (EncoderActor, Arc<FramePool>) {
         install_fake_caps();
         let pool = FramePool::new();
         let actor = EncoderActor::new_with_hardware_builder(
             inbox,
             output,
-            Arc::clone(&pool),
             Arc::new(Heartbeat::new()),
             Arc::new(StageCell::new()),
             empty_binding(),
-            hardware_builder,
+            make_builder(&pool),
         );
         (actor, pool)
     }
@@ -1077,8 +1035,9 @@ mod tests {
         let (inbox, output) = test_inbox_outbox();
         let (mut actor, pool) = test_actor(inbox, Arc::clone(&output));
         actor.profile = profile;
-        if let Ok((encoder, blocks)) = VideoEncoder::new_software(profile, VideoCodec::H264) {
-            pool.attach(blocks);
+        if let Ok(encoder) =
+            VideoEncoder::new_software(profile, VideoCodec::H264, Arc::clone(&pool))
+        {
             actor.encoder = Some(encoder);
         }
         (actor, output, pool)
@@ -1094,7 +1053,7 @@ mod tests {
 
         let (inbox, output) = test_inbox_outbox();
         let (mut actor, pool) =
-            test_actor_with_builder(inbox, Arc::clone(&output), fake_hardware_builder());
+            test_actor_with_builder(inbox, Arc::clone(&output), fake_hardware_builder);
         let request = tier(1280, 720, 60);
 
         // 1. 请求硬编：ACK 时池必须已换成假设备块
@@ -1139,7 +1098,7 @@ mod tests {
     fn test_prepare_codec_change_discards_old_outbox_packet() {
         let (inbox, output) = test_inbox_outbox();
         let (mut actor, _pool) =
-            test_actor_with_builder(inbox, Arc::clone(&output), fake_hardware_builder());
+            test_actor_with_builder(inbox, Arc::clone(&output), fake_hardware_builder);
 
         // 旧 codec 在位，发件箱里留一帧旧 codec 的包
         assert_eq!(
@@ -1182,11 +1141,8 @@ mod tests {
         crate::encode::software::init_api_for_tests();
 
         let (inbox, output) = test_inbox_outbox();
-        let (mut actor, _pool) = test_actor_with_builder(
-            inbox,
-            Arc::clone(&output),
-            Arc::new(|_profile, _codec, _kind, _stage| Err("硬编构建失败".to_string())),
-        );
+        let (mut actor, _pool) =
+            test_actor_with_builder(inbox, Arc::clone(&output), fail_hardware_builder);
         let request = tier(1280, 720, 60);
 
         // 指定硬编建败：显式失败，不落软编
@@ -1227,12 +1183,9 @@ mod tests {
         crate::encode::software::init_api_for_tests();
 
         let (inbox, output) = test_inbox_outbox();
-        // 硬编一律建败，软编（走 install_software，不经该工厂）能成
-        let (mut actor, _pool) = test_actor_with_builder(
-            inbox,
-            Arc::clone(&output),
-            Arc::new(|_profile, _codec, _kind, _stage| Err("硬编构建失败".to_string())),
-        );
+        // 硬编一律建败，软编候选仍可建成
+        let (mut actor, _pool) =
+            test_actor_with_builder(inbox, Arc::clone(&output), fail_hardware_builder);
         let request = tier(1280, 720, 60);
 
         // 无显式偏好 = 自动：硬编候选全败后落到软编（清单的最后一个候选）
@@ -1443,14 +1396,14 @@ mod tests {
 
         let new_profile = StreamingProfile::new(1600, 900, 60, 5_000_000);
         state.profile = new_profile;
-        let fresh = if let Some(encoder) = &mut state.encoder {
-            let fresh = encoder.reconfigure(new_profile, VideoCodec::H264).unwrap();
-            assert_eq!(fresh.len(), POOL_DEPTH, "几何变化后软编必须交回新尺寸块批");
-            fresh
+        if let Some(encoder) = &mut state.encoder {
+            encoder
+                .reconfigure(new_profile, VideoCodec::H264)
+                .expect("几何变化后软编重配必须成功");
         } else {
             panic!("Expected software encoder");
-        };
-        pool.attach(fresh);
+        }
+        assert_eq!(pool.len(), POOL_DEPTH, "重配后池必须换上新几何块批");
 
         let frame_bytes = host_bytes(&new_profile);
         let mut p2 = host_payload(&pool, vec![0u8; frame_bytes]);
@@ -1774,22 +1727,23 @@ mod tests {
 
     /// 围栏测试工厂：可额外模拟重建失败
     fn fence_backend_builder_with(
+        pool: &Arc<FramePool>,
         drain_ok: bool,
         import_ok: bool,
         fail_reconfigure: bool,
     ) -> Arc<HardwareBuilder> {
+        let pool = Arc::clone(pool);
         Arc::new(move |profile, codec, _kind, _stage| {
-            Ok((
-                VideoEncoder::from_backend(
-                    profile,
-                    codec,
-                    Box::new(FenceBackend {
-                        drain_ok,
-                        import_ok,
-                        fail_reconfigure,
-                        usable: true,
-                    }),
-                ),
+            Ok(VideoEncoder::from_backend(
+                profile,
+                codec,
+                Box::new(FenceBackend {
+                    drain_ok,
+                    import_ok,
+                    fail_reconfigure,
+                    usable: true,
+                }),
+                Arc::clone(&pool),
                 fake_device_blocks(&profile),
             ))
         })
@@ -1813,11 +1767,9 @@ mod tests {
         import_ok: bool,
         fail_reconfigure: bool,
     ) -> (EncoderActor, Arc<FramePool>) {
-        test_actor_with_builder(
-            inbox,
-            output,
-            fence_backend_builder_with(drain_ok, import_ok, fail_reconfigure),
-        )
+        test_actor_with_builder(inbox, output, |pool| {
+            fence_backend_builder_with(pool, drain_ok, import_ok, fail_reconfigure)
+        })
     }
 
     /// 当前绑定（导入成功后取用）
