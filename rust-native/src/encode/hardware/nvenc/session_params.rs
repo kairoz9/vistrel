@@ -94,7 +94,8 @@ macro_rules! itu_common {
         $cfg.set_repeatSPSPPS(u32::from(true));
         $cfg.set_outputAUD(u32::from(true));
         $cfg.idrPeriod = NVENC_INFINITE_GOPLENGTH;
-        $cfg.set_enableFillerDataInsertion(1);
+        // 关闭 filler：实时串流不为凑齐 CBR 平均码率灌无效字节，避免浪费带宽与排队延迟
+        $cfg.set_enableFillerDataInsertion(u32::from(false));
         $cfg.sliceMode = 0;
         $cfg.set_enableIntraRefresh(u32::from(true));
         $cfg.set_outputRecoveryPointSEI(u32::from(true));
@@ -443,7 +444,8 @@ pub(super) fn build_encoder_config(
             av1_cfg.set_disableSeqHdr(u32::from(false));
             av1_cfg.set_repeatSeqHdr(u32::from(true));
             av1_cfg.idrPeriod = NVENC_INFINITE_GOPLENGTH;
-            av1_cfg.set_enableBitstreamPadding(1);
+            // 同 filler：实时路径不向 AV1 码流追加填充字节
+            av1_cfg.set_enableBitstreamPadding(u32::from(false));
             av1_cfg.set_enableIntraRefresh(u32::from(true));
             av1_cfg.numTileColumns = 1;
             av1_cfg.numTileRows = 1;
