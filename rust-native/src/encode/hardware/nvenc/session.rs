@@ -11,7 +11,9 @@ use cudarc::driver::CudaContext;
 use super::cuda::PinnedHost;
 use super::dl::NvencDriver;
 use super::ffi::*;
-use super::session_params::{apply_refresh_and_level, build_encoder_config, open_encoder};
+use super::session_params::{
+    apply_refresh_and_level, build_encoder_config, open_encoder, vbv_buffer_bits,
+};
 use super::{BitstreamHandle, EncoderHandle, InputSpec, RegisteredResource};
 #[cfg(test)]
 use crate::encode::encoder::BackendStageTimings;
@@ -323,9 +325,9 @@ impl NvencSession {
         let mut candidate_config = *self.config;
         candidate_config.rcParams.averageBitRate = bitrate;
         candidate_config.rcParams.maxBitRate = bitrate;
-        let frame_size_bits = bitrate / fps;
-        candidate_config.rcParams.vbvBufferSize = frame_size_bits;
-        candidate_config.rcParams.vbvInitialDelay = frame_size_bits;
+        let vbv_bits = vbv_buffer_bits(bitrate, fps);
+        candidate_config.rcParams.vbvBufferSize = vbv_bits;
+        candidate_config.rcParams.vbvInitialDelay = vbv_bits;
         // Level 与 Intra-Refresh 波次随新档位重算，推导与构造期共用同一处实现。
         apply_refresh_and_level(
             self.codec,

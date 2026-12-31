@@ -15,6 +15,7 @@ use super::SequenceConfig;
 use super::caps::CodecCaps;
 use super::level_to_vk;
 use super::rate_control::{CodingControl, RateControlLimits};
+use crate::encode::hardware::VBV_FRAMES;
 use crate::encode::{StreamingProfile, VideoCodec, nv12_len};
 
 /// 编码输入图格式：NV12（两平面 4:2:0）
@@ -25,9 +26,6 @@ const PICTURE_FORMAT: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
 /// 不能取 16 位的 65535——驱动一旦静默忽略 intra-refresh，解码错误会残留到下一个 IDR。
 const INTRA_REFRESH_GOP: u32 = 4095;
 
-/// 默认 CBR 虚拟缓冲长度（毫秒）
-const DEFAULT_VBV_MS: u32 = 500;
-
 /// 会话级策略：调用方希望怎么编码，与驱动能力无关
 #[derive(Debug, Clone, Copy)]
 pub struct EncodePolicy {
@@ -35,8 +33,8 @@ pub struct EncodePolicy {
     pub intra_refresh: IntraRefreshPolicy,
     /// GOP 长度策略
     pub gop: GopPolicy,
-    /// CBR 虚拟缓冲长度（毫秒）
-    pub vbv_ms: u32,
+    /// CBR 虚拟缓冲深度（帧数）
+    pub vbv_frames: u32,
 }
 
 impl Default for EncodePolicy {
@@ -44,7 +42,7 @@ impl Default for EncodePolicy {
         Self {
             intra_refresh: IntraRefreshPolicy::Prefer,
             gop: GopPolicy::Auto,
-            vbv_ms: DEFAULT_VBV_MS,
+            vbv_frames: VBV_FRAMES,
         }
     }
 }
@@ -164,8 +162,14 @@ impl SessionConfig {
             }
         };
 
+        // 码控层按毫秒消费 VBV 包络，帧深度按 ×1000/fps 换算
+        if policy.vbv_frames == 0 {
+            return Err(format!("VBV 深度必须 ≥ 1 帧，收到 {}", policy.vbv_frames));
+        }
+        let vbv_ms = u32::try_from(u64::from(policy.vbv_frames) * 1000 / u64::from(fps))
+            .map_err(|_| format!("VBV 深度 {} 帧过大，无法换算为毫秒包络", policy.vbv_frames))?;
         let rate_limits =
-            RateControlLimits::new(caps.max_bitrate, caps.specific.quant_range(), policy.vbv_ms);
+            RateControlLimits::new(caps.max_bitrate, caps.specific.quant_range(), vbv_ms);
         let requested_bitrate = profile.bitrate() as u64;
         let bitrate_bps = rate_limits.clamp_bitrate(requested_bitrate);
         if bitrate_bps != requested_bitrate {

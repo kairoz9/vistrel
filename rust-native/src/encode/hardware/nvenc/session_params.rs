@@ -12,6 +12,7 @@ use super::EncoderHandle;
 use super::InputSpec;
 use super::dl::NvencDriver;
 use super::ffi::*;
+use crate::encode::hardware::VBV_FRAMES;
 use crate::encode::hardware::nvenc::nvfn;
 use crate::encode::{StreamingProfile, VideoCodec};
 
@@ -249,9 +250,17 @@ fn enumerate_guids(
     Ok(guids)
 }
 
+/// 由协商码率与帧率推导 VBV 包络深度（比特数）
+///
+/// StreamingProfile 不变量保证 fps 落在 1..=240，除法不会 panic；饱和乘法
+/// 兜底超出 u32 包络的病态组合。
+pub(super) fn vbv_buffer_bits(bitrate: u32, fps: u32) -> u32 {
+    bitrate.saturating_div(fps).saturating_mul(VBV_FRAMES)
+}
+
 /// 编码配置的总装配：核验 `input_format`（主机 NV12 或显存 ABGR）、profile 与 P4
 /// 预设均在驱动标称支持之列（不支持即 fail-closed 报错并附支持列表，禁静默妥协）→ 取 P4
-/// 超低延迟预设 → 定制 CBR（无 B 帧、无限 GOP、按 codec 的 minQP/AQ、VBV=单帧比特、
+/// 超低延迟预设 → 定制 CBR（无 B 帧、无限 GOP、按 codec 的 minQP/AQ、VBV=5 帧比特、
 /// BT.709 VUI、Intra-Refresh 周期）→ `nvEncInitializeEncoder` 初始化编码器
 ///
 /// 输入约束：`profile` 须满足 `StreamingProfile` 不变量（fps/码率裸转 u32 不截断）；
@@ -417,9 +426,9 @@ pub(super) fn build_encoder_config(
     rc.set_enableAQ(u32::from(codec == VideoCodec::H264));
     rc.set_aqStrength(8);
 
-    let frame_size_bits = bitrate / fps; // 平均单帧比特数
-    rc.vbvBufferSize = frame_size_bits;
-    rc.vbvInitialDelay = frame_size_bits;
+    let vbv_bits = vbv_buffer_bits(bitrate, fps);
+    rc.vbvBufferSize = vbv_bits;
+    rc.vbvInitialDelay = vbv_bits;
     // 按当前帧率自适应 Intra-Refresh 周期：约 0.5s 刷新一轮
     match codec {
         VideoCodec::H264 => {
