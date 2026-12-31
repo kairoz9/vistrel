@@ -1,13 +1,25 @@
 package kairo.vistrel.capture;
 
 //? if vulkan_backend {
+import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
+import java.nio.IntBuffer;
 import kairo.vistrel.Constants;
+import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.vma.Vma;
 import org.lwjgl.util.vma.VmaAllocationCreateInfo;
+import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VK11;
+import org.lwjgl.vulkan.VkExternalImageFormatProperties;
 import org.lwjgl.vulkan.VkExternalMemoryImageCreateInfo;
+import org.lwjgl.vulkan.VkExternalMemoryProperties;
 import org.lwjgl.vulkan.VkImageCreateInfo;
+import org.lwjgl.vulkan.VkImageFormatProperties2;
+import org.lwjgl.vulkan.VkInstance;
+import org.lwjgl.vulkan.VkPhysicalDevice;
+import org.lwjgl.vulkan.VkPhysicalDeviceExternalImageFormatInfo;
+import org.lwjgl.vulkan.VkPhysicalDeviceImageFormatInfo2;
+import org.lwjgl.vulkan.VkPhysicalDeviceProperties;
 
 /**
  * 渲染线程上的一次 VRAM 导出作用域：作用域内创建的槽位纹理自动挂上外部显存导出标记，
@@ -24,6 +36,11 @@ public final class VramExportScope implements AutoCloseable {
      * 创建路径，也不会波及别的纹理分配。
      */
     private static final String LABEL_PREFIX = "Vistrel Vulkan Dedicated Frame ";
+    /**
+     * 槽位纹理格式与用途：导出校验与实际创建共用，避免两处漂移
+     */
+    static final int SLOT_FORMAT = VK10.VK_FORMAT_R8G8B8A8_UNORM;
+    static final int SLOT_USAGE = VK10.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK10.VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     private static final ThreadLocal<VramExportScope> CURRENT = new ThreadLocal<>();
     private final long exportPool;
     private final VramExportScope previous;
@@ -120,6 +137,74 @@ public final class VramExportScope implements AutoCloseable {
         return Constants.IS_WINDOWS
                 ? VK11.VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT
                 : VK11.VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    }
+
+    /**
+     * 构造期前置校验：当前物理设备须允许槽位纹理参数导出平台句柄类型
+     * （{@code VUID-VkImageCreateInfo-pNext-00990} 与 {@code EXPORTABLE}）。
+     *
+     * @param vulkanDevice 目标 Vulkan 后端
+     * @throws IllegalStateException 物理设备不可定位、查询失败或驱动不支持导出
+     */
+    static void validateExportableImageFormat(VulkanDevice vulkanDevice) {
+        int handleType = memoryHandleType();
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkPhysicalDevice physicalDevice = findPhysicalDevice(vulkanDevice, stack);
+            VkPhysicalDeviceExternalImageFormatInfo extInfo =
+                    VkPhysicalDeviceExternalImageFormatInfo.calloc(stack).sType$Default().handleType(handleType);
+            VkPhysicalDeviceImageFormatInfo2 formatInfo = VkPhysicalDeviceImageFormatInfo2
+                .calloc(stack)
+                .sType$Default()
+                .format(SLOT_FORMAT)
+                .type(VK10.VK_IMAGE_TYPE_2D)
+                .tiling(VK10.VK_IMAGE_TILING_OPTIMAL)
+                .usage(SLOT_USAGE)
+                .pNext(extInfo.address());
+            VkExternalImageFormatProperties extProps = VkExternalImageFormatProperties.calloc(stack).sType$Default();
+            VkImageFormatProperties2 formatProps =
+                    VkImageFormatProperties2.calloc(stack).sType$Default().pNext(extProps.address());
+            int res = VK11.vkGetPhysicalDeviceImageFormatProperties2(physicalDevice, formatInfo, formatProps);
+            if (res != VK10.VK_SUCCESS) {
+                throw new IllegalStateException("Failed to query external image format properties: vkResult=" + res);
+            }
+            VkExternalMemoryProperties ext = extProps.externalMemoryProperties();
+            if ((ext.compatibleHandleTypes() & handleType) == 0
+                    || (ext.externalMemoryFeatures() & VK11.VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) == 0) {
+                throw new IllegalStateException(
+                        "Driver does not support exporting handle type "
+                        + handleType
+                        + " (compatible: "
+                        + ext.compatibleHandleTypes()
+                        + ", features: "
+                        + ext.externalMemoryFeatures()
+                        + ")"
+                );
+            }
+        }
+    }
+
+    private static VkPhysicalDevice findPhysicalDevice(VulkanDevice vulkanDevice, MemoryStack stack) {
+        VkInstance vkInstance = vulkanDevice.instance().vkInstance();
+        IntBuffer pCount = stack.callocInt(1);
+        int res = VK10.vkEnumeratePhysicalDevices(vkInstance, pCount, null);
+        if (res != VK10.VK_SUCCESS || pCount.get(0) <= 0) {
+            throw new IllegalStateException("Failed to enumerate Vulkan physical devices: vkResult=" + res);
+        }
+        PointerBuffer devices = stack.callocPointer(pCount.get(0));
+        res = VK10.vkEnumeratePhysicalDevices(vkInstance, pCount, devices);
+        if (res != VK10.VK_SUCCESS) {
+            throw new IllegalStateException("Failed to enumerate Vulkan physical devices: vkResult=" + res);
+        }
+        String deviceName = vulkanDevice.getDeviceInfo().name();
+        VkPhysicalDeviceProperties props = VkPhysicalDeviceProperties.calloc(stack);
+        for (int i = 0; i < devices.remaining(); i++) {
+            VkPhysicalDevice candidate = new VkPhysicalDevice(devices.get(i), vkInstance);
+            VK10.vkGetPhysicalDeviceProperties(candidate, props);
+            if (deviceName.equals(props.deviceNameString())) {
+                return candidate;
+            }
+        }
+        throw new IllegalStateException("Cannot locate physical device for Vulkan backend: " + deviceName);
     }
 
     /**

@@ -45,11 +45,6 @@ pub struct QueueFamilyInfo {
     pub flags: vk::QueueFlags,
     /// 该族声明支持的视频编解码操作；非视频族为空
     pub video_codec_operations: vk::VideoCodecOperationFlagsKHR,
-    /// 该族时间戳的有效位数（`timestampValidBits`）；0 表示该族不能写时间戳
-    ///
-    /// 只在测试构建里采集：GPU 时间戳探针是性能剖析设施，生产路径不发查询。
-    #[cfg(test)]
-    pub timestamp_valid_bits: u32,
 }
 
 impl QueueFamilyInfo {
@@ -59,9 +54,19 @@ impl QueueFamilyInfo {
             && !self.video_codec_operations.is_empty()
     }
 
-    /// 该族是否支持指定的编码 codec
+    /// 该族是否支持指定的编码 codec，且可执行上传拷贝与 `COPY` 阶段提交等待
+    ///
+    /// 编码命令缓冲内会录制 `cmd_copy_buffer_to_image` / `cmd_copy_image`，
+    /// 提交时还以 `COPY` 阶段等待 CSC 信号量；按 §5.1 `VkQueueFlagBits` Note，
+    /// `GRAPHICS` / `COMPUTE` 队列隐含全部传输能力，故 `TRANSFER` 位在这类队列上是可选的，
+    /// 三者满足其一即满足 VUID-vkCmdCopyImage-commandBuffer-cmdpool 与
+    /// VUID-vkQueueSubmit2-stageMask-03870。
     pub fn supports_encode_of(&self, operation: vk::VideoCodecOperationFlagsKHR) -> bool {
-        self.supports_video_encode() && self.video_codec_operations.contains(operation)
+        self.supports_video_encode()
+            && self.flags.intersects(
+                vk::QueueFlags::TRANSFER | vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS,
+            )
+            && self.video_codec_operations.contains(operation)
     }
 }
 
@@ -434,26 +439,13 @@ impl VulkanInstance {
         device_name_of(&self.inner.properties)
     }
 
-    /// 支持指定编码 codec 的队列族；`None` 表示该设备无法编码这种 codec
+    /// 支持指定编码 codec、且带 `TRANSFER` 的队列族；`None` 表示该设备无法编码这种 codec
     pub fn video_encode_family(&self, operation: vk::VideoCodecOperationFlagsKHR) -> Option<u32> {
         self.inner
             .queue_families
             .iter()
             .find(|f| f.supports_encode_of(operation))
             .map(|f| f.index)
-    }
-
-    /// 指定队列族的时间戳有效位数；未知族按 0（不支持）返回
-    ///
-    /// 只服务测试构建的 GPU 时间戳探针：`vkCmdWriteTimestamp` 要求命令池所属队列族的
-    /// `timestampValidBits` 非零（VUID-vkCmdWriteTimestamp-timestampValidBits-00829）。
-    #[cfg(test)]
-    pub fn queue_family_timestamp_valid_bits(&self, index: u32) -> u32 {
-        self.inner
-            .queue_families
-            .iter()
-            .find(|f| f.index == index)
-            .map_or(0, |f| f.timestamp_valid_bits)
     }
 
     /// 通用计算队列族：优先选同时带 GRAPHICS 的族（避免落到视频专用族上）
@@ -558,11 +550,6 @@ unsafe fn snapshot_queue_families(
         .iter()
         .map(|p| p.queue_family_properties.queue_flags)
         .collect();
-    #[cfg(test)]
-    let timestamp_valid_bits: Vec<u32> = props
-        .iter()
-        .map(|p| p.queue_family_properties.timestamp_valid_bits)
-        .collect();
     drop(props);
 
     flags
@@ -572,8 +559,6 @@ unsafe fn snapshot_queue_families(
             index: index as u32,
             flags,
             video_codec_operations: video_props[index].video_codec_operations,
-            #[cfg(test)]
-            timestamp_valid_bits: timestamp_valid_bits[index],
         })
         .collect()
 }

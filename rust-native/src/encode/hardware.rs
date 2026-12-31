@@ -15,6 +15,15 @@ use std::sync::{Arc, LazyLock};
 
 use crate::encode::{VideoCodec, encoder::EncodeBackendKind};
 
+/// 硬件后端统一的 CBR 虚拟缓冲（VBV）深度（帧数）
+///
+/// WebRTC 实时串流要求超低延迟的码控包络：NVIDIA SDK 指南对超低延迟调优
+/// 推荐最紧包络，libwebrtc 封装层同样只取 1~5 帧深度。两后端均配合
+/// intra-refresh（约 0.5s 刷新一轮）、无周期性 IDR 突发，5 帧包络既有
+/// 突发容忍余量，又让拥塞缓解的延迟增幅有界。NVENC 与 Vulkan Video 统一
+/// 取该值，避免同一档位下两后端以不同码控深度竞争。
+pub(in crate::encode::hardware) const VBV_FRAMES: u32 = 5;
+
 /// 硬件探测结果：可用硬件后端、支持的 codec 集合与编码设备名
 ///
 /// 线上形状由 [`BackendCapability::to_wire_json`] 单点产出，协商回执的 `backends`

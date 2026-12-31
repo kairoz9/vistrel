@@ -11,10 +11,10 @@ use cudarc::driver::CudaContext;
 use super::cuda::PinnedHost;
 use super::dl::NvencDriver;
 use super::ffi::*;
-use super::session_params::{apply_refresh_and_level, build_encoder_config, open_encoder};
+use super::session_params::{
+    apply_refresh_and_level, build_encoder_config, open_encoder, vbv_buffer_bits,
+};
 use super::{BitstreamHandle, EncoderHandle, InputSpec, RegisteredResource};
-#[cfg(test)]
-use crate::encode::encoder::BackendStageTimings;
 use crate::encode::hardware::nvenc::nvfn;
 use crate::encode::hardware::nvenc::session_params::build_pic_params;
 use crate::encode::{EncodeStage, StageCell, StreamingProfile, VideoCodec};
@@ -104,6 +104,9 @@ struct DeviceInput {
 pub(crate) struct NvencSession {
     driver: NvencDriver,
     encoder: EncoderHandle,
+    /// 绑定到 NVENC 输入/输出端的 CUstream 句柄值；地址传给 `nvEncSetIOCudaStreams`，
+    /// 由后端持有的 `CudaStream` 负责实际生命周期
+    io_stream: CUstream,
     /// 空闲码流缓冲句柄。同步编码（提交即锁定）决定同时在途的至多一个：
     /// 「槽为空」即它正在 `submit` 的收尾守卫手里，互斥由 `&mut self` 表达
     spare_bitstream: Option<BitstreamHandle>,
@@ -113,8 +116,6 @@ pub(crate) struct NvencSession {
     codec: VideoCodec,
     config: Box<NV_ENC_CONFIG>,
     init_params: NV_ENC_INITIALIZE_PARAMS,
-    #[cfg(test)]
-    benchmark_stages: BackendStageTimings,
 }
 
 // SAFETY: 成员均为可跨线程移动的值——函数表是加载后只读的 'static 引用（Send/Sync
@@ -124,19 +125,13 @@ pub(crate) struct NvencSession {
 // Send 只用于装配点到编码 actor 的一次性所有权移交
 unsafe impl Send for NvencSession {}
 
-#[cfg(test)]
-impl NvencSession {
-    /// 上一帧各阶段耗时（全程由本会话在编码路径上写入）
-    pub(super) fn benchmark_stages(&self) -> BackendStageTimings {
-        self.benchmark_stages
-    }
-}
-
 impl Drop for NvencSession {
     fn drop(&mut self) {
         // 不存在「空 encoder」状态：`NvencSession` 只在 `nvEncOpenEncodeSessionEx` 成功之后
         // 才被构造，句柄非空由 `EncoderHandle::from_raw` 在构造处保证。
         //
+        // 先按官方要求 EOS 冲刷同步编码队列，再释放码流/输入资源
+        self.flush_eos();
         // 码流缓冲先销毁：`nvEncDestroyBitstreamBuffer` 不依赖 CUDA 上下文绑定，
         // 先做掉可以让后面的 NVENC 销毁区间更短
         if let Some(handle) = self.spare_bitstream.take()
@@ -198,27 +193,6 @@ impl NvencSession {
         let (config, init_params) =
             build_encoder_config(driver, &encoder, &profile, codec, buffer_format)?;
 
-        // 核心优化点：把专用 CUDA Stream 绑为 NVENC 输入与输出端，建立纯 GPU 硬件时间线。
-        // 绑定失败必须 fail-closed：退回 legacy default stream 后编码与流上没有隐式同步。
-        //
-        // 两件事都在本机实测过（RTX 5060 / 驱动 615.78.08）：
-        // 1. 参数确实是「指向 CUstream 的指针」——直接传 NULL 会让驱动 SIGSEGV；
-        //    FFmpeg 同样传 `&ctx->cu_stream`。
-        // 2. 驱动在调用期间读取并拷走句柄，返回后不再回读——绑定后把槽内容改写成
-        //    0xdeadbeef，后续编码仍正常。
-        // 因此栈槽够用，不需要定址存储；但必须保持「指针」形式。换驱动若出现
-        // 花屏/挂死，先重做上面两个探针再决定是否恢复定址槽。
-        let mut io_slot = io_stream;
-        let slot = &raw mut io_slot;
-        let set_streams = nvfn!(driver, nvEncSetIOCudaStreams);
-        unsafe {
-            // SAFETY: encoder 由本函数持有且存活；slot 在整个调用期间有效
-            let res = set_streams(encoder.as_raw(), slot as *mut c_void, slot as *mut c_void);
-            if res != NVENCSTATUS::NV_ENC_SUCCESS {
-                return Err(format!("nvEncSetIOCudaStreams failed: {res:?}"));
-            }
-        }
-
         // 主机帧块按 CUDADEVICEPTR 登记为编码输入（零拷贝，UVA 主机别名）。创建式
         // pSysMemBuffer 输入在本驱动上静默空编，禁用——理由见 `DeviceInput` 文档
         let mut device_inputs = Vec::new();
@@ -256,16 +230,67 @@ impl NvencSession {
         let session = Self {
             driver,
             encoder,
+            io_stream,
             spare_bitstream: None,
             device_inputs,
             profile,
             codec,
             config,
             init_params,
-            #[cfg(test)]
-            benchmark_stages: BackendStageTimings::default(),
         };
+        session.bind_io_stream()?;
         Ok(session)
+    }
+
+    /// 把专用 CUDA Stream 绑为 NVENC 输入与输出端，建立纯 GPU 硬件时间线
+    ///
+    /// 绑定失败必须 fail-closed：退回 legacy default stream 后编码与流上没有隐式同步。
+    /// 头文件仅声明该 API 支持 NVCUVID，非默认流路径依赖驱动行为；本机实测
+    /// （RTX 5060 / 驱动 615.78.08）确认参数是指向 CUstream 的指针（传 NULL 会
+    /// SIGSEGV，FFmpeg 同样传 `&ctx->cu_stream`），且驱动在调用期间拷走句柄值，
+    /// 因此把 `io_stream` 存为会话的稳定字段并传其地址
+    fn bind_io_stream(&self) -> Result<(), String> {
+        let slot = std::ptr::from_ref(&self.io_stream)
+            .cast_mut()
+            .cast::<c_void>();
+        let set_streams = nvfn!(self.driver, nvEncSetIOCudaStreams);
+        // SAFETY: encoder 由 self 持有且存活；slot 指向会话字段，在会话存续期间有效
+        unsafe {
+            let res = set_streams(self.encoder.as_raw(), slot, slot);
+            if res != NVENCSTATUS::NV_ENC_SUCCESS {
+                return Err(format!("nvEncSetIOCudaStreams failed: {res:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// 同步提交一次 EOS 冲刷编码队列
+    ///
+    /// SDK §5.1 要求 EOS 时 `NV_ENC_PIC_PARAMS` 除 `version` 与 `encodePicFlags` 外
+    /// 全部成员为 0，且无需输入或输出缓冲；同步模式下返回即冲刷完成。
+    /// 失败仅记录错误，后续资源释放照常推进
+    fn flush_eos(&mut self) {
+        let Some(encode_picture) = self.driver.api().nvEncEncodePicture else {
+            return;
+        };
+
+        // C 侧要求全零位初始化；结构含 1 起始枚举，不能以零值 assume_init
+        let mut pic_params = std::mem::MaybeUninit::<NV_ENC_PIC_PARAMS>::zeroed();
+        // SAFETY: encoder 由 self 独占持有且存活；pic_params 为全零 + version/EOS 的合法
+        // C 结构（SDK §5.1），调用期间字段指针有效
+        unsafe {
+            let ptr = pic_params.as_mut_ptr();
+            (*ptr).version = NV_ENC_PIC_PARAMS_VER;
+            (*ptr).encodePicFlags = NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_EOS as u32;
+            let res = encode_picture(self.encoder.as_raw(), ptr);
+            if res != NVENCSTATUS::NV_ENC_SUCCESS {
+                log::error!(
+                    "NVENC EOS 冲刷失败: {:?} ({})",
+                    res,
+                    last_error(self.driver, &self.encoder)
+                );
+            }
+        }
     }
 
     /// 重新配置编码器的帧率与码率
@@ -285,9 +310,9 @@ impl NvencSession {
         let mut candidate_config = *self.config;
         candidate_config.rcParams.averageBitRate = bitrate;
         candidate_config.rcParams.maxBitRate = bitrate;
-        let frame_size_bits = bitrate / fps;
-        candidate_config.rcParams.vbvBufferSize = frame_size_bits;
-        candidate_config.rcParams.vbvInitialDelay = frame_size_bits;
+        let vbv_bits = vbv_buffer_bits(bitrate, fps);
+        candidate_config.rcParams.vbvBufferSize = vbv_bits;
+        candidate_config.rcParams.vbvInitialDelay = vbv_bits;
         // Level 与 Intra-Refresh 波次随新档位重算，推导与构造期共用同一处实现。
         apply_refresh_and_level(
             self.codec,
@@ -429,7 +454,7 @@ impl NvencSession {
     /// 登记式输入的单帧编码：映射 → 提交 → 锁定 → 拷出 → 解映射
     ///
     /// 映射失败只归还码流句柄；成功后整段在途由 [`InflightEncode`] 扛着。
-    /// `spec` 的 pitch 由调用方按输入形态给定（CUDA 数组为 0，主机帧为宽度），
+    /// `spec` 的 pitch 由调用方按输入形态给定（CUDA 数组为 width * 4，主机帧为宽度），
     /// 像素格式以驱动回填为准。
     fn encode_mapped(
         &mut self,
@@ -449,11 +474,6 @@ impl NvencSession {
         let mut map_params: NV_ENC_MAP_INPUT_RESOURCE = unsafe { std::mem::zeroed() };
         map_params.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
         map_params.registeredResource = registered.as_raw();
-
-        #[cfg(test)]
-        {
-            self.benchmark_stages = BackendStageTimings::default();
-        }
         unsafe {
             // SAFETY: registered 由调用方持有且尚未注销
             let res = map(self.encoder.as_raw(), &mut map_params);
@@ -481,8 +501,6 @@ impl NvencSession {
             &mut pic_params,
             Some(mapped_ptr),
             stage,
-            #[cfg(test)]
-            &mut self.benchmark_stages,
         );
         self.recycle_bitstream(handle);
         probe_slow_encode(encode_started);
@@ -492,9 +510,8 @@ impl NvencSession {
 
     /// 显存槽位路径：每帧映射外部资源、编码后解映射
     ///
-    /// 主机帧走 [`Self::encode_host`]——同为登记式输入，但每帧映射时保留行距。
-    /// `spec.pitch` 在此被忽略：CUDA 数组输入不接受行距，`pic_params` 的
-    /// `inputPitch` 必须为 0。
+    /// `spec.pitch` 保持调用方给出的 `width * 4`（与 `register_resource.pitch` 一致），
+    /// 供 `NV_ENC_PIC_PARAMS::inputPitch` 使用；像素格式以驱动回填为准。
     pub(super) fn encode_from_resource(
         &mut self,
         registered: RegisteredResource,
@@ -503,8 +520,6 @@ impl NvencSession {
         frame_idx: u64,
         stage: &StageCell,
     ) -> Result<(Vec<u8>, bool), String> {
-        // CUDA 数组输入不吃行距
-        let spec = InputSpec { pitch: 0, ..spec };
         self.encode_mapped(registered, spec, force_idr, frame_idx, stage)
     }
 
@@ -568,7 +583,6 @@ pub(super) fn encode_and_lock(
     pic_params: &mut NV_ENC_PIC_PARAMS,
     mapped: Option<*mut c_void>,
     stage: &StageCell,
-    #[cfg(test)] stages: &mut BackendStageTimings,
 ) -> Result<(Vec<u8>, bool), String> {
     let encode_picture = nvfn!(driver, nvEncEncodePicture);
     let lock_bitstream = nvfn!(driver, nvEncLockBitstream);
@@ -584,8 +598,6 @@ pub(super) fn encode_and_lock(
     };
 
     // 1. 提交编码（失败路径直接返回，收尾交给 inflight 的 Drop）
-    #[cfg(test)]
-    let submit_start = std::time::Instant::now();
     stage.set(EncodeStage::EncodeSubmit);
     let res = unsafe {
         // SAFETY: pic_params 完全初始化且 outputBitstream 为刚取出的有效句柄；
@@ -598,10 +610,6 @@ pub(super) fn encode_and_lock(
             res,
             last_error(driver, encoder)
         ));
-    }
-    #[cfg(test)]
-    {
-        stages.submit_ns = submit_start.elapsed().as_nanos() as u64;
     }
 
     // 2. 锁定输出码流（阻塞至本帧完成）
@@ -622,18 +630,11 @@ pub(super) fn encode_and_lock(
     lock_params.version = NV_ENC_LOCK_BITSTREAM_VER;
     lock_params.outputBitstream = handle.as_raw();
 
-    #[cfg(test)]
-    let lock_start = std::time::Instant::now();
-
     stage.set(EncodeStage::LockBitstream);
     let res = unsafe {
         // SAFETY: outputBitstream 为刚提交过编码的有效码流缓冲
         lock_bitstream(inflight.encoder.as_raw(), &mut lock_params)
     };
-    #[cfg(test)]
-    {
-        stages.wait_ns = lock_start.elapsed().as_nanos() as u64;
-    }
 
     if res == NVENCSTATUS::NV_ENC_ERR_NEED_MORE_INPUT {
         return Err("nvEncLockBitstream returned NEED_MORE_INPUT in blocking mode".into());

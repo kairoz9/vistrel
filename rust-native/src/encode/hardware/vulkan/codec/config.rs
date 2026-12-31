@@ -15,6 +15,7 @@ use super::SequenceConfig;
 use super::caps::CodecCaps;
 use super::level_to_vk;
 use super::rate_control::{CodingControl, RateControlLimits};
+use crate::encode::hardware::VBV_FRAMES;
 use crate::encode::{StreamingProfile, VideoCodec, nv12_len};
 
 /// 编码输入图格式：NV12（两平面 4:2:0）
@@ -25,9 +26,6 @@ const PICTURE_FORMAT: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
 /// 不能取 16 位的 65535——驱动一旦静默忽略 intra-refresh，解码错误会残留到下一个 IDR。
 const INTRA_REFRESH_GOP: u32 = 4095;
 
-/// 默认 CBR 虚拟缓冲长度（毫秒）
-const DEFAULT_VBV_MS: u32 = 500;
-
 /// 会话级策略：调用方希望怎么编码，与驱动能力无关
 #[derive(Debug, Clone, Copy)]
 pub struct EncodePolicy {
@@ -35,8 +33,8 @@ pub struct EncodePolicy {
     pub intra_refresh: IntraRefreshPolicy,
     /// GOP 长度策略
     pub gop: GopPolicy,
-    /// CBR 虚拟缓冲长度（毫秒）
-    pub vbv_ms: u32,
+    /// CBR 虚拟缓冲深度（帧数）
+    pub vbv_frames: u32,
 }
 
 impl Default for EncodePolicy {
@@ -44,7 +42,7 @@ impl Default for EncodePolicy {
         Self {
             intra_refresh: IntraRefreshPolicy::Prefer,
             gop: GopPolicy::Auto,
-            vbv_ms: DEFAULT_VBV_MS,
+            vbv_frames: VBV_FRAMES,
         }
     }
 }
@@ -87,6 +85,7 @@ pub struct SessionConfig {
     bitrate_bps: u64,
     gop_length: u32,
     intra_refresh_cycle: Option<u32>,
+    intra_refresh_mode: Option<vk::VideoEncodeIntraRefreshModeFlagsKHR>,
     gop_remaining_frames: bool,
     feedback_has_overrides: bool,
     std_header_version: vk::ExtensionProperties,
@@ -118,6 +117,7 @@ impl SessionConfig {
             active_references,
         };
 
+        let available_mode = caps.intra_refresh.mode();
         let intra_refresh_cycle = match policy.intra_refresh {
             IntraRefreshPolicy::Disable => None,
             IntraRefreshPolicy::Prefer => {
@@ -143,6 +143,7 @@ impl SessionConfig {
                 Some(cycle)
             }
         };
+        let intra_refresh_mode = intra_refresh_cycle.and(available_mode);
 
         let gop_length = match policy.gop {
             GopPolicy::Fixed(gop) if gop >= 2 => gop,
@@ -158,8 +159,14 @@ impl SessionConfig {
             }
         };
 
+        // 码控层按毫秒消费 VBV 包络，帧深度按 ×1000/fps 换算
+        if policy.vbv_frames == 0 {
+            return Err(format!("VBV 深度必须 ≥ 1 帧，收到 {}", policy.vbv_frames));
+        }
+        let vbv_ms = u32::try_from(u64::from(policy.vbv_frames) * 1000 / u64::from(fps))
+            .map_err(|_| format!("VBV 深度 {} 帧过大，无法换算为毫秒包络", policy.vbv_frames))?;
         let rate_limits =
-            RateControlLimits::new(caps.max_bitrate, caps.specific.quant_range(), policy.vbv_ms);
+            RateControlLimits::new(caps.max_bitrate, caps.specific.quant_range(), vbv_ms);
         let requested_bitrate = profile.bitrate() as u64;
         let bitrate_bps = rate_limits.clamp_bitrate(requested_bitrate);
         if bitrate_bps != requested_bitrate {
@@ -227,6 +234,7 @@ impl SessionConfig {
             bitrate_bps,
             gop_length,
             intra_refresh_cycle,
+            intra_refresh_mode,
             gop_remaining_frames: caps.wants_gop_remaining_frames(),
             feedback_has_overrides: caps
                 .feedback_flags
@@ -277,6 +285,10 @@ impl SessionConfig {
 
     pub fn intra_refresh_cycle(&self) -> Option<u32> {
         self.intra_refresh_cycle
+    }
+
+    pub fn intra_refresh_mode(&self) -> Option<vk::VideoEncodeIntraRefreshModeFlagsKHR> {
+        self.intra_refresh_mode
     }
 
     pub fn gop_remaining_frames(&self) -> bool {
@@ -349,7 +361,7 @@ mod tests {
 
     fn with_intra_refresh(mut caps: CodecCaps) -> CodecCaps {
         caps.intra_refresh = IntraRefreshCaps {
-            modes: vk::VideoEncodeIntraRefreshModeFlagsKHR::PER_PICTURE_PARTITION,
+            modes: vk::VideoEncodeIntraRefreshModeFlagsKHR::BLOCK_BASED,
             max_cycle_duration: 120,
             max_active_reference_pictures: 1,
         };
@@ -411,6 +423,10 @@ mod tests {
 
         let with_feature = build(&caps, &policy, true).expect("配置应成立");
         assert_eq!(with_feature.intra_refresh_cycle(), Some(30), "周期取 fps/2");
+        assert_eq!(
+            with_feature.intra_refresh_mode(),
+            Some(vk::VideoEncodeIntraRefreshModeFlagsKHR::BLOCK_BASED)
+        );
         assert_eq!(with_feature.gop_length(), INTRA_REFRESH_GOP);
     }
 

@@ -15,13 +15,8 @@ mod encoder;
 mod image;
 mod session;
 mod sync;
-/// 显存槽位导出侧替身：只有 `encode::perf` 的性能矩阵消费它，生产构建里不存在
-#[cfg(test)]
-pub(crate) mod vram_export;
 mod vram_slot;
 
-#[cfg(test)]
-use crate::encode::encoder::BackendStageTimings;
 use crate::encode::encoder::{EncodeBackendKind, VideoEncodeBackend};
 use crate::encode::hardware::slots::{SlotTable, VramSlotDescriptor, ensure_batch_geometry};
 use crate::encode::pool::{HOST_SLOT_BYTES, HostBlock, POOL_DEPTH};
@@ -298,6 +293,9 @@ impl VideoEncodeBackend for VulkanVideoBackend {
 
     /// 批量导入外部显存槽位并导入为 Vulkan Image/ImageView 与时间线信号量
     fn import_vram_slots(&mut self, descriptors: &mut [VramSlotDescriptor]) -> Result<(), String> {
+        if self.device.is_poisoned() {
+            return Err("设备因等待超时毒化，须整体重建后再导入显存槽位".to_string());
+        }
         // 槽位可以是编码尺寸，也可以是采集尺寸（CSC 按源尺寸夹取，把补齐边复制出来）。
         // 其余尺寸没有这套保证，注册期一次拦下，让采集侧直接降级到 CPU 回读，而不是逐帧
         // 失败 30 次后被断路器踢掉——后者会让第一秒的画面白丢
@@ -315,6 +313,9 @@ impl VideoEncodeBackend for VulkanVideoBackend {
 
     /// 清空显存槽位表并释放底层显存资源
     fn clear_vram_slots(&mut self) {
+        if self.device.is_poisoned() {
+            return;
+        }
         self.slots.clear();
     }
 
@@ -332,11 +333,11 @@ impl VideoEncodeBackend for VulkanVideoBackend {
     /// 编码逐帧同步：`encode` 在时间线信号量上等到 2s 上限才返回码流，返回时没有在途
     /// 任务，所以正常路径下这里无须等任何东西。
     ///
-    /// 不在这里 `device_wait_idle`：毒化时那会阻塞到那个卡住的提交有个结果（设备已
-    /// lost 时可能就是不返回），代价比保留资源更大。
+    /// 不在这里 `device_wait_idle`：毒化时那会阻塞到那个卡住的提交有个结果；整套
+    /// 对象图已隔离至进程退出，既不等待也不销毁在途资源（见 `submit` 模块文档）。
     fn drain(&mut self) -> Result<(), String> {
-        if self.encoder.is_poisoned() {
-            return Err("编码器因等待超时毒化：仍有在途命令缓冲".to_string());
+        if self.device.is_poisoned() || self.encoder.is_poisoned() {
+            return Err("设备因等待超时毒化：仍有在途命令缓冲，须整体重建".to_string());
         }
         Ok(())
     }
@@ -346,6 +347,9 @@ impl VideoEncodeBackend for VulkanVideoBackend {
         new_profile: StreamingProfile,
         new_codec: VideoCodec,
     ) -> Result<Vec<HostBlock>, String> {
+        if self.device.is_poisoned() {
+            return Err("设备因等待超时毒化，须整体重建后端后再重配".to_string());
+        }
         // 几何与 codec 都没变：coded extent、DPB、SPS 全部仍然有效，只有码控参数要更新。
         //
         // **绝不能重建会话**。重建会清空显存槽位表，而采集侧在尺寸不变时不会重建
@@ -436,20 +440,6 @@ impl VideoEncodeBackend for VulkanVideoBackend {
             }
         }
     }
-
-    #[cfg(test)]
-    fn benchmark_stages(&self) -> BackendStageTimings {
-        let timings = self.encoder.last_timings();
-        BackendStageTimings {
-            input_copy_ns: timings.stage_ns,
-            submit_ns: timings.submit_ns,
-            wait_ns: timings.wait_fence_ns,
-            gpu_scope_ns: timings.gpu_scope_ns,
-            gpu_encode_ns: timings.gpu_encode_ns,
-            gpu_frame_ns: timings.gpu_frame_ns,
-            ..BackendStageTimings::default()
-        }
-    }
 }
 
 /// 帧块：Vulkan 持久映射的 host-visible 缓冲（TRANSFER_SRC）
@@ -457,8 +447,8 @@ impl VideoEncodeBackend for VulkanVideoBackend {
 /// 必须分配在**编码器自己的设备**上：GPU 拷贝的源缓冲与命令缓冲必须同属一个 `VkDevice`。
 /// 整批分配失败时已分配的块随 `?` 逆序释放（`HostBuffer` 的 RAII 负责）。
 ///
-/// 堆选 `HOST_CACHED`（类型 3）：池写带宽 micro-benchmark（`pool_write_memory_bandwidth_probe`）
-/// 实测 CACHED 堆 + 既有流式 NT 写是全组合最快（871µs/14.4MiB vs 默认堆 1447µs，-40%）；
+/// 堆选 `HOST_CACHED`（类型 3）：池写带宽实测 CACHED 堆 + 既有流式 NT 写是全组合最快
+/// （871µs/14.4MiB vs 默认堆 1447µs，-40%）；
 /// 全管线 A/B 收益被运行期内存控制器争用压缩（1080p -6%、1440p 持平），但无回归且
 /// 隔离优势明确，故采用。写路径不动：`copy_streaming` 的 128B 四寄存器流水快于单发 NT。
 fn allocate_host_frames(device: &VideoDevice) -> Result<Vec<HostBlock>, String> {

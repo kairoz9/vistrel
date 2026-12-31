@@ -12,6 +12,7 @@
 
 use std::ffi::{CString, c_char};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // `push` 是 `TaggedStructure` trait 的方法，不导入就无法链 pNext
 use ash::vk::{self, TaggedStructure};
@@ -80,14 +81,8 @@ struct DeviceInner {
     /// 走哪条通路下发 push descriptor
     push_descriptor: PushDescriptor,
     enabled_extensions: Vec<&'static str>,
-    /// 视频编码队列族的时间戳有效位数；0 表示该族不能写时间戳
-    ///
-    /// 只在测试构建里采集：GPU 时间戳探针是性能剖析设施，生产路径不发查询。
-    #[cfg(test)]
-    timestamp_valid_bits: u32,
-    /// 时间戳每 tick 的纳秒数（`VkPhysicalDeviceLimits::timestampPeriod`）
-    #[cfg(test)]
-    timestamp_period_ns: f32,
+    /// 等待超时后存在在途命令缓冲：整套对象图隔离至进程退出，禁止等待、销毁与复用
+    poisoned: AtomicBool,
     /// 测试并发闸：`DeviceInner::drop` 先销毁 `VkDevice`，字段析构时才归还闸位
     #[cfg(test)]
     #[allow(dead_code)]
@@ -96,6 +91,11 @@ struct DeviceInner {
 
 impl Drop for DeviceInner {
     fn drop(&mut self) {
+        if self.poisoned.load(Ordering::Acquire) {
+            // 保留一份实例引用，使实例亦随设备图一并隔离，不触发 vkDestroyInstance
+            std::mem::forget(self.instance.clone());
+            return;
+        }
         // SAFETY: device 由 `VideoDevice::new` 创建且只在此处销毁一次；此时所有
         // 依赖该设备的子对象（会话、图像、队列）都已随各自的 Arc 引用先行释放
         unsafe {
@@ -115,9 +115,8 @@ impl VideoDevice {
     /// `synchronization2` feature 位，可选能力（外部内存/信号量、intra-refresh、
     /// push descriptor）只在驱动声明时启用
     ///
-    /// codec 无编码队列族、缺必需扩展或 synchronization2 缺位即报错；AV1 feature
-    /// 位缺失不阻断（告警后由上层决定是否降级 NVENC）。Clone 共享同一设备句柄，
-    /// 销毁随最后一个 Arc 引用发生
+    /// codec 无可用编码队列族、缺必需扩展、synchronization2 缺位或 AV1 feature
+    /// 位缺失即报错，由上层降级。Clone 共享同一设备句柄，销毁随最后一个 Arc 引用发生
     pub fn new(instance: &VulkanInstance, codec: VideoCodec) -> Result<Self, String> {
         #[cfg(test)]
         let gpu_slot = crate::encode::hardware::testing::GpuSlot::vulkan();
@@ -126,7 +125,7 @@ impl VideoDevice {
         // 1. 队列族按 codec 查。同一个族也可能同时带 COMPUTE，那就只建一条队列
         let video_family = instance
             .video_encode_family(codec_encode_operation(codec))
-            .ok_or_else(|| format!("{codec:?} 没有可用的编码队列族"))?;
+            .ok_or_else(|| format!("{codec:?} 没有同时支持传输能力的可用编码队列族"))?;
         let compute_family = instance
             .compute_family()
             .ok_or_else(|| "没有可用的计算队列族".to_string())?;
@@ -220,8 +219,8 @@ impl VideoDevice {
             intra_features.video_encode_intra_refresh = vk::TRUE;
         }
 
-        // 驱动声明支持才启用；缺失时只告警，由上层决定是否降级
-        codec_features.finish();
+        // AV1 extension 已声明但 feature 位为假时 fail-closed；H.264/H.265 无额外 feature
+        codec_features.finish()?;
 
         // 3. 每个用到的队列族各取一条队列
         let mut families = vec![video_family];
@@ -286,14 +285,6 @@ impl VideoDevice {
         // 这里只做转存；查询与启用必须使用同一份数据，否则会「查到支持但没开启」
         let intra_refresh = intra_refresh_supported;
 
-        // GPU 时间戳探针的两项准入：队列族的 validBits 决定能不能写时间戳，
-        // `timestampPeriod` 决定 tick 怎么折算成纳秒。两者在建设备前就能读到，
-        // 存下来避免逐帧再查
-        #[cfg(test)]
-        let timestamp_valid_bits = instance.queue_family_timestamp_valid_bits(video_family);
-        #[cfg(test)]
-        let timestamp_period_ns = instance.properties().limits.timestamp_period;
-
         // CSC 输出平面的 storage image 格式能力。逐格式查，不假设「有 R8 就有 R8G8」
         let storage_formats = StorageFormatSupport {
             // SAFETY: 纯查询，pd 来自同一 instance 且此刻有效
@@ -352,10 +343,7 @@ impl VideoDevice {
                 max_push_descriptors,
                 push_descriptor,
                 enabled_extensions: extensions,
-                #[cfg(test)]
-                timestamp_valid_bits,
-                #[cfg(test)]
-                timestamp_period_ns,
+                poisoned: AtomicBool::new(false),
                 #[cfg(test)]
                 gpu_slot,
             }),
@@ -458,6 +446,34 @@ impl VideoDevice {
         &self.inner.device
     }
 
+    /// 未毒化时返回设备句柄；毒化后所有销毁路径借此统一短路
+    pub(crate) fn live_device(&self) -> Option<&ash::Device> {
+        (!self.is_poisoned()).then_some(&self.inner.device)
+    }
+
+    /// 校验协议传来的导出侧 `memoryTypeIndex` 在本设备合法且被图像需求允许
+    ///
+    /// 不透明句柄不可反查内存类型（VUID-00666 / -00674），且 VUID-01742/01743
+    /// 要求导入侧原样使用导出侧的索引。
+    pub(crate) fn validate_imported_memory_type(
+        &self,
+        index: u32,
+        memory_type_bits: u32,
+    ) -> Result<u32, String> {
+        if index >= self.inner.memory_properties.memory_type_count {
+            return Err(format!(
+                "导出侧 memoryTypeIndex {index} 超出设备内存类型数 {}",
+                self.inner.memory_properties.memory_type_count
+            ));
+        }
+        if memory_type_bits & (1 << index) == 0 {
+            return Err(format!(
+                "导出侧 memoryTypeIndex {index} 不在图像需求的 memoryTypeBits {memory_type_bits:#x} 内"
+            ));
+        }
+        Ok(index)
+    }
+
     /// 建一块主机可见、一致的缓冲并**立刻映射一次**，映射持续到析构
     ///
     /// 见 [`HostBuffer`]。
@@ -518,6 +534,10 @@ impl VideoDevice {
         self.inner.instance.instance()
     }
 
+    pub(crate) fn physical_device(&self) -> vk::PhysicalDevice {
+        self.inner.instance.physical_device()
+    }
+
     pub fn video_queue(&self) -> vk::Queue {
         self.inner.video_queue
     }
@@ -532,18 +552,6 @@ impl VideoDevice {
 
     pub fn compute_queue_family(&self) -> u32 {
         self.inner.compute_queue_family
-    }
-
-    /// 视频编码队列族的时间戳有效位数；0 表示该族不允许写时间戳
-    #[cfg(test)]
-    pub fn timestamp_valid_bits(&self) -> u32 {
-        self.inner.timestamp_valid_bits
-    }
-
-    /// 时间戳每 tick 的纳秒数
-    #[cfg(test)]
-    pub fn timestamp_period_ns(&self) -> f32 {
-        self.inner.timestamp_period_ns
     }
 
     #[cfg(test)]
@@ -613,6 +621,16 @@ impl VideoDevice {
     /// 为假时**绝不能**往编码命令里挂 `VkVideoEncodeIntraRefreshInfoKHR`。
     pub fn supports_intra_refresh(&self) -> bool {
         self.inner.intra_refresh
+    }
+
+    /// 标记本设备存在在途超时提交，须整体重建而非复用
+    pub(crate) fn mark_poisoned(&self) {
+        self.inner.poisoned.store(true, Ordering::Release);
+    }
+
+    /// 设备是否已因等待超时毒化；为真时整套对象图隔离
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.inner.poisoned.load(Ordering::Acquire)
     }
 
     /// 按 requirements 的 type bits 与属性要求选内存类型

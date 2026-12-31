@@ -48,20 +48,45 @@ pub(in crate::encode::hardware::vulkan) fn picture_resource(
         .image_view_binding(view)
 }
 
-/// 本帧的 intra-refresh 参数；`None` 表示未启用
+/// 本帧的 intra-refresh 标志与参数
 ///
-/// KEY / IDR 帧全帧内，索引固定为 0；其余帧按周期推进（见 `finish_frame`）。
-/// 周期必须与建会话时选定的一致，否则驱动按它切分条带、我们按另一个周期推进，
-/// 会有区域永远轮不到刷新。
-pub(in crate::encode::hardware::vulkan) fn intra_refresh_info<'a>(
-    cycle: Option<u32>,
-    index: u32,
-) -> Option<vk::VideoEncodeIntraRefreshInfoKHR<'a>> {
-    cycle.map(|cycle| {
-        vk::VideoEncodeIntraRefreshInfoKHR::default()
-            .intra_refresh_cycle_duration(cycle)
-            .intra_refresh_index(index)
-    })
+/// IDR / KEY 帧全帧内，既不置 `INTRA_REFRESH` 标志也不挂 `VideoEncodeIntraRefreshInfoKHR`；
+/// 其余帧按周期推进（见 `finish_frame`）。周期必须与建会话时选定的一致。
+pub(in crate::encode::hardware::vulkan) struct IntraRefresh {
+    info: Option<vk::VideoEncodeIntraRefreshInfoKHR<'static>>,
+}
+
+impl IntraRefresh {
+    pub(in crate::encode::hardware::vulkan) fn new(
+        cycle: Option<u32>,
+        index: u32,
+        is_idr: bool,
+    ) -> Self {
+        let info = if is_idr {
+            None
+        } else {
+            cycle.map(|cycle| {
+                vk::VideoEncodeIntraRefreshInfoKHR::default()
+                    .intra_refresh_cycle_duration(cycle)
+                    .intra_refresh_index(index)
+            })
+        };
+        Self { info }
+    }
+
+    pub(in crate::encode::hardware::vulkan) fn flags(&self) -> vk::VideoEncodeFlagsKHR {
+        if self.info.is_some() {
+            vk::VideoEncodeFlagsKHR::INTRA_REFRESH
+        } else {
+            vk::VideoEncodeFlagsKHR::empty()
+        }
+    }
+
+    pub(in crate::encode::hardware::vulkan) fn info_mut(
+        &mut self,
+    ) -> Option<&mut vk::VideoEncodeIntraRefreshInfoKHR<'static>> {
+        self.info.as_mut()
+    }
 }
 
 /// 组装 begin 作用域的槽位列表：历史参考槽按真实槽号在前，setup 槽以 -1 追加
@@ -164,32 +189,12 @@ pub struct VulkanEncoder {
     /// 下一帧的 intra-refresh 索引，按周期循环
     pub(in crate::encode::hardware::vulkan) intra_refresh_index: u32,
     query_pool: vk::QueryPool,
-    /// GPU 时间戳查询池；队列族不支持时间戳或非测试构建时为 `None`
-    #[cfg(test)]
-    ts_pool: Option<vk::QueryPool>,
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     timeline_sem: vk::Semaphore,
     timeline_value: u64,
     /// 等待超时的永久毒化标记（毒化后的行为约束与拆构风险见 `submit` 子模块文档）
     poisoned: bool,
-    #[cfg(test)]
-    last_timings: FrameProfileTimings,
-}
-
-/// 帧编码内部关键阶段耗时记录（仅在测试和性能剖析中使用）
-#[cfg(test)]
-#[derive(Default, Debug, Clone, Copy)]
-pub struct FrameProfileTimings {
-    pub stage_ns: u64,
-    pub submit_ns: u64,
-    pub wait_fence_ns: u64,
-    /// GPU 侧整个视频编码作用域的耗时（不含上传与屏障）
-    pub gpu_scope_ns: u64,
-    /// GPU 侧 `vkCmdEncodeVideoKHR` 本身的耗时
-    pub gpu_encode_ns: u64,
-    /// 整帧 GPU 工作：命令缓冲开头到编码作用域结束，含输入图上传与 CSC
-    pub gpu_frame_ns: u64,
 }
 
 impl VulkanEncoder {
@@ -286,21 +291,9 @@ impl VulkanEncoder {
         nv12: &[u8],
         force_idr: bool,
     ) -> Result<(Vec<u8>, bool), String> {
-        #[cfg(test)]
-        let t_stage = std::time::Instant::now();
         self.image.stage(nv12)?;
-        #[cfg(test)]
-        {
-            self.last_timings.stage_ns = t_stage.elapsed().as_nanos() as u64;
-        }
         self.pending_upload = Some(PendingUpload::Staging);
         self.encode_prepared(force_idr)
-    }
-
-    /// 最近一帧的阶段耗时（测试/剖析用）
-    #[cfg(test)]
-    pub fn last_timings(&self) -> FrameProfileTimings {
-        self.last_timings
     }
 
     /// 从生产者已写好的主机缓冲编码一帧：零 CPU 拷贝（主机帧池的 Vulkan 块）

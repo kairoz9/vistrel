@@ -121,25 +121,26 @@ impl CscBuildGuard {
 
 impl Drop for CscBuildGuard {
     fn drop(&mut self) {
-        // 构造期没有提交过任何命令，不需要 `device_wait_idle`。
-        // SAFETY: 句柄均由本守卫在构造期创建且尚未交出，此处各销毁一次；
-        // 命令缓冲随命令池一并回收
-        unsafe {
-            let device = self.device.device();
-            if let Some(semaphore) = self.semaphore.take() {
-                device.destroy_semaphore(semaphore, None);
-            }
-            if let Some(pool) = self.pool.take() {
-                device.destroy_command_pool(pool, None);
-            }
-            if let Some(pipeline) = self.pipeline.take() {
-                device.destroy_pipeline(pipeline, None);
-            }
-            if let Some(layout) = self.pipeline_layout.take() {
-                device.destroy_pipeline_layout(layout, None);
-            }
-            if let Some(set_layout) = self.set_layout.take() {
-                device.destroy_descriptor_set_layout(set_layout, None);
+        // 构造期没有提交过任何命令，不需要 `device_wait_idle`
+        if let Some(device) = self.device.live_device() {
+            // SAFETY: 句柄均由本守卫在构造期创建且尚未交出，此处各销毁一次；
+            // 命令缓冲随命令池一并回收
+            unsafe {
+                if let Some(semaphore) = self.semaphore.take() {
+                    device.destroy_semaphore(semaphore, None);
+                }
+                if let Some(pool) = self.pool.take() {
+                    device.destroy_command_pool(pool, None);
+                }
+                if let Some(pipeline) = self.pipeline.take() {
+                    device.destroy_pipeline(pipeline, None);
+                }
+                if let Some(layout) = self.pipeline_layout.take() {
+                    device.destroy_pipeline_layout(layout, None);
+                }
+                if let Some(set_layout) = self.set_layout.take() {
+                    device.destroy_descriptor_set_layout(set_layout, None);
+                }
             }
         }
     }
@@ -614,6 +615,33 @@ impl ColorConverter {
         self.pending = false;
     }
 
+    /// 消费已 signal 但从未被编码提交等待的二值信号量
+    ///
+    /// 仅在 `compute_queue` 已等待空闲后调用：一次空提交带该信号量的 wait 操作，
+    /// 使其回到未触发态（§7.4.2、VUID-vkQueueSubmit2-semaphore-03868）；
+    /// `vkQueueWaitIdle` 本身不复位二值信号量。
+    pub fn consume_pending(&mut self) -> Result<(), String> {
+        if !self.pending {
+            return Ok(());
+        }
+        let waits = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.semaphore)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let submit = vk::SubmitInfo2::default().wait_semaphore_infos(&waits);
+        // SAFETY: compute_queue 已等待空闲，本转换器的 signal 操作已执行且尚未被等待；
+        // submit/waits 在调用期间存活，synchronization2 已启用，ALL_COMMANDS 对计算队列合法
+        unsafe {
+            self.device.device().queue_submit2(
+                self.device.compute_queue(),
+                &[submit],
+                vk::Fence::null(),
+            )
+        }
+        .map_err(|e| format!("复位 CSC 二值信号量失败: {e:?}"))?;
+        self.pending = false;
+        Ok(())
+    }
+
     /// 提交已录制的 CSC 命令；`wait` 是生产侧的时间线信号量，非空时由 GPU 先等它
     ///
     /// 等待挂在**计算队列**上而不是主机上：CSC 是读源图的一方，挡住它就够，后面的编码
@@ -751,15 +779,16 @@ impl ColorConverter {
 
 impl Drop for ColorConverter {
     fn drop(&mut self) {
-        let device = self.device.device();
-        unsafe {
-            // SAFETY: 各句柄均由本结构在 new 中创建且尚未销毁，此处各销毁一次；
-            // OwnedImage 的 Drop 会再各自销毁图像与显存
-            let _ = device.device_wait_idle();
-            device.destroy_semaphore(self.semaphore, None);
-            device.destroy_command_pool(self.pool, None);
-            device.destroy_pipeline(self.pipeline, None);
-            device.destroy_pipeline_layout(self.pipeline_layout, None);
+        // 先等设备空闲再逆序销毁；OwnedImage 的 Drop 同理
+        if let Some(device) = self.device.live_device() {
+            unsafe {
+                // SAFETY: 各句柄均由本结构在 new 中创建且尚未销毁，此处各销毁一次
+                let _ = device.device_wait_idle();
+                device.destroy_semaphore(self.semaphore, None);
+                device.destroy_command_pool(self.pool, None);
+                device.destroy_pipeline(self.pipeline, None);
+                device.destroy_pipeline_layout(self.pipeline_layout, None);
+            }
         }
     }
 }

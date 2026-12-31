@@ -12,7 +12,7 @@
 //! 全程只读，不创建 `VkDevice`，不分配显存。
 
 // `push` 是 `TaggedStructure` trait 的方法，不导入就无法链 pNext
-use ash::vk;
+use ash::vk::{self, TaggedStructure};
 
 use super::super::context::VulkanInstance;
 use super::CodecSpecific;
@@ -25,6 +25,8 @@ pub(super) const INTRA_REFRESH_EXTENSION: &str = "VK_KHR_video_encode_intra_refr
 pub struct CodecCaps {
     /// 该 codec 的编码队列族（按 codec 分别查询，不同 codec 可能落在不同族）
     pub queue_family: Option<u32>,
+    /// 驱动要求的最小编码几何
+    pub min_coded_extent: vk::Extent2D,
     pub max_coded_extent: vk::Extent2D,
     /// 图像分配上限（`VkPhysicalDeviceLimits::maxImageDimension2D`），两轴相同
     ///
@@ -66,13 +68,24 @@ pub struct IntraRefreshCaps {
 }
 
 impl IntraRefreshCaps {
-    /// 三项同时成立才真正可用
+    /// 选出本实现可用的 intra-refresh 模式
     ///
-    /// `modes` 非空、`max_cycle_duration >= 2`，且 `max_active_reference_pictures != 0`
-    /// （规范中 0 表示不支持）。漏掉最后一项会让驱动静默忽略 intra-refresh，而 GOP
-    /// 仍按渐进刷新选超长值，解码错误长期不恢复。
+    /// 单 slice 编码只能用块类模式：`PER_PICTURE_PARTITION` 要求
+    /// `naluSliceEntryCount == intraRefreshCycleDuration`（VUID-10846 / 10852），
+    /// 而本实现每帧固定 1 个 slice 且周期 ≥ 2，故不能选它。
+    pub fn mode(&self) -> Option<vk::VideoEncodeIntraRefreshModeFlagsKHR> {
+        [
+            vk::VideoEncodeIntraRefreshModeFlagsKHR::BLOCK_BASED,
+            vk::VideoEncodeIntraRefreshModeFlagsKHR::BLOCK_ROW_BASED,
+            vk::VideoEncodeIntraRefreshModeFlagsKHR::BLOCK_COLUMN_BASED,
+        ]
+        .into_iter()
+        .find(|mode| self.modes.contains(*mode))
+    }
+
+    /// 有可用模式、周期 ≥ 2 且活跃参考上限非零时才真正可用
     pub fn supported(&self) -> bool {
-        !self.modes.is_empty()
+        self.mode().is_some()
             && self.max_cycle_duration >= 2
             && self.max_active_reference_pictures != 0
     }
@@ -92,6 +105,7 @@ impl CodecCaps {
         &mut self,
         caps: &vk::VideoCapabilitiesKHR<'_>,
     ) {
+        self.min_coded_extent = caps.min_coded_extent;
         self.max_coded_extent = caps.max_coded_extent;
         self.picture_access_granularity = caps.picture_access_granularity;
         self.min_bitstream_size_alignment = caps.min_bitstream_buffer_size_alignment;
@@ -215,6 +229,20 @@ impl CodecCaps {
             width: width.next_multiple_of(gw),
             height: height.next_multiple_of(gh),
         };
+        if aligned.width < self.min_coded_extent.width
+            || aligned.height < self.min_coded_extent.height
+        {
+            return Err(format!(
+                "{:?} 请求 {}x{} 对齐后为 {}x{}，低于驱动最小编码尺寸 {}x{}",
+                self.codec(),
+                width,
+                height,
+                aligned.width,
+                aligned.height,
+                self.min_coded_extent.width,
+                self.min_coded_extent.height
+            ));
+        }
         if aligned.width > self.max_coded_extent.width
             || aligned.height > self.max_coded_extent.height
         {
@@ -293,7 +321,53 @@ pub(in crate::encode::hardware) fn probe_codec(
     }?;
     caps.queue_family = family;
     caps.max_image_dimension = ctx.properties().limits.max_image_dimension2_d;
+    validate_picture_format(&video, pd, codec)?;
     Ok(caps)
+}
+
+/// 按目标 profile 校验 NV12 在编码输入（SRC）与 DPB 格式列表中（VUID-04854 / -06814）
+///
+/// `VIDEO_ENCODE_DST_KHR` 是保留位，编码侧不可用于查询。
+fn validate_picture_format(
+    video: &ash::khr::video_queue::Instance,
+    pd: vk::PhysicalDevice,
+    codec: VideoCodec,
+) -> Result<(), String> {
+    const PICTURE_FORMAT: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
+    let mut profile_part = super::ProfilePart::new(codec);
+    let profile = profile_part.attach(super::base_profile(codec));
+    for (usage, label) in [
+        (vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR, "编码输入"),
+        (vk::ImageUsageFlags::VIDEO_ENCODE_DPB_KHR, "DPB"),
+    ] {
+        let mut profile_list =
+            vk::VideoProfileListInfoKHR::default().profiles(std::slice::from_ref(&profile));
+        let format_info = vk::PhysicalDeviceVideoFormatInfoKHR::default()
+            .image_usage(usage)
+            .push(&mut profile_list);
+
+        // SAFETY: format_info 与 pNext 链在调用期间存活；首调只查询数量
+        let count =
+            unsafe { video.get_physical_device_video_format_properties_len(pd, &format_info) }
+                .map_err(|e| format!("{codec:?} 查询{label}视频格式数量失败: {e:?}"))?;
+        if count == 0 {
+            return Err(format!("{codec:?} 驱动未声明任何{label}视频格式"));
+        }
+        let mut formats = vec![vk::VideoFormatPropertiesKHR::default(); count];
+        // SAFETY: formats 容量等于首调给出的数量；format_info 链仍然存活
+        unsafe {
+            video.get_physical_device_video_format_properties(pd, &format_info, &mut formats)
+        }
+        .map_err(|e| format!("{codec:?} 查询{label}视频格式列表失败: {e:?}"))?;
+
+        if !formats.iter().any(|f| f.format == PICTURE_FORMAT) {
+            return Err(format!(
+                "{codec:?} 驱动不支持 NV12 ({PICTURE_FORMAT:?}) {label}格式（支持: {:?}）",
+                formats.iter().map(|f| f.format).collect::<Vec<_>>()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// 查询完成后的公共抄写：encode 侧字段 + intra-refresh + 测试用原始转储
@@ -458,6 +532,20 @@ mod tests {
         assert!(limited.dropped);
     }
 
+    /// minCodedExtent 下界：低于驱动最小几何必须 fail-closed（VUID-04851）
+    #[test]
+    fn test_align_extent_rejects_below_min_coded_extent() {
+        let caps = CodecCaps {
+            min_coded_extent: extent(320, 240),
+            max_coded_extent: extent(1920, 1088),
+            picture_access_granularity: extent(2, 2),
+            ..h264_caps()
+        };
+        assert_eq!(caps.align_extent(640, 480).unwrap(), extent(640, 480));
+        let err = caps.align_extent(160, 120).unwrap_err();
+        assert!(err.contains("320x240"), "错误必须点出驱动下界: {err}");
+    }
+
     /// AV1 超级块：64-only、128-only、两者都有都要通过；一个都没有才拒绝
     #[test]
     fn test_av1_superblock_accepts_64_or_128() {
@@ -508,11 +596,23 @@ mod tests {
     #[test]
     fn test_intra_refresh_requires_all_three_capabilities() {
         let ok = IntraRefreshCaps {
-            modes: vk::VideoEncodeIntraRefreshModeFlagsKHR::PER_PICTURE_PARTITION,
+            modes: vk::VideoEncodeIntraRefreshModeFlagsKHR::BLOCK_BASED,
             max_cycle_duration: 2,
             max_active_reference_pictures: 1,
         };
         assert!(ok.supported());
+        assert_eq!(
+            ok.mode(),
+            Some(vk::VideoEncodeIntraRefreshModeFlagsKHR::BLOCK_BASED)
+        );
+        assert!(
+            !IntraRefreshCaps {
+                modes: vk::VideoEncodeIntraRefreshModeFlagsKHR::PER_PICTURE_PARTITION,
+                ..ok.clone()
+            }
+            .supported(),
+            "单 slice 编码不能选 PER_PICTURE_PARTITION"
+        );
 
         let no_modes = IntraRefreshCaps {
             modes: vk::VideoEncodeIntraRefreshModeFlagsKHR::empty(),

@@ -275,11 +275,6 @@ impl FramePool {
     pub(crate) fn stale_len(&self) -> usize {
         self.state.lock().stale.len()
     }
-
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.state.lock().current.is_empty()
-    }
 }
 
 /// 一块已出池的主机帧缓冲

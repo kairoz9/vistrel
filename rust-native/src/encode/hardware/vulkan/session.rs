@@ -8,7 +8,7 @@
 
 use std::ptr;
 
-use ash::vk;
+use ash::vk::{self, TaggedStructure};
 
 use super::codec::config::SessionConfig;
 use super::device::VideoDevice;
@@ -53,7 +53,12 @@ impl VideoSession {
         let mut profile_part = super::codec::ProfilePart::new(config.codec());
         let video_profile = profile_part.attach(super::codec::base_profile(config.codec()));
 
-        let create_info = vk::VideoSessionCreateInfoKHR::default()
+        // intra-refresh 模式在会话创建时固定；不链此结构则会话模式为 NONE，
+        // 后续带 INTRA_REFRESH 标志的编码命令违反 VUID-vkCmdEncodeVideoKHR-pEncodeInfo-10837
+        let mut intra_create = config.intra_refresh_mode().map(|mode| {
+            vk::VideoEncodeSessionIntraRefreshCreateInfoKHR::default().intra_refresh_mode(mode)
+        });
+        let mut create_info = vk::VideoSessionCreateInfoKHR::default()
             .queue_family_index(device.video_queue_family())
             .video_profile(&video_profile)
             .picture_format(config.picture_format())
@@ -62,8 +67,11 @@ impl VideoSession {
             .max_dpb_slots(dpb_slots)
             .max_active_reference_pictures(active_references)
             .std_header_version(config.std_header_version());
+        if let Some(intra) = intra_create.as_mut() {
+            create_info = create_info.push(intra);
+        }
 
-        // SAFETY: create_info 及其引用的 profile 链、std 头版本在调用期间均存活；
+        // SAFETY: create_info 及其引用的 profile 链、intra_create、std 头版本在调用期间均存活；
         // 返回的 session 由 guard 接管，失败路径不会泄漏
         let session = unsafe {
             device
@@ -123,11 +131,18 @@ impl VideoSession {
         // 3. 逐块分配并组装绑定信息
         let mut binds = Vec::with_capacity(reqs.len());
         for req in &reqs {
+            // 会话内存只被 GPU 访问，优先落在 device-local 堆；找不到再退回任意匹配类型
             let memory_type = device
                 .find_memory_type(
                     req.memory_requirements.memory_type_bits,
-                    vk::MemoryPropertyFlags::empty(),
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
                 )
+                .or_else(|| {
+                    device.find_memory_type(
+                        req.memory_requirements.memory_type_bits,
+                        vk::MemoryPropertyFlags::empty(),
+                    )
+                })
                 .ok_or_else(|| {
                     format!(
                         "会话内存块 {} 找不到匹配的内存类型 (bits {:#x})",
@@ -185,14 +200,16 @@ impl VideoSession {
 
 impl Drop for VideoSession {
     fn drop(&mut self) {
-        // SAFETY: 先销毁会话再释放其内存块，符合 VkVideoSessionKHR 的生命周期要求；
-        // 各句柄均由本结构创建且只销毁一次
-        unsafe {
-            self.device
-                .video_queue_table()
-                .destroy_video_session(self.session, None);
-            for &memory in &self.memory {
-                self.device.device().free_memory(memory, None);
+        if let Some(device) = self.device.live_device() {
+            // SAFETY: 先销毁会话再释放其内存块，符合 VkVideoSessionKHR 的生命周期要求；
+            // 各句柄均由本结构创建且只销毁一次
+            unsafe {
+                self.device
+                    .video_queue_table()
+                    .destroy_video_session(self.session, None);
+                for &memory in &self.memory {
+                    device.free_memory(memory, None);
+                }
             }
         }
     }
@@ -225,17 +242,19 @@ impl SessionGuard {
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        if let Some(session) = self.session.take() {
-            // SAFETY: 会话尚未交出，在此销毁一次
-            unsafe {
-                self.device
-                    .video_queue_table()
-                    .destroy_video_session(session, None);
+        if let Some(device) = self.device.live_device() {
+            if let Some(session) = self.session.take() {
+                // SAFETY: 会话尚未交出，在此销毁一次
+                unsafe {
+                    self.device
+                        .video_queue_table()
+                        .destroy_video_session(session, None);
+                }
             }
-        }
-        for &memory in &self.memory {
-            // SAFETY: 内存块已从驱动分配成功且尚未释放
-            unsafe { self.device.device().free_memory(memory, None) };
+            for &memory in &self.memory {
+                // SAFETY: 内存块已从驱动分配成功且尚未释放
+                unsafe { device.free_memory(memory, None) };
+            }
         }
     }
 }

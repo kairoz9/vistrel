@@ -16,21 +16,6 @@ use crate::encode::hardware::slots::VramSlotDescriptor;
 use crate::encode::pool::{HostBlock, heap_blocks};
 use crate::encode::{FramePayload, StageCell, StreamingProfile, VideoCodec};
 
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct BackendStageTimings {
-    pub input_copy_ns: u64,
-    pub submit_ns: u64,
-    pub wait_ns: u64,
-    pub encode_ns: u64,
-    /// GPU 侧视频编码作用域的耗时；0 表示该后端/该机器拿不到 GPU 时间戳
-    pub gpu_scope_ns: u64,
-    /// GPU 侧 `vkCmdEncodeVideoKHR` 本身的耗时；0 表示同上
-    pub gpu_encode_ns: u64,
-    /// 整帧 GPU 工作（命令缓冲开头到编码作用域结束，含输入图上传与 CSC）；0 表示同上
-    pub gpu_frame_ns: u64,
-}
-
 /// 编码后端身份
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncodeBackendKind {
@@ -125,11 +110,6 @@ pub(crate) trait VideoEncodeBackend {
     /// 排空后端在途任务并确认 GPU 上下文可用；等待必须有界，失败即上下文不可信——
     /// 调用方必须整体弃置实现体（`mem::forget`，不得正常析构、不再使用）
     fn drain(&mut self) -> Result<(), String>;
-
-    #[cfg(test)]
-    fn benchmark_stages(&self) -> BackendStageTimings {
-        BackendStageTimings::default()
-    }
 }
 
 /// 统一编码器门面：一切后端（NVENC / Vulkan Video / OpenH264）之上的唯一策略层
@@ -316,11 +296,6 @@ impl VideoEncoder {
     /// 清空槽位表
     pub(crate) fn clear_vram_slots(&mut self) {
         self.backend.clear_vram_slots();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn benchmark_stages(&self) -> BackendStageTimings {
-        self.backend.benchmark_stages()
     }
 
     /// 编码尺寸：显示几何按后端 `coded_align` 向上对齐

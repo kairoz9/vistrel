@@ -80,7 +80,13 @@ public final class VramExportSet {
     private final VkDevice vkDevice;
     private final VulkanSlot[] slots = new VulkanSlot[SLOT_COUNT];
     private final List<VramSlotDescriptor> descriptors;
+    /**
+     * 导出即登记的原始系统句柄；未提交给 Native 时由本类关闭
+     */
+    private final long[] exportedMemHandles = new long[SLOT_COUNT];
+    private final long[] exportedSemHandles = new long[SLOT_COUNT];
     private long exportPool = 0L;
+    private int memoryTypeIndex = -1;
     private VkExportMemoryAllocateInfoKHR exportAllocInfo = null;
     private boolean closed = false;
     /**
@@ -105,19 +111,21 @@ public final class VramExportSet {
         int textureUsage = GpuTexture.USAGE_RENDER_ATTACHMENT | GpuTexture.USAGE_COPY_SRC;
         List<VramSlotDescriptor> built = new ArrayList<>(SLOT_COUNT);
         try {
+            // 0. 构造期前置校验：平台句柄类型可导出
+            VramExportScope.validateExportableImageFormat(vulkanDevice);
             // 1. 创建携带 VkExportMemoryAllocateInfoKHR 的专用 VmaPool
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 VkImageCreateInfo testImgInfo = VkImageCreateInfo
                     .calloc(stack)
                     .sType$Default()
                     .imageType(VK10.VK_IMAGE_TYPE_2D)
-                    .format(VK10.VK_FORMAT_R8G8B8A8_UNORM)
+                    .format(VramExportScope.SLOT_FORMAT)
                     .extent(e -> e.set(width, height, 1))
                     .mipLevels(1)
                     .arrayLayers(1)
                     .samples(VK10.VK_SAMPLE_COUNT_1_BIT)
                     .tiling(VK10.VK_IMAGE_TILING_OPTIMAL)
-                    .usage(VK10.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK10.VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+                    .usage(VramExportScope.SLOT_USAGE);
 
                 VkExternalMemoryImageCreateInfo extImageInfo = VkExternalMemoryImageCreateInfo
                     .calloc(stack)
@@ -138,17 +146,16 @@ public final class VramExportSet {
                             "Failed to find memory type index for VMA export pool: vkResult=" + res
                     );
                 }
-                int memoryTypeIndex = pMemType.get(0);
+                this.memoryTypeIndex = pMemType.get(0);
 
                 this.exportAllocInfo = VkExportMemoryAllocateInfoKHR
                     .calloc()
                     .sType$Default()
                     .handleTypes(VramExportScope.memoryHandleType());
 
-                VmaPoolCreateInfo poolInfo =
-                        VmaPoolCreateInfo
+                VmaPoolCreateInfo poolInfo = VmaPoolCreateInfo
                     .calloc(stack)
-                    .memoryTypeIndex(memoryTypeIndex)
+                    .memoryTypeIndex(this.memoryTypeIndex)
                     .pMemoryAllocateNext(this.exportAllocInfo);
 
                 PointerBuffer pPool = stack.callocPointer(1);
@@ -227,6 +234,7 @@ public final class VramExportSet {
                             }
                             memHandle = pFd.get(0);
                         }
+                        exportedMemHandles[i] = memHandle;
                     }
 
                     long vkSemaphore = 0L;
@@ -293,9 +301,21 @@ public final class VramExportSet {
                             }
                             semHandle = pSemFd[0];
                         }
+                        exportedSemHandles[i] = semHandle;
                     }
 
-                    built.add(new VramSlotDescriptor(i, memHandle, semHandle, width, height, sizeBytes, offset));
+                    built.add(
+                            new VramSlotDescriptor(
+                                    i,
+                                    memHandle,
+                                    semHandle,
+                                    width,
+                                    height,
+                                    sizeBytes,
+                                    offset,
+                                    this.memoryTypeIndex
+                            )
+                    );
                     slot.blitTextureView = device.createTextureView(tex);
                 }
             }
@@ -347,6 +367,10 @@ public final class VramExportSet {
      * 释放已建资源；构造失败路径也走这里，因此必须容忍半成品状态。
      */
     private void closeResources() {
+        // 未提交给 Native 的句柄仍归本类；已提交的由 Native 描述符收尾，禁止双重关闭
+        if (!submitted) {
+            ExportedHandleCloser.closeAll(exportedMemHandles, exportedSemHandles);
+        }
         for (int i = 0; i < SLOT_COUNT; i++) {
             VulkanSlot slot = slots[i];
             if (slot != null) {

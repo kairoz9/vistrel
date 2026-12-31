@@ -38,8 +38,10 @@ import net.minecraft.client.Minecraft;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VK12;
+import org.lwjgl.vulkan.VK13;
 import org.lwjgl.vulkan.VkCommandBuffer;
-import org.lwjgl.vulkan.VkImageMemoryBarrier;
+import org.lwjgl.vulkan.VkDependencyInfo;
+import org.lwjgl.vulkan.VkImageMemoryBarrier2;
 import java.util.Optional;
 
 /**
@@ -465,17 +467,19 @@ public class RenderpearlVramPipeline implements FrameSource {
             */
             //? }
             CaptureProfiler.end(CaptureProfiler.Stage.VRAM_BLIT, stageStart);
-            // 2. 转换 Image Layout 为 VK_IMAGE_LAYOUT_GENERAL 并提交 pipeline barrier
+            // 2. synchronization2 屏障：使颜色附件写入跨队列可用，再由时间线信号量衔接编码侧等待
             long signalVal = globalFrameIndex + 1;
             stageStart = CaptureProfiler.begin();
             try (MemoryStack stack = MemoryStack.stackPush()) {
-                VkImageMemoryBarrier.Buffer imageBarrier = VkImageMemoryBarrier
+                VkImageMemoryBarrier2.Buffer imageBarrier = VkImageMemoryBarrier2
                     .calloc(1, stack)
                     .sType$Default()
+                    .srcStageMask(VK13.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT)
+                    .srcAccessMask(VK13.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT)
+                    .dstStageMask(VK13.VK_PIPELINE_STAGE_2_NONE)
+                    .dstAccessMask(0L)
                     .oldLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
                     .newLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
-                    .srcAccessMask(VK10.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
-                    .dstAccessMask(VK10.VK_ACCESS_MEMORY_READ_BIT | VK10.VK_ACCESS_MEMORY_WRITE_BIT)
                     .srcQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
                     .dstQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
                     .image(slot.vkImage);
@@ -487,16 +491,10 @@ public class RenderpearlVramPipeline implements FrameSource {
                     .baseArrayLayer(0)
                     .layerCount(1);
 
+                VkDependencyInfo dependency =
+                        VkDependencyInfo.calloc(stack).sType$Default().pImageMemoryBarriers(imageBarrier);
                 VkCommandBuffer cmd = vkEncoder.allocateAndBeginTransientCommandBuffer();
-                VK10.vkCmdPipelineBarrier(
-                        cmd,
-                        VK10.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                        VK10.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                        0,
-                        null,
-                        null,
-                        imageBarrier
-                );
+                VK13.vkCmdPipelineBarrier2(cmd, dependency);
                 VK12.vkEndCommandBuffer(cmd);
                 vkEncoder.execute(cmd);
             }

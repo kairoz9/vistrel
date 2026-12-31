@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 import java.nio.ByteBuffer;
 import java.util.List;
 import kairo.vistrel.Constants;
+import kairo.vistrel.capture.ExportedHandleCloser;
 import kairo.vistrel.input.InputEventSource;
 import kairo.vistrel.streaming.ControlStatus;
 import kairo.vistrel.streaming.EncoderCaps;
@@ -75,7 +76,7 @@ public final class NativeEncoderChannel implements EncoderChannel, InputEventSou
     }
 
     /**
-     * 把类型化槽位描述编码成 JNI 的 7 元组扁平数组。
+     * 把类型化槽位描述编码成 JNI 的 8 元组扁平数组。
      *
      * <p>包私有供测试直接钉住字段序，不依赖 JNI。
      *
@@ -93,25 +94,38 @@ public final class NativeEncoderChannel implements EncoderChannel, InputEventSou
             flat[base + 4] = slot.height();
             flat[base + 5] = slot.sizeBytes();
             flat[base + 6] = slot.offset();
+            flat[base + 7] = slot.memoryTypeIndex();
             base += NativeWireContract.VRAM_SLOT_STRIDE;
         }
         return flat;
     }
 
+    /**
+     * 关闭尚未交给 {@link #bindVram} 的原始系统句柄，由 Java 侧按平台直接关闭
+     */
+    private static void closeExportedHandles(List<VramSlotDescriptor> slots) {
+        for (VramSlotDescriptor slot : slots) {
+            ExportedHandleCloser.close(slot.memHandle());
+            ExportedHandleCloser.close(slot.semHandle());
+        }
+    }
+
     @Override
     public VramBinding bindVram(List<VramSlotDescriptor> slots) {
-        if (!NativeBridge.isLoaded()) {
-            throw new IllegalStateException("Native 库未加载，无法注册显存槽位");
-        }
         if (slots == null || slots.isEmpty()) {
             throw new IllegalArgumentException("显存槽位描述不能为空");
         }
+        if (!NativeBridge.isLoaded()) {
+            closeExportedHandles(slots);
+            throw new IllegalStateException("Native 库未加载，无法注册显存槽位");
+        }
         if (slots.size() > NativeWireContract.MAX_VRAM_SLOTS) {
+            closeExportedHandles(slots);
             throw new IllegalArgumentException(
                     "显存槽位数量超过掩码容量: " + slots.size() + " > " + NativeWireContract.MAX_VRAM_SLOTS
             );
         }
-        // 导入与句柄由 Native 一次给出；失败即整条显存管线失败，原始句柄已被 Native 消费。
+        // 从本行起句柄所有权移交给 Native：无论导入成败，Rust 描述符负责关闭。
         long[] flat = encodeSlots(slots);
         NativeResult result = NativeResult.parse(NativeBridge.importVramSlots(flat));
         if (!result.ok() || result.data() == null || !result.data().isJsonObject()) {

@@ -24,7 +24,19 @@ pub(super) struct StageAccess {
     pub access: vk::AccessFlags2,
 }
 
+/// `VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR`
+pub(super) const VIDEO_ENCODE_STAGE: vk::PipelineStageFlags2 =
+    vk::PipelineStageFlags2::VIDEO_ENCODE_KHR;
+
 impl StageAccess {
+    /// 视频编码读：编码输入图必须在 `VIDEO_ENCODE_READ` 下可见
+    pub(super) fn video_encode_read() -> Self {
+        Self {
+            stage: VIDEO_ENCODE_STAGE,
+            access: vk::AccessFlags2::VIDEO_ENCODE_READ_KHR,
+        }
+    }
+
     /// 传输阶段读
     ///
     /// 平面拷贝的跨队列可见性已并入信号量依赖，生产路径不声明传输读屏障；
@@ -53,10 +65,7 @@ impl StageAccess {
         }
     }
 
-    /// 任意命令、不声明访问
-    ///
-    /// 外部来源（显存槽位）在本设备上被谁用过不可知，只能保守取最宽阶段；
-    /// 目标是编码/解码等视频命令时，用 ALL_COMMANDS 覆盖 `VIDEO_ENCODE_KHR`。
+    /// 任意命令、不声明访问：仅用于 WAR 依赖与 `UNDEFINED` 起始布局
     pub(super) fn all_commands() -> Self {
         Self {
             stage: vk::PipelineStageFlags2::ALL_COMMANDS,
