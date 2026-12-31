@@ -155,7 +155,7 @@ public final class VramExportScope implements AutoCloseable {
                 .tiling(VK10.VK_IMAGE_TILING_OPTIMAL)
                 .usage(VK10.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK10.VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
                 .pNext(extInfo.address());
-            VkExternalImageFormatProperties extProps = VkExternalImageFormatProperties.calloc(stack);
+            VkExternalImageFormatProperties extProps = VkExternalImageFormatProperties.calloc(stack).sType$Default();
             VkImageFormatProperties2 formatProps =
                     VkImageFormatProperties2.calloc(stack).sType$Default().pNext(extProps.address());
             int res = VK11.vkGetPhysicalDeviceImageFormatProperties2(physicalDevice, formatInfo, formatProps);
