@@ -420,7 +420,7 @@ pub(super) fn build_encoder_config(
         qpIntra: min_qp,
     };
     // AQ 按 codec 区分：spatial AQ 令驱动在 nvEncEncodePicture 内做每帧阻塞预分析，
-    // 性能矩阵对照实测（AQ on/off，Vulkan 行为对照组，波动 <0.5%）：
+    // 实测对照（AQ on/off，Vulkan 行为对照组，波动 <0.5%）：
     // HEVC/AV1 提交 +1.1ms/帧（1440p +2.2ms）、端到端 +24~39%，延迟预算下得不偿失；
     // H264 提交仅 +20µs、硬件等待还略降，画质收益近乎免费，予以保留
     rc.set_enableAQ(u32::from(codec == VideoCodec::H264));

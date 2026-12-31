@@ -135,7 +135,7 @@ const RESOLUTION_POWER: f32 = 0.75;
 
 /// 一档视频档位：显示几何、帧率与码率的不可变事实快照
 ///
-/// 字段私有，只能经 [`Self::new`]（事实构造：默认档、性能矩阵与用例）或
+/// 字段私有，只能经 [`Self::new`]（事实构造：默认档与用例）或
 /// [`TierRequest::derive`]（唯一生产构造口）构造：分辨率是已缩入包络并偶对齐的
 /// **显示尺寸**（编码尺寸由 [`Self::coded_extent`] 派生），帧率 ≥ 1，码率非零且在
 /// u32 范围内（NVENC 侧按裸转换消费）。level 预算压帧与码率模型只在
@@ -348,7 +348,7 @@ impl StreamingProfile {
         )
     }
 
-    /// 事实构造（默认档、性能矩阵与用例）：几何过 sanitize，码率兜底非零。
+    /// 事实构造（默认档与用例）：几何过 sanitize，码率兜底非零。
     /// level 预算与码率模型不在这里生效——生产路径一律经 [`TierRequest::derive`]
     pub fn new(width: usize, height: usize, fps: usize, bitrate: usize) -> Self {
         let (w, h, f) = Self::sanitize_dimensions(width, height, fps);

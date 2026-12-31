@@ -204,14 +204,6 @@ const MAX_ENCODER_THREADS: usize = 4;
 impl SoftwareBackend {
     /// 构造软编码器：目标 slice 数与 4 线程上限对齐
     pub fn new(profile: StreamingProfile, codec: VideoCodec) -> Result<Self, String> {
-        Self::build_with(profile, codec, |config| config)
-    }
-
-    fn build_with(
-        profile: StreamingProfile,
-        codec: VideoCodec,
-        tune: impl FnOnce(EncoderConfig) -> EncoderConfig,
-    ) -> Result<Self, String> {
         let width = profile.width();
         let height = profile.height();
         let threads = thread::available_parallelism()
@@ -247,7 +239,6 @@ impl SoftwareBackend {
             // 对齐 NVENC/Vulkan H.264 的 min QP 18，限制低 QP 侧的码率花费
             .qp(QpRange::new(18, 51))
             .num_threads(threads as u16);
-        let config = tune(config);
 
         let api = load_api()?;
         let encoder = {

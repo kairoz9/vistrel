@@ -447,8 +447,8 @@ impl VideoEncodeBackend for VulkanVideoBackend {
 /// 必须分配在**编码器自己的设备**上：GPU 拷贝的源缓冲与命令缓冲必须同属一个 `VkDevice`。
 /// 整批分配失败时已分配的块随 `?` 逆序释放（`HostBuffer` 的 RAII 负责）。
 ///
-/// 堆选 `HOST_CACHED`（类型 3）：池写带宽 micro-benchmark（`pool_write_memory_bandwidth_probe`）
-/// 实测 CACHED 堆 + 既有流式 NT 写是全组合最快（871µs/14.4MiB vs 默认堆 1447µs，-40%）；
+/// 堆选 `HOST_CACHED`（类型 3）：池写带宽实测 CACHED 堆 + 既有流式 NT 写是全组合最快
+/// （871µs/14.4MiB vs 默认堆 1447µs，-40%）；
 /// 全管线 A/B 收益被运行期内存控制器争用压缩（1080p -6%、1440p 持平），但无回归且
 /// 隔离优势明确，故采用。写路径不动：`copy_streaming` 的 128B 四寄存器流水快于单发 NT。
 fn allocate_host_frames(device: &VideoDevice) -> Result<Vec<HostBlock>, String> {
