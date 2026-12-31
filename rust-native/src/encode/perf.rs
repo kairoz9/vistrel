@@ -12,6 +12,9 @@ use crate::encode::nv12_len;
 use openh264::encoder::{EncoderConfig, QpRange};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const FPS: usize = 240;
@@ -28,17 +31,110 @@ struct Resolution {
     height: usize,
 }
 
-const RESOLUTIONS: [Resolution; 1] = [Resolution {
+const RESOLUTION_1080P: Resolution = Resolution {
+    name: "1080p",
+    width: 1920,
+    height: 1080,
+};
+const RESOLUTION_1440P: Resolution = Resolution {
     name: "1440p",
     width: 2560,
     height: 1440,
-}];
+};
 
-#[derive(Clone, Copy)]
+/// 真实录像输入配置；由环境变量显式开启，未设置时退回合成帧基线
+struct PerfConfig {
+    resolution: Resolution,
+    rgba_path: Option<PathBuf>,
+    fps: usize,
+}
+
+impl PerfConfig {
+    fn from_env() -> Result<Self, String> {
+        let resolution = match std::env::var("VISTREL_PERF_RESOLUTION").as_deref() {
+            Ok("1080p") => RESOLUTION_1080P,
+            Ok("1440p") | Err(_) => RESOLUTION_1440P,
+            Ok(other) => {
+                return Err(format!(
+                    "VISTREL_PERF_RESOLUTION 仅支持 1080p / 1440p: {other}"
+                ));
+            }
+        };
+        let rgba_path = std::env::var_os("VISTREL_PERF_RGBA_RAW").map(PathBuf::from);
+        let fps = match std::env::var("VISTREL_PERF_RGBA_FPS") {
+            Ok(value) => value
+                .parse()
+                .map_err(|e| format!("VISTREL_PERF_RGBA_FPS 非法: {value} ({e})"))?,
+            Err(_) => FPS,
+        };
+        if fps == 0 {
+            return Err("VISTREL_PERF_RGBA_FPS 必须大于 0".to_string());
+        }
+        Ok(Self {
+            resolution,
+            rgba_path,
+            fps,
+        })
+    }
+}
+
+/// ffmpeg 离线解码出的原始 RGBA 帧流（顶行在前，逐帧连续存放）
+struct RgbaStream {
+    file: File,
+    frame_bytes: usize,
+    frame_count: usize,
+    buffer: Vec<u8>,
+}
+
+impl RgbaStream {
+    fn open(
+        path: Option<&std::path::Path>,
+        width: usize,
+        height: usize,
+    ) -> Result<Option<Self>, String> {
+        let Some(path) = path else {
+            return Ok(None);
+        };
+        let file =
+            File::open(path).map_err(|e| format!("打开 RGBA 录像 {} 失败: {e}", path.display()))?;
+        let frame_bytes = width * height * 4;
+        let len = file
+            .metadata()
+            .map_err(|e| format!("读取 RGBA 录像 {} 元数据失败: {e}", path.display()))?
+            .len() as usize;
+        if frame_bytes == 0 || len < frame_bytes || !len.is_multiple_of(frame_bytes) {
+            return Err(format!(
+                "RGBA 录像 {} 长度 {} 不是整帧 {frame_bytes} 字节的倍数",
+                path.display(),
+                len
+            ));
+        }
+        Ok(Some(Self {
+            file,
+            frame_bytes,
+            frame_count: len / frame_bytes,
+            buffer: vec![0; frame_bytes],
+        }))
+    }
+
+    /// 按帧号循环取一帧；读盘在计时段外完成
+    fn frame(&mut self, index: usize) -> Result<&[u8], String> {
+        let offset = (index % self.frame_count) as u64 * self.frame_bytes as u64;
+        self.file
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("RGBA 录像定位第 {index} 帧失败: {e}"))?;
+        self.file
+            .read_exact(&mut self.buffer)
+            .map_err(|e| format!("RGBA 录像读取第 {index} 帧失败: {e}"))?;
+        Ok(&self.buffer)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum InputPath {
     /// 主机帧池：堆块（软编）或设备块（硬编）都走这条路
     Pool,
-    /// 显存直通：生产者替身导出显存与时间线，槽位导入后逐帧只推进时间线
+    /// 显存直通：生产者替身导出显存与时间线，逐帧上传后推进时间线
     VramSlot,
 }
 
@@ -105,6 +201,7 @@ fn full_video_encode_performance_matrix() {
     // 先建硬件能力快照（与引擎启动路径同序）：报告需要写明实际后端，也避免后续
     // 每格各自探测
     super::hardware::bootstrap_hardware_caps();
+    let config = PerfConfig::from_env().expect("perf 输入配置非法");
 
     let codecs = [VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1];
     let backends = [
@@ -114,14 +211,15 @@ fn full_video_encode_performance_matrix() {
     ];
     let mut rows = Vec::new();
 
-    for resolution in RESOLUTIONS {
+    for resolution in [config.resolution] {
         for (backend, backend_name) in backends {
             for codec in codecs {
                 for path in InputPath::ALL {
                     if backend == EncodeBackendKind::Software && codec != VideoCodec::H264 {
                         continue;
                     }
-                    match run_cell_repeated(resolution, backend, backend_name, codec, path) {
+                    match run_cell_repeated(resolution, backend, backend_name, codec, path, &config)
+                    {
                         Ok(row) => rows.push(row),
                         Err(reason) => rows.push(MatrixRow::unavailable(
                             resolution.name,
@@ -137,8 +235,20 @@ fn full_video_encode_performance_matrix() {
         }
     }
 
+    let input_desc = match &config.rgba_path {
+        None => "输入使用预生成渐变/色块帧（Pool 行 NV12，VRAM 行 RGBA）；VRAM 行内容构造期填好、逐帧只推进所写槽位。".to_string(),
+        Some(path) => format!(
+            "输入使用真实录像 RGBA 帧（VISTREL_PERF_RGBA_RAW={}，{} FPS，按显示尺寸 × 4 字节循环取帧，读盘不计入耗时）；逐帧上传进显示尺寸的 VRAM 槽位导出图后推进时间线，由 CSC 补齐到编码尺寸，模拟 Blit 交付，不含 FlipBlit 渲染通道与游戏侧并发。Pool 行不适用。",
+            path.display(),
+            config.fps
+        ),
+    };
     let mut report = format!(
-        "# Vistrel 视频编码性能矩阵\n\n分辨率：1440p（2560×1440），目标帧率：{FPS} FPS，CBR 码率：{} Mbps，每格重复 {RUNS} 次取单帧总耗时中位轮，预热：{WARMUP_FRAMES} 帧，计量：{MEASURE_FRAMES} 帧。输入使用预生成渐变/色块帧（Pool 行 NV12，VRAM 行 RGBA）；编码输入尺寸按各后端 coded extent 对齐。VRAM 行由独立 Vulkan 设备扮演生产者，按生产侧 3 槽轮转（每槽独立时间线信号量，信号值取全局帧号），内容构造期填好、逐帧只推进所写槽位。\n\n",
+        "# Vistrel 视频编码性能矩阵\n\n分辨率：{}（{}×{}），目标帧率：{} FPS，CBR 码率：{} Mbps，每格重复 {RUNS} 次取单帧总耗时中位轮，预热：{WARMUP_FRAMES} 帧，计量：{MEASURE_FRAMES} 帧。{input_desc}编码输入尺寸按各后端 coded extent 对齐。VRAM 行由独立 Vulkan 设备扮演生产者，按生产侧 3 槽轮转（每槽独立时间线信号量，信号值取全局帧号）。\n\n",
+        config.resolution.name,
+        config.resolution.width,
+        config.resolution.height,
+        config.fps,
         MATRIX_BITRATE_BPS / 1_000_000
     );
     report.push_str("## 环境\n\n");
@@ -219,7 +329,7 @@ fn full_video_encode_performance_matrix() {
             writeln!(report, "- {reason}").unwrap();
         }
     }
-    report.push_str("\n单帧总耗时（阶段比例的分母）包含压测输入载荷创建/填充及 encode() 调用。Pool 输入准备包含一次从池取块 + 整帧写入；块归还后下一帧复用，不再分配。encode() 均值单独显示。阶段分项可能因异步任务重叠而不等于单帧总耗时。流水线 FPS 估计 = 计量帧数 / Σmax(输入准备, encode())。生产中输入准备与编码分属采集/编码两线程重叠执行，真实稳态吞吐落在该估计附近，encode 占大头时趋近它；单帧总耗时是关键路径（帧写完才能编码），不受该重叠影响。VRAM 行跳过整帧主机写入与上传。阶段比例 = 阶段均值 / 单帧总耗时。「等待(CPU)」在所有后端都是 CPU 侧阻塞墙钟：NVENC 是 `nvEncLockBitstream` 的返回等待（已包含 GPU 编码、驱动与队列开销），Vulkan 是 `vkWaitForFences`，两者不可直接横向比较。Pool 行的 Vulkan 路径仍要把主机缓冲整帧过一次显存：NV12 已由采集侧产好，这段拷贝在平面拷贝的提交里执行（`csc.rs` 的 `copy_nv12_from_buffer`，源是持久映射的池块，两条 `cmdCopyBufferToImage` 摊出 Y 与 UV），所以只体现在「等待(CPU)」——视频提交等的是那次的信号量。实测这段 H2D 与编码器无关、只随分辨率变：1440p ≈ 452 µs（Pool 行「等待(CPU)」减 GPU 全程耗时），对应 8.29 MB 的平面拷贝。要把它变成实测值，需给平面拷贝的命令缓冲也加时间戳（目前没有）。\n");
+    report.push_str("\n单帧总耗时（阶段比例的分母）包含压测输入载荷创建/填充及 encode() 调用。Pool 输入准备包含一次从池取块 + 整帧写入；块归还后下一帧复用，不再分配。encode() 均值单独显示。阶段分项可能因异步任务重叠而不等于单帧总耗时。流水线 FPS 估计 = 计量帧数 / Σmax(输入准备, encode())。生产中输入准备与编码分属采集/编码两线程重叠执行，真实稳态吞吐落在该估计附近，encode 占大头时趋近它；单帧总耗时是关键路径（帧写完才能编码），不受该重叠影响。VRAM 行合成帧跳过整帧上传；真实录像 VRAM 行的输入准备包含 RGBA 写入复用暂存缓冲与上传进导出槽位图（不含读盘），模拟采集 Blit 交付后的显存写入。阶段比例 = 阶段均值 / 单帧总耗时。「等待(CPU)」在所有后端都是 CPU 侧阻塞墙钟：NVENC 是 `nvEncLockBitstream` 的返回等待（已包含 GPU 编码、驱动与队列开销），Vulkan 是 `vkWaitForFences`，两者不可直接横向比较。Pool 行的 Vulkan 路径仍要把主机缓冲整帧过一次显存：NV12 已由采集侧产好，这段拷贝在平面拷贝的提交里执行（`csc.rs` 的 `copy_nv12_from_buffer`，源是持久映射的池块，两条 `cmdCopyBufferToImage` 摊出 Y 与 UV），所以只体现在「等待(CPU)」——视频提交等的是那次的信号量。实测这段 H2D 与编码器无关、只随分辨率变：1440p ≈ 452 µs（Pool 行「等待(CPU)」减 GPU 全程耗时），对应 8.29 MB 的平面拷贝。要把它变成实测值，需给平面拷贝的命令缓冲也加时间戳（目前没有）。\n");
     let report_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("target/encode-performance-matrix.md");
     std::fs::create_dir_all(report_path.parent().expect("报告路径必须有父目录"))
@@ -255,27 +365,43 @@ fn perf_stage() -> std::sync::Arc<StageCell> {
         .clone()
 }
 
+/// 等该槽上一轮在途位清空（编码返回、载荷析构时 ack）；有界超时避免卡死计量轮
+fn wait_slot_idle(binding: &VramBinding, slot: u32) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while binding.is_in_flight(slot) {
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("槽位 {slot} 等待消费回执超时"));
+        }
+        std::thread::sleep(std::time::Duration::from_micros(50));
+    }
+    Ok(())
+}
+
 /// 逐帧输入：Pool 路径取块整写；VRAM 路径按 3 槽轮转推进对应槽位的时间线
 ///
-/// 信号值取全局帧号 +1（对齐生产 `RenderpearlVramPipeline`），回执落在 +1。
-/// 复用槽位前等上一轮回执（3 帧前）落地：生产以实时查询非阻塞认领、全忙主动丢帧，
-/// harness 为计量 600 帧不丢帧改为短暂阻塞等同一目标值，保留的只是重叠后的残余。
+/// `upload_rgba` 为真时先等上一轮在途位清空再把真实录像 RGBA 上传进导出图，然后推进时间线。
+/// 信号值取全局帧号 +1（对齐生产 `RenderpearlVramPipeline`）。生产以实时查询非阻塞认领、
+/// 全忙主动丢帧，harness 为计量 600 帧不丢帧改为有界等待在途位清空，保留重叠后的残余。
 fn frame_input(
     pool: &std::sync::Arc<FramePool>,
-    vram: Option<&VramSlotProducer>,
+    vram: Option<&mut VramSlotProducer>,
     source: &[u8],
     frame_no: usize,
+    upload_rgba: bool,
 ) -> Result<FramePayload, String> {
     match vram {
         None => pool_payload(pool, source),
         Some(producer) => {
             let signal = frame_no as u64 + 1;
             let slot = frame_no % VramSlotProducer::SLOT_COUNT;
+            let binding = perf_binding();
             if frame_no >= VramSlotProducer::SLOT_COUNT {
-                producer.wait_ack(slot, signal - 2)?;
+                wait_slot_idle(&binding, slot as u32)?;
+            }
+            if upload_rgba {
+                producer.upload_frame(slot, source)?;
             }
             producer.signal_frame(slot, signal)?;
-            let binding = perf_binding();
             Ok(FramePayload::VramSlot {
                 slot: binding.try_acquire(slot as u32).expect("perf 槽位必须空闲"),
                 sync_value: signal,
@@ -290,33 +416,46 @@ fn run_cell(
     backend_name: &'static str,
     codec: VideoCodec,
     path: InputPath,
+    config: &PerfConfig,
 ) -> Result<MatrixRow, String> {
-    // 码率按最高档 1440p@240 的 60 Mbps 口径显式给定（性能矩阵绕开动态码率公式）
-    let profile =
-        StreamingProfile::new(resolution.width, resolution.height, FPS, MATRIX_BITRATE_BPS);
+    let profile = StreamingProfile::new(
+        resolution.width,
+        resolution.height,
+        config.fps,
+        MATRIX_BITRATE_BPS,
+    );
     // 池由采集侧持有；后端构造时交回自己的块（软编是堆块，硬编是设备块）
     let (mut encoder, blocks) =
         VideoEncoder::new_backend(profile, codec, backend, Some(perf_stage()))?;
     let pool = pool_with(blocks);
     let (coded_width, coded_height) = encoder.coded_extent();
+    // 真实录像按显示尺寸建导出槽位、由 CSC 补齐到 coded extent；合成帧保持 coded 尺寸
+    let (slot_width, slot_height) = if config.rgba_path.is_some() {
+        (resolution.width, resolution.height)
+    } else {
+        (coded_width, coded_height)
+    };
+    let mut stream = RgbaStream::open(config.rgba_path.as_deref(), slot_width, slot_height)?;
+    if stream.is_some() && path == InputPath::Pool {
+        return Err("真实录像输入仅支持 VramSlot 路径".into());
+    }
     // 主机帧一律 NV12：采集侧（GL 着色器或 Renderpearl 两趟 pass）已完成色彩转换
     let sources: Vec<_> = (0..8)
         .map(|seed| make_nv12_frame(coded_width, coded_height, seed))
         .collect();
 
-    // VRAM 槽位的生产者替身：独立 Vulkan 设备导出显存与时间线，槽位导入后逐帧
-    // 只推进时间线。声明在 encoder 之后——先拆生产者、后拆编码器，导入方活得最久
-    let vram = match path {
+    // VRAM 槽位的生产者替身：独立 Vulkan 设备导出显存与时间线。声明在 encoder 之后
+    // ——先拆生产者、后拆编码器，导入方活得最久
+    let mut vram = match path {
         InputPath::Pool => None,
         InputPath::VramSlot if backend == EncodeBackendKind::Software => {
             return Err("软编没有显存直通路径".into());
         }
         InputPath::VramSlot => {
             let contents: Vec<Vec<u8>> = (0..VramSlotProducer::SLOT_COUNT)
-                .map(|seed| make_rgba_frame(coded_width, coded_height, seed))
+                .map(|seed| make_rgba_frame(slot_width, slot_height, seed))
                 .collect();
-            let producer =
-                VramSlotProducer::new(&contents, coded_width as u32, coded_height as u32)?;
+            let producer = VramSlotProducer::new(&contents, slot_width as u32, slot_height as u32)?;
             let mut descs = producer.descriptors()?;
             encoder
                 .import_vram_slots(&mut descs)
@@ -330,12 +469,16 @@ fn run_cell(
         return Err("编码器必须交回可用帧块".into());
     }
 
+    let upload_rgba = stream.is_some();
     // 预热独立计数，避免把会话初始化与 IDR 首帧纳入稳态采样。
     // 帧号跨预热与计量连续：VRAM 路径的信号值取全局帧号，重置会撞时间线单调性
     let mut frame_no = 0usize;
     for _ in 0..WARMUP_FRAMES {
-        let source = &sources[frame_no % sources.len()];
-        let payload = frame_input(&pool, vram.as_ref(), source, frame_no)?;
+        let source: &[u8] = match stream.as_mut() {
+            Some(s) => s.frame(frame_no)?,
+            None => &sources[frame_no % sources.len()],
+        };
+        let payload = frame_input(&pool, vram.as_mut(), source, frame_no, upload_rgba)?;
         encoder.encode(&payload, frame_no == 0)?;
         frame_no += 1;
     }
@@ -346,10 +489,14 @@ fn run_cell(
     let mut total_pipelined = Duration::ZERO;
     let mut stage_totals = super::encoder::BackendStageTimings::default();
     for _ in 0..MEASURE_FRAMES {
+        // 读盘在计时段外，避免把离线解码文件 I/O 混入采集 Blit 的耗时口径
+        let source: &[u8] = match stream.as_mut() {
+            Some(s) => s.frame(frame_no)?,
+            None => &sources[frame_no % sources.len()],
+        };
         let frame_start = Instant::now();
         let prep_start = Instant::now();
-        let source = &sources[frame_no % sources.len()];
-        let payload = frame_input(&pool, vram.as_ref(), source, frame_no)?;
+        let payload = frame_input(&pool, vram.as_mut(), source, frame_no, upload_rgba)?;
         frame_no += 1;
         let prep_elapsed = prep_start.elapsed();
         total_prepare += prep_elapsed;
@@ -417,10 +564,18 @@ fn run_cell_repeated(
     backend_name: &'static str,
     codec: VideoCodec,
     path: InputPath,
+    config: &PerfConfig,
 ) -> Result<MatrixRow, String> {
     let mut rows = Vec::with_capacity(RUNS);
     for _ in 0..RUNS {
-        rows.push(run_cell(resolution, backend, backend_name, codec, path)?);
+        rows.push(run_cell(
+            resolution,
+            backend,
+            backend_name,
+            codec,
+            path,
+            config,
+        )?);
     }
     rows.sort_by(|a, b| f64::total_cmp(&a.latency_us, &b.latency_us));
     Ok(rows.swap_remove(RUNS / 2))
@@ -584,6 +739,39 @@ fn generated_rgba_frame_matches_coded_extent() {
     let frame = make_rgba_frame(coded_width, coded_height, 0);
     assert_eq!(frame.len(), coded_width * coded_height * 4);
     assert_eq!(frame.len(), 1280 * 736 * 4);
+}
+
+#[cfg(test)]
+#[test]
+fn rgba_stream_reads_whole_frames_and_rejects_partial_tail() {
+    use std::io::Write as _;
+
+    let path = std::env::temp_dir().join(format!("vistrel-perf-rgba-{}.raw", std::process::id()));
+    let frame = [7u8; 16]; // 2×2 RGBA
+    let mut file = std::fs::File::create(&path).expect("创建临时 RGBA 帧流失败");
+    file.write_all(&frame).unwrap();
+    file.write_all(&[9u8; 8]).unwrap();
+    drop(file);
+
+    let err = RgbaStream::open(Some(&path), 2, 2)
+        .err()
+        .expect("不足整帧必须拒绝");
+    assert!(err.contains("不是整帧"), "错误信息应指出长度不整: {err}");
+
+    let mut file = std::fs::File::create(&path).expect("重写临时 RGBA 帧流失败");
+    file.write_all(&frame).unwrap();
+    file.write_all(&[9u8; 16]).unwrap();
+    drop(file);
+
+    let mut stream = RgbaStream::open(Some(&path), 2, 2)
+        .expect("有效帧流必须打开")
+        .expect("指定路径不能返回 None");
+    assert_eq!(stream.frame_count, 2);
+    assert_eq!(stream.frame(0).unwrap(), &frame);
+    assert_eq!(stream.frame(1).unwrap(), &[9u8; 16]);
+    assert_eq!(stream.frame(2).unwrap(), &frame, "超出帧数应循环取帧");
+    drop(stream);
+    let _ = std::fs::remove_file(&path);
 }
 
 /// NVENC 主机（登记式输入）路径的**内容**回归测试：把不可压缩的合成内容写进池块

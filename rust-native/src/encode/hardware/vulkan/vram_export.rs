@@ -18,7 +18,7 @@
 use ash::vk::{self, TaggedStructure};
 
 use super::context::VulkanInstance;
-use super::device::VideoDevice;
+use super::device::{HostBuffer, VideoDevice};
 use super::sync::{StageAccess, image_barrier, record_image_barriers};
 use crate::encode::VideoCodec;
 use crate::encode::hardware::slots::VramSlotDescriptor;
@@ -41,6 +41,46 @@ const SEM_HANDLE_TYPE: vk::ExternalSemaphoreHandleTypeFlags =
 const SEM_HANDLE_TYPE: vk::ExternalSemaphoreHandleTypeFlags =
     vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_WIN32;
 
+/// 逐帧上传 RGBA 的复用资源：暂存缓冲、命令池/命令缓冲与栅栏各建一次
+struct UploadResources {
+    staging: HostBuffer,
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+}
+
+impl UploadResources {
+    fn new(device: &VideoDevice, width: u32, height: u32) -> Result<Self, String> {
+        let staging = device.host_buffer(
+            width as u64 * height as u64 * 4,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            "性能矩阵 VRAM 源",
+        )?;
+        let raw = device.device();
+        let pool_info =
+            vk::CommandPoolCreateInfo::default().queue_family_index(device.compute_queue_family());
+        // SAFETY: pool_info 已完整初始化
+        let pool = unsafe { raw.create_command_pool(&pool_info, None) }
+            .map_err(|e| format!("VRAM 源命令池创建失败: {e:?}"))?;
+        let alloc_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: alloc_info 已完整初始化；命令缓冲随命令池一并回收
+        let cmd = unsafe { raw.allocate_command_buffers(&alloc_info) }
+            .map_err(|e| format!("VRAM 源命令缓冲分配失败: {e:?}"))?[0];
+        // SAFETY: 默认 FenceCreateInfo，初始未触发
+        let fence = unsafe { raw.create_fence(&vk::FenceCreateInfo::default(), None) }
+            .map_err(|e| format!("VRAM 源栅栏创建失败: {e:?}"))?;
+        Ok(Self {
+            staging,
+            pool,
+            cmd,
+            fence,
+        })
+    }
+}
+
 /// 导出槽位的生产者替身
 ///
 /// 持有独立的 instance（随 [`VideoDevice`] 存活）与全部导出资源。析构不影响编码器
@@ -57,6 +97,9 @@ pub(crate) struct VramSlotProducer {
     slot_sizes: Vec<u64>,
     /// 导出池使用的真实 memoryTypeIndex：VUID-01742/01743 要求导入侧原样使用
     memory_type_index: u32,
+    upload: UploadResources,
+    /// 各槽已上传过内容：首帧从 UNDEFINED 切入 GENERAL，此后是 GENERAL→GENERAL
+    uploaded: [bool; Self::SLOT_COUNT],
 }
 
 impl VramSlotProducer {
@@ -72,7 +115,7 @@ impl VramSlotProducer {
         assert_eq!(contents.len(), Self::SLOT_COUNT, "内容份数必须与槽数一致");
         let mut producer = Self::open(width, height, false)?;
         for (idx, content) in contents.iter().enumerate() {
-            producer.fill(idx, content)?;
+            producer.upload_frame(idx, content)?;
         }
         Ok(producer)
     }
@@ -81,6 +124,7 @@ impl VramSlotProducer {
     fn open(width: u32, height: u32, fail_after_memory: bool) -> Result<Self, String> {
         let instance = VulkanInstance::new("Vistrel-Perf-Producer")?;
         let device = VideoDevice::new(&instance, VideoCodec::H264)?;
+        let upload = UploadResources::new(&device, width, height)?;
         let mut producer = Self {
             device,
             width,
@@ -90,6 +134,8 @@ impl VramSlotProducer {
             semaphores: (0..Self::SLOT_COUNT).map(|_| None).collect(),
             slot_sizes: vec![0; Self::SLOT_COUNT],
             memory_type_index: u32::MAX,
+            upload,
+            uploaded: [false; Self::SLOT_COUNT],
         };
         for idx in 0..Self::SLOT_COUNT {
             producer.build_slot(idx, fail_after_memory && idx == 0)?;
@@ -310,120 +356,85 @@ impl VramSlotProducer {
             .map_err(|e| format!("槽位 {slot} 时间线推进到 {value} 失败: {e:?}"))
     }
 
-    /// 等该槽「上一轮消费回执」：回执落地前不得复写编码器可能仍在读的显存
+    /// 把一帧 RGBA 上传进第 `idx` 槽的导出图，完成后留在 `GENERAL`
     ///
-    /// NVENC 的回执是 CUDA 流上的异步 signal，游戏侧 signal 越过它会让时间线出现
-    /// 「高值先落、低值后落」的非法序列；生产侧以实时查询非阻塞认领并配 50ms
-    /// 等待上限，harness 为不丢帧改为短暂阻塞等同一目标值。
-    pub(crate) fn wait_ack(&self, slot: usize, value: u64) -> Result<(), String> {
-        let semaphore = self.semaphores[slot].expect("导出源信号量已创建");
-        let sems = [semaphore];
-        let values = [value];
-        let info = vk::SemaphoreWaitInfo::default()
-            .semaphores(&sems)
-            .values(&values);
-        // SAFETY: sems/values 为栈上数组，info 的借用覆盖本次调用
-        unsafe { self.device.device().wait_semaphores(&info, ACK_TIMEOUT_NS) }
-            .map_err(|e| format!("槽位 {slot} 等待消费回执 {value} 超时: {e:?}"))
-    }
-
-    /// 构造期一次性把整帧内容拷进第 `idx` 槽的图，留在 `GENERAL`
-    ///
-    /// 导入端首帧从 `UNDEFINED` 切入 GENERAL——与生产路径首帧同一行为；此后
-    /// 导入端每帧 GENERAL→GENERAL 自转，内容始终可读。一次性命令资源就地回收。
-    fn fill(&mut self, idx: usize, content: &[u8]) -> Result<(), String> {
+    /// 首帧从 `UNDEFINED` 切入 GENERAL，续帧 GENERAL→GENERAL；导入端每帧只读，
+    /// 写侧可用性由随后推进的时间线信号量承担。调用方须先确认编码器已归还该槽。
+    pub(crate) fn upload_frame(&mut self, idx: usize, content: &[u8]) -> Result<(), String> {
         let device = self.device.device();
         let image = self.images[idx].expect("导出源图像已创建");
         let (width, height) = (self.width, self.height);
-        let mut staging = self.device.host_buffer(
-            content.len() as u64,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            "性能矩阵 VRAM 源",
-        )?;
-        staging.write(content)?;
+        let upload = &mut self.upload;
+        upload.staging.write(content)?;
+        let cmd = upload.cmd;
+        let fence = upload.fence;
 
-        let pool_info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(self.device.compute_queue_family());
-        // SAFETY: pool_info 已完整初始化
-        let pool = unsafe { device.create_command_pool(&pool_info, None) }
-            .map_err(|e| format!("槽位 {idx} 命令池创建失败: {e:?}"))?;
-        let alloc_info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        // SAFETY: alloc_info 已完整初始化；命令缓冲随命令池一起回收
-        let cmd = unsafe { device.allocate_command_buffers(&alloc_info) }
-            .map_err(|e| format!("槽位 {idx} 命令缓冲分配失败: {e:?}"))?[0];
-        // SAFETY: 默认 FenceCreateInfo，初始未触发
-        let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
-            .map_err(|e| format!("槽位 {idx} 栅栏创建失败: {e:?}"))?;
-
-        let fill = (|| -> Result<(), String> {
-            // SAFETY: cmd 为刚分配、尚未录制的一次性命令缓冲；staging 由本函数持有
-            unsafe {
-                device.begin_command_buffer(
+        // SAFETY: 上次提交已等过 fence，cmd 可重置；staging 覆盖整帧字节数
+        unsafe {
+            device
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| format!("槽位 {idx} 命令缓冲重置失败: {e:?}"))?;
+            device
+                .begin_command_buffer(
                     cmd,
                     &vk::CommandBufferBeginInfo::default()
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
-            }
-            .map_err(|e| format!("槽位 {idx} 命令缓冲开始失败: {e:?}"))?;
-            let to_general = image_barrier(
-                image,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::GENERAL,
-                StageAccess::all_commands(),
-                StageAccess::transfer_write(),
-            );
-            // SAFETY: cmd 处于录制态；image 由本结构持有
-            unsafe { record_image_barriers(self.device.device(), cmd, &[to_general]) };
-            let region = vk::BufferImageCopy::default()
-                .buffer_offset(0)
-                .buffer_row_length(0)
-                .buffer_image_height(0)
-                .image_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .mip_level(0)
-                        .base_array_layer(0)
-                        .layer_count(1),
-                )
-                .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
-                .image_extent(vk::Extent3D {
-                    width,
-                    height,
-                    depth: 1,
-                });
-            // SAFETY: GENERAL 布局接受拷贝目标；staging 覆盖整帧字节数
-            unsafe {
-                device.cmd_copy_buffer_to_image(
-                    cmd,
-                    staging.buffer(),
-                    image,
-                    vk::ImageLayout::GENERAL,
-                    &[region],
-                )
-            };
-            // SAFETY: 一次性命令缓冲录制完成
-            unsafe { device.end_command_buffer(cmd) }
-                .map_err(|e| format!("槽位 {idx} 命令缓冲结束失败: {e:?}"))?;
-            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
-            // SAFETY: submit 引用的 cmd 在调用期间存活；compute 族支持拷贝命令
-            unsafe { device.queue_submit(self.device.compute_queue(), &[submit], fence) }
-                .map_err(|e| format!("槽位 {idx} 填充提交失败: {e:?}"))?;
-            // SAFETY: fence 为上一条有效提交关联且尚未等待的信号量，ACK_TIMEOUT_NS
-            // 为有界超时；无论成功或超时，fence 与命令缓冲统一在下方回收一次
-            unsafe { device.wait_for_fences(&[fence], true, ACK_TIMEOUT_NS) }
-                .map_err(|e| format!("槽位 {idx} 填充未完成: {e:?}"))?;
-            Ok(())
-        })();
-
-        // SAFETY: fence 已触发（或填充失败）；fence 与命令缓冲各回收一次
-        unsafe {
-            device.destroy_fence(fence, None);
-            device.destroy_command_pool(pool, None);
+                .map_err(|e| format!("槽位 {idx} 命令缓冲开始失败: {e:?}"))?;
         }
-        fill
+        let old_layout = if self.uploaded[idx] {
+            vk::ImageLayout::GENERAL
+        } else {
+            vk::ImageLayout::UNDEFINED
+        };
+        let to_general = image_barrier(
+            image,
+            old_layout,
+            vk::ImageLayout::GENERAL,
+            StageAccess::all_commands(),
+            StageAccess::transfer_write(),
+        );
+        // SAFETY: cmd 处于录制态；image 由本结构持有
+        unsafe { record_image_barriers(device, cmd, &[to_general]) };
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(0)
+            .buffer_row_length(0)
+            .buffer_image_height(0)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .mip_level(0)
+                    .base_array_layer(0)
+                    .layer_count(1),
+            )
+            .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+            .image_extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            });
+        // SAFETY: GENERAL 布局接受拷贝目标；staging 覆盖整帧字节数
+        unsafe {
+            device.cmd_copy_buffer_to_image(
+                cmd,
+                upload.staging.buffer(),
+                image,
+                vk::ImageLayout::GENERAL,
+                &[region],
+            )
+        };
+        // SAFETY: 一次性命令缓冲录制完成
+        unsafe { device.end_command_buffer(cmd) }
+            .map_err(|e| format!("槽位 {idx} 命令缓冲结束失败: {e:?}"))?;
+        let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
+        // SAFETY: submit 引用的 cmd 在调用期间存活；compute 族支持拷贝命令
+        unsafe { device.queue_submit(self.device.compute_queue(), &[submit], fence) }
+            .map_err(|e| format!("槽位 {idx} 填充提交失败: {e:?}"))?;
+        // SAFETY: fence 为本条提交关联且尚未等待的栅栏，ACK_TIMEOUT_NS 为有界超时
+        unsafe { device.wait_for_fences(&[fence], true, ACK_TIMEOUT_NS) }
+            .map_err(|e| format!("槽位 {idx} 填充未完成: {e:?}"))?;
+        self.uploaded[idx] = true;
+        Ok(())
     }
 }
 
@@ -443,6 +454,8 @@ impl Drop for VramSlotProducer {
                 for memory in self.memories.drain(..).flatten() {
                     device.free_memory(memory, None);
                 }
+                device.destroy_fence(self.upload.fence, None);
+                device.destroy_command_pool(self.upload.pool, None);
             }
         }
     }
