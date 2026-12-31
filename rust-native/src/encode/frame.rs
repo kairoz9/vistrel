@@ -420,7 +420,15 @@ mod tests {
     use super::*;
     use crate::encode::hardware::slots::VramBinding;
     use crate::encode::pool::test_support::pool_with;
-    use crate::encode::pool::{POOL_DEPTH, heap_blocks};
+    use crate::encode::pool::{HostBlock, POOL_DEPTH, heap_blocks_for};
+
+    /// 测试用堆块批：容量覆盖小块写入
+    fn test_blocks() -> Vec<HostBlock> {
+        heap_blocks_for(
+            &crate::encode::StreamingProfile::new(16, 16, 30, 1_000_000),
+            (1, 1),
+        )
+    }
 
     /// 从待归还队列里筛出显存槽位索引（主机载荷就地析构）
     fn slot_idxs(queue: Vec<FramePayload>) -> Vec<u32> {
@@ -462,7 +470,7 @@ mod tests {
         assert!(inbox.take_discarded().is_empty(), "取走后队列必须清空");
 
         // 主机帧被覆盖同样入队，搬运的是块本身
-        let pool = pool_with(heap_blocks());
+        let pool = pool_with(test_blocks());
         let mut buf = pool.acquire().expect("池里必须有余量");
         buf.write(&[1u8; 16], None).unwrap();
         inbox.push(VideoFrame {
@@ -498,7 +506,7 @@ mod tests {
         let inbox = FrameInbox::new(Arc::clone(&doorbell));
         assert!(inbox.take().is_none(), "初始收件箱必须为空");
 
-        let pool = pool_with(heap_blocks());
+        let pool = pool_with(test_blocks());
 
         let mut buf1 = pool.acquire().expect("池里必须有余量");
         buf1.write(&[1u8; 128], None).unwrap();

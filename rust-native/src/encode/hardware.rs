@@ -622,7 +622,7 @@ mod tests {
     use crate::encode::hardware::nvenc::new_cuda_context;
     use crate::encode::hardware::slots::VramBinding;
     use crate::encode::pool::test_support::{host_payload, pool_with};
-    use crate::encode::pool::{HostBlock, POOL_DEPTH, heap_blocks};
+    use crate::encode::pool::{HostBlock, POOL_DEPTH, heap_blocks_for};
     use crate::encode::{FramePayload, StageCell, StreamingProfile};
 
     use super::*;
@@ -821,7 +821,7 @@ mod tests {
         assert_eq!(encoder.profile(), profile);
     }
 
-    /// NVENC 重建式重配后编码器继续可用：`cuda_ctx` 不随会话重建，旧块仍属于本域
+    /// NVENC 重建式重配后编码器继续可用：`cuda_ctx` 不随会话重建，几何扩大时换新尺寸块
     #[test]
     #[ignore = "requires GPU"]
     fn test_reconfigure_keeps_imported_vram_slots() {
@@ -844,13 +844,16 @@ mod tests {
                 VideoCodec::H264,
             )
             .expect("NVENC 重配失败");
-        assert!(fresh.is_empty(), "NVENC 不换 CUDA 上下文，重配不该交回新批");
+        assert!(
+            !fresh.is_empty(),
+            "几何扩大超过现有块容量，后端必须交回新尺寸块批"
+        );
         pool.attach(fresh);
         assert_eq!(encoder.profile().width(), 640);
 
         // 重配后编码路径仍然可用：产出有效码流
-        let (w, h) = (640usize, 360usize);
-        let payload = host_payload(&pool, vec![128u8; w * h * 4]);
+        let (cw, ch) = encoder.coded_extent();
+        let payload = host_payload(&pool, vec![128u8; crate::encode::nv12_len(cw, ch)]);
         let (nalu, _) = encoder
             .encode(&payload, true)
             .expect("重配后主机帧编码必须成功");
@@ -927,7 +930,8 @@ mod tests {
             let pool = pool_with(blocks);
             assert_eq!(encoder.backend_kind(), encoder_type, "请求即所得");
 
-            let payload = host_payload(&pool, vec![128u8; w * h * 4]);
+            let (cw, ch) = encoder.coded_extent();
+            let payload = host_payload(&pool, vec![128u8; crate::encode::nv12_len(cw, ch)]);
             let (nalu, is_key) = encoder
                 .encode(&payload, true)
                 .expect("首帧关键帧编码必须成功");
@@ -962,7 +966,8 @@ mod tests {
         };
         let pool = pool_with(blocks);
 
-        let payload = host_payload(&pool, vec![128u8; w * h * 4]);
+        let (cw, ch) = encoder.coded_extent();
+        let payload = host_payload(&pool, vec![128u8; crate::encode::nv12_len(cw, ch)]);
 
         let (nalu, is_key) = encoder
             .encode(&payload, true)
@@ -988,8 +993,9 @@ mod tests {
         };
         let _device_pool = pool_with(blocks);
 
-        let heap_pool = pool_with(heap_blocks());
-        let payload = host_payload(&heap_pool, vec![128u8; w * h * 4]);
+        let heap_pool = pool_with(heap_blocks_for(&profile, (16, 16)));
+        let (cw, ch) = encoder.coded_extent();
+        let payload = host_payload(&heap_pool, vec![128u8; crate::encode::nv12_len(cw, ch)]);
         let (nalu, is_key) = encoder
             .encode(&payload, true)
             .expect("Vulkan Video 必须能编码堆块（CPU 暂存路径）");
@@ -1013,7 +1019,8 @@ mod tests {
         let pool = pool_with(blocks);
         assert_eq!(pool.len(), POOL_DEPTH, "装批后池深度必须等于批大小");
 
-        let payload = host_payload(&pool, vec![128u8; w * h * 4]);
+        let (cw, ch) = encoder.coded_extent();
+        let payload = host_payload(&pool, vec![128u8; crate::encode::nv12_len(cw, ch)]);
         assert_eq!(pool.len(), POOL_DEPTH - 1, "取走一块后池里必须少一块");
 
         let (nalu, is_key) = encoder

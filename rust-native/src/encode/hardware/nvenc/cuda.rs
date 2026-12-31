@@ -168,9 +168,10 @@ pub(crate) fn enumerate_devices() -> Vec<CudaDeviceInfo> {
 /// 这块内存由帧环持有并**跨帧复用**：生产者把整帧直接写进来，NVENC 引擎经
 /// PCIe DMA 从同一个指针读帧（`backend.rs` 的系统内存输入缓冲路径）。
 ///
-/// 由 NVENC 后端独占持有（非 `Send`，创建与析构必在同一线程），只在编码线程分配与
-/// 析构，是自闭环的 RAII；该线程的上下文由后端长期绑定。
-pub(crate) struct PinnedHost {
+/// 本体存放在 `Arc` 中，由 NVENC 后端与交付帧池的 [`PinnedHostHandle`] 共享持有；
+/// 最后一个引用在编码线程（后端析构或帧池清 stale）释放时分配内存本体回收。
+/// 读写通过裸指针由帧池的单槽租借协议保证互斥。
+struct PinnedHost {
     ptr: NonNull<c_void>,
     cap: usize,
 }
@@ -222,6 +223,36 @@ impl PinnedHost {
     #[inline]
     pub(crate) fn as_ptr(&self) -> *const u8 {
         self.ptr.as_ptr() as *const u8
+    }
+}
+
+// SAFETY: 结构体只承载不可变的基址与容量；跨线程读写通过帧池租借协议保证同一块
+// 不会同时被写，裸指针访问不属于 Rust 借用约束；真正的释放动作在最后一个引用
+// 释放时发生，正常路径落在绑定 CUDA 上下文的编码线程（后端析构/清 stale）。
+unsafe impl Send for PinnedHost {}
+unsafe impl Sync for PinnedHost {}
+
+/// 锁页块的所有权句柄：后端与帧池块共享同一份 [`PinnedHost`]
+///
+/// 后端换块后旧批不再留在后端列表里，旧句柄由帧池在途帧自然保活，最后一个引用
+/// 释放时才回收内存；与帧池的 `HostBlock::Cuda` 一起区分同一块的归属代次。
+#[derive(Clone)]
+pub(crate) struct PinnedHostHandle(Arc<PinnedHost>);
+
+impl PinnedHostHandle {
+    /// 分配 `cap` 字节锁页内存；调用方须已绑定 CUDA 上下文（编码线程）
+    pub(crate) fn alloc(cap: usize) -> Result<Self, String> {
+        Ok(Self(Arc::new(PinnedHost::alloc(cap)?)))
+    }
+
+    #[inline]
+    pub(crate) fn as_ptr(&self) -> *const u8 {
+        self.0.as_ptr()
+    }
+
+    #[inline]
+    pub(crate) fn capacity(&self) -> usize {
+        self.0.capacity()
     }
 }
 

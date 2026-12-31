@@ -13,7 +13,7 @@ use super::hardware::nvenc::NvencBackend;
 use super::hardware::vulkan::VulkanVideoBackend;
 use super::software::SoftwareBackend;
 use crate::encode::hardware::slots::VramSlotDescriptor;
-use crate::encode::pool::{HostBlock, heap_blocks};
+use crate::encode::pool::{HostBlock, heap_blocks_for};
 use crate::encode::{FramePayload, StageCell, StreamingProfile, VideoCodec};
 
 /// 编码后端身份
@@ -163,7 +163,7 @@ impl VideoEncoder {
             }
             EncodeBackendKind::Software => (
                 Box::new(SoftwareBackend::new(profile, codec)?),
-                heap_blocks(),
+                heap_blocks_for(&profile, (1, 1)),
             ),
         };
 
@@ -327,7 +327,12 @@ mod tests {
     use super::*;
     use crate::encode::VideoCodec;
     use crate::encode::pool::test_support::pool_with;
-    use crate::encode::pool::{FramePool, heap_blocks};
+    use crate::encode::pool::{FramePool, heap_blocks_for};
+
+    /// 测试用堆块批：按档位尺寸分配
+    fn test_blocks(profile: &StreamingProfile) -> Vec<HostBlock> {
+        heap_blocks_for(profile, (1, 1))
+    }
 
     /// 取一块并写满 `color`，交给编码器
     fn host_frame(pool: &Arc<FramePool>, bytes: usize, color: u8) -> FramePayload {
@@ -367,10 +372,10 @@ mod tests {
         crate::encode::software::init_api_for_tests();
         let (w, h) = (1280usize, 720usize);
         let profile = StreamingProfile::new(w, h, 60, 4_000_000);
-        let pool = pool_with(heap_blocks());
+        let pool = pool_with(test_blocks(&profile));
         let (mut encoder, _blocks) =
             VideoEncoder::new_software(profile, VideoCodec::H264).expect("软编初始化应当成功");
-        let payload = host_frame(&pool, w * h * 4, 128);
+        let payload = host_frame(&pool, w * h * 3 / 2, 128);
 
         let (nalu, is_keyframe) = encoder
             .encode(&payload, true)
@@ -384,19 +389,22 @@ mod tests {
     fn test_unified_encoder_reconfigure() {
         crate::encode::software::init_api_for_tests();
         let profile = StreamingProfile::new(1280, 720, 60, 4_000_000);
-        let pool = pool_with(heap_blocks());
+        let pool = pool_with(test_blocks(&profile));
         let (mut encoder, _blocks) =
             VideoEncoder::new_software(profile, VideoCodec::H264).expect("软编初始化应当成功");
-        let payload = host_frame(&pool, 1280 * 720 * 4, 0);
+        let payload = host_frame(&pool, 1280 * 720 * 3 / 2, 0);
         let _ = encoder.encode(&payload, false);
 
         let new_profile = StreamingProfile::new(1600, 900, 30, 3_000_000);
+        let fresh = encoder
+            .reconfigure(new_profile, VideoCodec::H264)
+            .expect("软编重配不应失败");
+        assert_eq!(fresh.len(), crate::encode::pool::POOL_DEPTH);
         assert!(
-            encoder
-                .reconfigure(new_profile, VideoCodec::H264)
-                .expect("软编重配不会换批")
-                .is_empty(),
-            "软编不碰设备，重配不该交回新批"
+            fresh
+                .iter()
+                .all(|b| b.capacity() == crate::encode::pool::slot_bytes(&new_profile, (1, 1))),
+            "几何变化后软编必须交回新尺寸堆块"
         );
         assert_eq!(encoder.profile(), new_profile, "重配后门面档位必须同步");
     }
@@ -408,10 +416,10 @@ mod tests {
         crate::encode::software::init_api_for_tests();
         let (w, h) = (1280usize, 720usize);
         let profile = StreamingProfile::new(w, h, 60, 4_000_000);
-        let pool = pool_with(heap_blocks());
+        let pool = pool_with(test_blocks(&profile));
         let (mut encoder, _blocks) =
             VideoEncoder::new_software(profile, VideoCodec::H264).expect("软编初始化应当成功");
-        let payload = host_frame(&pool, w * h * 4, 0);
+        let payload = host_frame(&pool, w * h * 3 / 2, 0);
         encoder.encode(&payload, true).expect("首帧编码应当成功");
 
         encoder

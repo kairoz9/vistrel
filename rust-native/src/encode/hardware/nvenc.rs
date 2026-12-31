@@ -41,11 +41,13 @@ use cudarc::driver::{CudaContext, CudaStream};
 
 use crate::encode::encoder::{EncodeBackendKind, VideoEncodeBackend};
 use crate::encode::hardware::slots::{SlotTable, VramSlotDescriptor, ensure_batch_geometry};
-use crate::encode::pool::{HOST_SLOT_BYTES, HostBlock, POOL_DEPTH};
+use crate::encode::pool::{HostBlock, POOL_DEPTH, slot_bytes};
 use crate::encode::{EncodeStage, FramePayload, StageCell, StreamingProfile, VideoCodec};
 
 pub(crate) use cuda::new_cuda_context;
-use cuda::{COLOR_NUM_CHANNELS_RGBA, PinnedHost, VramSlot, import_cuda_slot, wait_timeline_sem};
+use cuda::{
+    COLOR_NUM_CHANNELS_RGBA, PinnedHostHandle, VramSlot, import_cuda_slot, wait_timeline_sem,
+};
 pub(crate) use dl::{NvencDriver, ensure_cuda_init, probe_cuda};
 use ffi::*;
 use session::NvencSession;
@@ -180,9 +182,9 @@ pub(crate) struct NvencBackend {
     /// 当前编码会话；重建期间与失败后为 `None`——失败不保留旧会话，
     /// 由下一次协商（用户刷新）整体重建
     session: Option<NvencSession>,
-    /// 锁页块本体：由本后端独占持有，由会话构造取基址、随后端析构释放
+    /// 锁页块所有权：与交付帧池的块句柄共享持有，全部句柄消失时回收
     /// （排在 `session` 之后，保证先注销输入登记再放开内存）
-    blocks: Vec<PinnedHost>,
+    blocks: Vec<PinnedHostHandle>,
     slots: SlotTable<SlotEntry>,
     /// 编码阻塞阶段出口：本后端只写阶段码，心跳由编码循环推进
     stage: Arc<StageCell>,
@@ -231,6 +233,8 @@ impl NvencBackend {
     ///
     /// 先归还槽位注册再拆会话，新会话才拿得到配额。失败不恢复旧会话，后端保持
     /// 无会话态，由下一次协商（用户刷新）重建；返回 Err 时槽位表已清空。
+    /// 几何超过当前块容量时换一批新尺寸锁页块并交回调用方装池；旧块由帧池旧批
+    /// 句柄保活，句柄全部消失时在编码线程回收。缩小时沿用大块，不额外换批。
     fn rebuild_session(
         &mut self,
         new_profile: StreamingProfile,
@@ -244,25 +248,54 @@ impl NvencBackend {
         self.clear_vram_slots();
         drop(self.session.take());
 
-        let session = NvencSession::new(
-            driver,
-            self.cuda_ctx.clone(),
-            new_profile,
-            new_codec,
-            &self.blocks,
-            self.stream.cu_stream(),
-        )
-        .map_err(|e| {
+        let needed = slot_bytes(&new_profile, (1, 1));
+        let reuse = self
+            .blocks
+            .first()
+            .is_some_and(|block| block.capacity() >= needed);
+        let wrap_err = |e: String| {
             format!(
                 "NVENC 会话重建失败（{}x{} {:?}）: {e}",
                 new_profile.width(),
                 new_profile.height(),
                 new_codec
             )
-        })?;
+        };
+
+        let (session, fresh_blocks) = if reuse {
+            let session = NvencSession::new(
+                driver,
+                self.cuda_ctx.clone(),
+                new_profile,
+                new_codec,
+                &self.blocks,
+                self.stream.cu_stream(),
+            )
+            .map_err(wrap_err)?;
+            (session, Vec::new())
+        } else {
+            let new_blocks: Vec<PinnedHostHandle> = (0..POOL_DEPTH)
+                .map(|_| PinnedHostHandle::alloc(needed))
+                .collect::<Result<_, _>>()?;
+            let session = NvencSession::new(
+                driver,
+                self.cuda_ctx.clone(),
+                new_profile,
+                new_codec,
+                &new_blocks,
+                self.stream.cu_stream(),
+            )
+            .map_err(wrap_err)?;
+            let handles: Vec<HostBlock> = new_blocks
+                .iter()
+                .map(|block| HostBlock::Cuda(block.clone()))
+                .collect();
+            // 旧批块由帧池旧句柄保活，最后一个句柄随编码线程清 stale 释放
+            self.blocks = new_blocks;
+            (session, handles)
+        };
         self.session = Some(session);
-        // 上下文未变，老块仍属于本后端，继续用
-        Ok(Vec::new())
+        Ok(fresh_blocks)
     }
 
     /// 按档位构建（主机帧一律 NV12，行距即宽度）
@@ -291,15 +324,13 @@ impl NvencBackend {
 
         // 池块先分配：会话构造期就要用它们的基址包装成系统内存输入缓冲，
         // 会话因此不会出现「已建但还没有输入缓冲」的状态
-        let blocks: Vec<PinnedHost> = (0..POOL_DEPTH)
-            .map(|_| PinnedHost::alloc(HOST_SLOT_BYTES))
+        let block_bytes = slot_bytes(&profile, (1, 1));
+        let blocks: Vec<PinnedHostHandle> = (0..POOL_DEPTH)
+            .map(|_| PinnedHostHandle::alloc(block_bytes))
             .collect::<Result<_, _>>()?;
         let handles: Vec<HostBlock> = blocks
             .iter()
-            .map(|b| HostBlock::Cuda {
-                ptr: b.as_ptr() as usize,
-                cap: b.capacity(),
-            })
+            .map(|block| HostBlock::Cuda(block.clone()))
             .collect();
         let session = NvencSession::new(
             driver,
@@ -622,10 +653,13 @@ mod tests {
         let mut failures = Vec::new();
         for (w, h) in [(480usize, 270usize), (640, 360), (400, 224), (320, 180)] {
             let target = StreamingProfile::new(w, h, 30, 1_000_000);
-            if let Err(e) = backend.reconfigure(target, VideoCodec::Av1) {
-                println!("重配 → {w}x{h}: 失败（{e}）");
-                failures.push((w, h, e));
-                continue;
+            match backend.reconfigure(target, VideoCodec::Av1) {
+                Ok(fresh) => pool.attach(fresh),
+                Err(e) => {
+                    println!("重配 → {w}x{h}: 失败（{e}）");
+                    failures.push((w, h, e));
+                    continue;
+                }
             }
             // 重配后必须立刻能编出关键帧：分辨率变了而码流还是旧几何，
             // 解码端就会一直等到序列头

@@ -16,8 +16,9 @@ use std::sync::{Arc, Weak};
 use ash::vk;
 use parking_lot::Mutex;
 
+use crate::encode::hardware::nvenc::cuda::PinnedHostHandle;
 use crate::encode::hardware::vulkan::{HostBuffer, VideoDevice};
-use crate::encode::{MAX_CODED_ALIGN, MAX_HEIGHT, MAX_WIDTH, nv12_len};
+use crate::encode::{StreamingProfile, nv12_len};
 
 /// 池深（同时在途的主机帧数上限）
 ///
@@ -25,18 +26,14 @@ use crate::encode::{MAX_CODED_ALIGN, MAX_HEIGHT, MAX_WIDTH, nv12_len};
 /// 更深只是把延迟换成空转，取不到块时丢帧比排队正确。
 pub(crate) const POOL_DEPTH: usize = 3;
 
-/// 单块容量：**最大档位 coded 几何**的 NV12，即 3840 × 2176 × 1.5 = 12,533,760 字节
+/// 单块容量：当前档位编码尺寸（按后端 coded 对齐）的 NV12 字节数
 ///
 /// 用 coded 而不是 display：GPU 侧 CSC 按编码尺寸读取对齐补齐的行（生产侧只写了
-/// display 行），缓冲必须装得下这些读取。
-///
-/// 固定最大几何而不是按档位分配：内存域只在换 codec / 换后端时才变，块若随分辨率走，
-/// 每次改档位都要换批（等于把 `attach` 的析构点搬到用户点下钻的路径上）。代价是
-/// 1080p 档位每块多占约 9.4 MB。
-pub(crate) const HOST_SLOT_BYTES: usize = nv12_len(
-    MAX_WIDTH,
-    MAX_HEIGHT.div_ceil(MAX_CODED_ALIGN) * MAX_CODED_ALIGN,
-);
+/// display 行），缓冲必须装得下这些读取。后端分配块必须不低于该值，否则编码补齐会越界。
+pub(crate) fn slot_bytes(profile: &StreamingProfile, align: (u32, u32)) -> usize {
+    let (width, height) = profile.coded_extent((align.0 as usize, align.1 as usize));
+    nv12_len(width, height)
+}
 
 /// 一批主机帧块的共享寿命凭证：`strong_count == 1` 即该批全部块句柄已消失
 pub(crate) type BatchLease = Arc<()>;
@@ -46,8 +43,8 @@ pub(crate) type BatchLease = Arc<()>;
 /// 三种家族只在「谁读得懂这块内存」上不同，对生产者都是可直写的字节区。
 /// 跨线程流转，指针值无诊断意义，故 `Debug` 只报家族。
 pub(crate) enum HostBlock {
-    /// CUDA 锁页内存句柄：内存本体归 NVENC 后端独占持有
-    Cuda { ptr: usize, cap: usize },
+    /// CUDA 锁页内存：内存本体与 NVENC 后端共享持有，最后句柄消失时回收
+    Cuda(PinnedHostHandle),
     /// Vulkan 持久映射的 host-visible 缓冲：Vulkan Video 后端可零拷贝直用
     Vulkan(HostBuffer),
     /// 普通堆内存：软编自给自足，不需要设备可读
@@ -60,7 +57,7 @@ pub(crate) enum HostBlock {
 impl HostBlock {
     pub(crate) fn as_ptr(&self) -> *const u8 {
         match self {
-            Self::Cuda { ptr, .. } => *ptr as *const u8,
+            Self::Cuda(block) => block.as_ptr(),
             Self::Vulkan(buf) => buf.as_ptr(),
             Self::Heap(vec) => vec.as_ptr(),
             #[cfg(test)]
@@ -72,9 +69,9 @@ impl HostBlock {
     fn as_mut_slice(&mut self) -> &mut [u8] {
         let capacity = self.capacity();
         match self {
-            // SAFETY: 锁页内存由编码线程独占持有、覆盖 `capacity` 字节；`&mut self` 排除别名
-            Self::Cuda { ptr, .. } => unsafe {
-                std::slice::from_raw_parts_mut(*ptr as *mut u8, capacity)
+            // SAFETY: 所有权句柄保证锁页内存在本块存活期内有效；`&mut self` 排除别名
+            Self::Cuda(block) => unsafe {
+                std::slice::from_raw_parts_mut(block.as_ptr() as *mut u8, capacity)
             },
             // SAFETY: 持久映射基址覆盖 `size()` 字节，本块存活期内恒有效
             Self::Vulkan(buf) => unsafe { std::slice::from_raw_parts_mut(buf.as_ptr(), capacity) },
@@ -86,7 +83,7 @@ impl HostBlock {
 
     pub(crate) fn capacity(&self) -> usize {
         match self {
-            Self::Cuda { cap, .. } => *cap,
+            Self::Cuda(block) => block.capacity(),
             Self::Vulkan(buf) => buf.size() as usize,
             // 堆块按槽长分配且从不缩短，长度即可写容量（与 `as_mut_slice` 同一口径）
             Self::Heap(vec) => vec.len(),
@@ -103,7 +100,7 @@ impl HostBlock {
 
     pub(crate) fn cuda_ptr(&self) -> Option<*const u8> {
         match self {
-            Self::Cuda { ptr, .. } => Some(*ptr as *const u8),
+            Self::Cuda(block) => Some(block.as_ptr()),
             _ => None,
         }
     }
@@ -132,7 +129,7 @@ impl HostBlock {
 impl std::fmt::Debug for HostBlock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let family = match self {
-            Self::Cuda { .. } => "Cuda",
+            Self::Cuda(_) => "Cuda",
             Self::Vulkan(_) => "Vulkan",
             Self::Heap(_) => "Heap",
             #[cfg(test)]
@@ -145,18 +142,20 @@ impl std::fmt::Debug for HostBlock {
     }
 }
 
-/// 堆块批：软编的输入内存，与设备无关
-pub(crate) fn heap_blocks() -> Vec<HostBlock> {
+/// 按档位分配一批堆块（软编输入），容量取该档位编码尺寸
+pub(crate) fn heap_blocks_for(profile: &StreamingProfile, align: (u32, u32)) -> Vec<HostBlock> {
+    let bytes = slot_bytes(profile, align);
     (0..POOL_DEPTH)
-        .map(|_| HostBlock::Heap(vec![0u8; HOST_SLOT_BYTES]))
+        .map(|_| HostBlock::Heap(vec![0u8; bytes]))
         .collect()
 }
 
-/// 测试用假设备块批：模拟后端在自己的设备上分配的一批块
+/// 测试用假设备块批：按档位尺寸模拟后端在自己的设备上分配的一批块
 #[cfg(test)]
-pub(crate) fn fake_device_blocks() -> Vec<HostBlock> {
+pub(crate) fn fake_device_blocks(profile: &StreamingProfile) -> Vec<HostBlock> {
+    let bytes = slot_bytes(profile, (1, 1));
     (0..POOL_DEPTH)
-        .map(|_| HostBlock::FakeDevice(vec![0u8; HOST_SLOT_BYTES]))
+        .map(|_| HostBlock::FakeDevice(vec![0u8; bytes]))
         .collect()
 }
 
@@ -394,14 +393,18 @@ impl FrameBuf {
             ));
         }
         match block {
-            HostBlock::Cuda { ptr, .. } => {
-                // SAFETY: 块由本结构独占租借，编码后端保证 `ptr` 指向的 `capacity` 字节
-                // 锁页内存在归还前有效且无别名；长度已按容量校验；源切片与它不可能重叠。
+            HostBlock::Cuda(pinned) => {
+                // SAFETY: 块由本结构独占租借，所有权句柄保证 `pinned` 指向的 `capacity`
+                // 字节锁页内存在归还前有效且无别名；长度已按容量校验；源切片与它不可能重叠。
                 // 刻意不用流式 NT（copy_streaming）：1080p 时目标大部分落在 L3 内，
                 // NT 绕缓存即放弃该收益（实测 +44~78%）；1440p 超 L3 后受 NT 存储吞吐
                 // 上限限制仍略慢（+11~18%）
                 unsafe {
-                    std::ptr::copy_nonoverlapping(src.as_ptr(), *ptr as *mut u8, src.len());
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr(),
+                        pinned.as_ptr() as *mut u8,
+                        src.len(),
+                    );
                 }
                 Ok(())
             }
@@ -506,12 +509,16 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::pool_with;
     use super::*;
-    use crate::encode::{StreamingProfile, host_nv12_len};
+
+    /// 测试用堆块批：容量足够覆盖小块读写与补齐用例
+    fn test_blocks() -> Vec<HostBlock> {
+        heap_blocks_for(&StreamingProfile::new(128, 128, 30, 1_000_000), (1, 1))
+    }
 
     /// 归还后必须能再取到：池深固定，取空即 None
     #[test]
     fn test_acquire_and_recycle_round_trip() {
-        let pool = pool_with(heap_blocks());
+        let pool = pool_with(test_blocks());
 
         let mut held = Vec::new();
         for _ in 0..POOL_DEPTH {
@@ -526,7 +533,7 @@ mod tests {
     /// 长度与采集几何不符时必须拒：短了读不到，长了会被按 display 行距重读而错位
     #[test]
     fn test_pad_in_place_rejects_length_mismatch() {
-        let pool = pool_with(heap_blocks());
+        let pool = pool_with(test_blocks());
         let display = (4usize, 4usize);
         let coded = (8usize, 8usize);
         let exact = nv12_len(display.0, display.1);
@@ -558,7 +565,7 @@ mod tests {
     /// 未声明采集几何的帧不得就地补齐（成品布局的帧应直接交给编码器）
     #[test]
     fn test_pad_in_place_requires_display() {
-        let pool = pool_with(heap_blocks());
+        let pool = pool_with(test_blocks());
         let mut frame = pool.acquire().expect("装批后池里必须有块");
         frame
             .write(&vec![0u8; nv12_len(4, 4)], None)
@@ -570,7 +577,7 @@ mod tests {
     /// 就地补齐：右侧复制行尾采样（UV 成对）、底部复制最后一行，整块恰为编码尺寸
     #[test]
     fn test_pad_in_place_layout_matches_coded_extent() {
-        let pool = pool_with(heap_blocks());
+        let pool = pool_with(test_blocks());
         let mut frame = pool.acquire().expect("装批后池里必须有块");
 
         // 采集 4x4 → 编码 8x8（两个方向都要补）
@@ -636,41 +643,40 @@ mod tests {
         }
     }
 
-    /// 写入后字节视图必须是同一次拷贝，容量超标必须报错而不是截断
-    /// 容量按 coded 尺寸算而不是 display：GPU 侧 CSC 要读补齐行
+    /// 生产块容量按档位编码尺寸推导，不再固定吃最大几何
     #[test]
-    fn test_host_slot_bytes_cover_coded_extent() {
-        // 码率与本用例无关（只验几何），占位即可
-        let max = StreamingProfile::new(MAX_WIDTH, MAX_HEIGHT, 30, 4_000_000);
-        assert_eq!(
-            HOST_SLOT_BYTES,
-            host_nv12_len(&max, (MAX_CODED_ALIGN, MAX_CODED_ALIGN)),
-            "单块容量必须恰好是最大档位的编码尺寸 NV12"
-        );
+    fn test_slot_bytes_and_heap_blocks_follow_profile_geometry() {
+        let profile = StreamingProfile::new(1920, 1080, 60, 4_000_000);
+        let coded = slot_bytes(&profile, (16, 16));
+        assert_eq!(coded, nv12_len(1920, 1088));
+
+        let blocks = heap_blocks_for(&profile, (16, 16));
+        assert_eq!(blocks.len(), POOL_DEPTH);
+        assert!(blocks.iter().all(|block| block.capacity() == coded));
     }
 
     #[test]
     fn test_write_and_slice() {
-        let pool = pool_with(heap_blocks());
+        let pool = pool_with(test_blocks());
         let mut frame = pool.acquire().unwrap();
         let src = vec![7u8; 4096];
         frame.write(&src, None).expect("容量内写入必须成功");
         assert_eq!(frame.as_slice(), src.as_slice());
         assert_eq!(frame.len(), src.len());
 
-        let too_big = vec![0u8; HOST_SLOT_BYTES + 1];
+        let too_big = vec![0u8; nv12_len(128, 128) + 1];
         assert!(frame.write(&too_big, None).is_err(), "超容量必须报错");
     }
 
     /// 同批换块（如重新分配相同家族的一批）：池仍满，不产生 stale
     #[test]
     fn test_attach_replaces_batch_and_keeps_pool_full() {
-        let pool = pool_with(heap_blocks());
+        let pool = pool_with(test_blocks());
         let inflight = pool.acquire().unwrap();
         drop(inflight);
         assert_eq!(pool.len(), POOL_DEPTH);
 
-        pool.attach(heap_blocks());
+        pool.attach(test_blocks());
         assert_eq!(pool.len(), POOL_DEPTH, "换批后仍是满池");
         assert_eq!(
             pool.stale_len(),
@@ -682,12 +688,12 @@ mod tests {
     /// 批次凭证在旧块全部离开池与在途帧后才结清
     #[test]
     fn test_batch_lease_settles_after_old_handles_gone() {
-        let pool = pool_with(heap_blocks());
+        let pool = pool_with(test_blocks());
         let lease = pool.current_lease().expect("装批后必须有当前批凭证");
         assert!(Arc::strong_count(&lease) > 1, "池内仍有旧批块");
 
         let in_flight = pool.acquire().expect("池里必须有块");
-        pool.attach(heap_blocks());
+        pool.attach(test_blocks());
         assert!(
             Arc::strong_count(&lease) > 1,
             "在途帧仍持有旧批块，不得结清"
@@ -702,7 +708,7 @@ mod tests {
     /// 空批是「沿用当前批」，绝不能换批或把当前批清掉
     #[test]
     fn test_attach_empty_keeps_current_batch() {
-        let pool = pool_with(heap_blocks());
+        let pool = pool_with(test_blocks());
         let before = pool.current_lease().expect("装批后必须有当前批凭证");
         pool.attach(Vec::new());
         assert!(

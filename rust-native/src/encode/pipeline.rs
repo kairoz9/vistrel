@@ -346,7 +346,7 @@ mod tests {
     use crate::encode::frame::FrameInbox;
     use crate::encode::hardware::slots::VramBinding;
     use crate::encode::nv12_len;
-    use crate::encode::pool::{HOST_SLOT_BYTES, HostBlock};
+    use crate::encode::pool::HostBlock;
     use tokio::sync::Notify;
 
     /// 测试管线：独立门铃与收件箱，控制面只保留发送端
@@ -363,12 +363,13 @@ mod tests {
     #[test]
     fn test_push_host_frame_carries_display_and_raw_bytes() {
         let (pipeline, inbox) = test_pipeline();
+        let display = (8usize, 8usize);
+        // 块容量按用例补齐后的编码尺寸 16x16 准备
         pipeline
             .pool
-            .attach(vec![HostBlock::Heap(vec![0u8; HOST_SLOT_BYTES])]);
+            .attach(vec![HostBlock::Heap(vec![0u8; nv12_len(16, 16)])]);
         assert_eq!(pipeline.pool.len(), 1, "attach 之后池里必须有块");
 
-        let display = (8usize, 8usize);
         let source = vec![7u8; nv12_len(display.0, display.1)];
         pipeline.push_host_frame(0, &source, display);
 

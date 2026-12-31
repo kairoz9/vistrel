@@ -19,7 +19,7 @@ mod vram_slot;
 
 use crate::encode::encoder::{EncodeBackendKind, VideoEncodeBackend};
 use crate::encode::hardware::slots::{SlotTable, VramSlotDescriptor, ensure_batch_geometry};
-use crate::encode::pool::{HOST_SLOT_BYTES, HostBlock, POOL_DEPTH};
+use crate::encode::pool::{HostBlock, POOL_DEPTH, slot_bytes};
 use crate::encode::{FramePayload, StageCell, StreamingProfile, VideoCodec, nv12_len};
 
 use std::sync::Arc;
@@ -229,8 +229,8 @@ impl VulkanVideoBackend {
             intra_cycle,
         );
         // 帧块必须建在本后端自己的设备上：分配失败即整体构造失败，块随构造交回给帧池
-        let blocks = allocate_host_frames(&device)?;
         let coded_align = caps.coded_granularity();
+        let blocks = allocate_host_frames(&device, slot_bytes(&profile, coded_align))?;
 
         Ok((
             Self {
@@ -451,11 +451,11 @@ impl VideoEncodeBackend for VulkanVideoBackend {
 /// （871µs/14.4MiB vs 默认堆 1447µs，-40%）；
 /// 全管线 A/B 收益被运行期内存控制器争用压缩（1080p -6%、1440p 持平），但无回归且
 /// 隔离优势明确，故采用。写路径不动：`copy_streaming` 的 128B 四寄存器流水快于单发 NT。
-fn allocate_host_frames(device: &VideoDevice) -> Result<Vec<HostBlock>, String> {
+fn allocate_host_frames(device: &VideoDevice, bytes: usize) -> Result<Vec<HostBlock>, String> {
     let mut blocks = Vec::with_capacity(POOL_DEPTH);
     for i in 0..POOL_DEPTH {
         let buffer = device.host_buffer_cached(
-            HOST_SLOT_BYTES as u64,
+            bytes as u64,
             vk::BufferUsageFlags::TRANSFER_SRC,
             &format!("Vistrel 主机帧 {i}"),
         )?;

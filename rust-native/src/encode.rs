@@ -270,12 +270,6 @@ pub const MAX_WIDTH: usize = 3840;
 pub const MAX_HEIGHT: usize = 2160;
 pub const MAX_FPS: usize = 240;
 
-/// 编码尺寸对齐粒度的上界
-///
-/// 各后端自己声明 `pictureAccessGranularity`（最松的软编不要求对齐，多数 Vulkan 驱动
-/// 声明 16，NVIDIA 在 4K 上实际声明 64）。主机帧池按最坏值一次算足，免得容量随后端漂移。
-const MAX_CODED_ALIGN: usize = 64;
-
 /// 显示几何的公共对齐：各后端**输入**要求的并集（宽 %4、高 %2）
 ///
 /// NVENC 的 NV12 主机输入按 `pitch = width` 登记，驱动要求 pitch 为 4 的倍数、高度为偶数；
@@ -641,16 +635,6 @@ pub fn profile_level(
 // NV12 两平面的字节数：Y 平面 `width * height`，交织 UV 平面同面积一半
 pub(crate) const fn nv12_len(width: usize, height: usize) -> usize {
     width * height * 3 / 2
-}
-
-/// 主机帧（NV12）在给定对齐粒度下的字节数：**编码尺寸** × 1.5
-///
-/// 跨语言约定：采集侧按编码尺寸出帧（尺寸由编码器回执给出）。生产路径用编码器自己的
-/// `extent()`，本函数只供测试造载荷。
-#[cfg(test)]
-pub(crate) fn host_nv12_len(profile: &StreamingProfile, align: (usize, usize)) -> usize {
-    let (width, height) = profile.coded_extent(align);
-    nv12_len(width, height)
 }
 
 #[cfg(test)]

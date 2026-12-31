@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use crate::encode::encoder::{EncodeBackendKind, VideoEncodeBackend};
 use crate::encode::frame::FramePayload;
 use crate::encode::hardware::slots::VramSlotDescriptor;
-use crate::encode::pool::HostBlock;
+use crate::encode::pool::{HostBlock, heap_blocks_for};
 use crate::encode::{
     MAX_BPP, StreamingProfile, VideoCodec, calculate_dynamic_bitrate, h264_level_idc,
 };
@@ -541,7 +541,7 @@ impl VideoEncodeBackend for SoftwareBackend {
         }
     }
 
-    /// 软编吃堆块，与设备块走同一个池；它不碰设备，重配也不换内存域，故恒返回空批。
+    /// 软编吃堆块，与设备块走同一个池；它不碰设备，但几何变化会换新尺寸块批
     /// codec 不参与几何比对：软编域只出 H264，上游钳制已保证
     fn reconfigure(
         &mut self,
@@ -552,7 +552,7 @@ impl VideoEncodeBackend for SoftwareBackend {
             return Ok(Vec::new());
         }
         *self = Self::new(new_profile, new_codec)?;
-        Ok(Vec::new())
+        Ok(heap_blocks_for(&new_profile, (1, 1)))
     }
 
     /// 运行期改目标码率 (bps)，不重建编码器、不强制关键帧

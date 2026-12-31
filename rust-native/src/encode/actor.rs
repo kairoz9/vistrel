@@ -886,7 +886,8 @@ impl EncoderActor {
 mod tests {
     /// 采集侧按编码尺寸出帧：软编不补齐（对齐粒度 1），测试载荷即编码尺寸 × 1.5
     fn host_bytes(profile: &StreamingProfile) -> usize {
-        crate::encode::host_nv12_len(profile, (1, 1))
+        let (width, height) = profile.coded_extent((1, 1));
+        nv12_len(width, height)
     }
 
     use bytes::Bytes;
@@ -1014,7 +1015,7 @@ mod tests {
         Arc::new(move |profile, codec, kind, _stage| {
             Ok((
                 VideoEncoder::from_backend(profile, codec, Box::new(FakeBackend { kind })),
-                fake_device_blocks(),
+                fake_device_blocks(&profile),
             ))
         })
     }
@@ -1442,15 +1443,14 @@ mod tests {
 
         let new_profile = StreamingProfile::new(1600, 900, 60, 5_000_000);
         state.profile = new_profile;
-        if let Some(encoder) = &mut state.encoder {
-            // 软编不碰设备，重配不该交回新批
-            assert!(
-                encoder
-                    .reconfigure(new_profile, VideoCodec::H264)
-                    .unwrap()
-                    .is_empty()
-            );
-        }
+        let fresh = if let Some(encoder) = &mut state.encoder {
+            let fresh = encoder.reconfigure(new_profile, VideoCodec::H264).unwrap();
+            assert_eq!(fresh.len(), POOL_DEPTH, "几何变化后软编必须交回新尺寸块批");
+            fresh
+        } else {
+            panic!("Expected software encoder");
+        };
+        pool.attach(fresh);
 
         let frame_bytes = host_bytes(&new_profile);
         let mut p2 = host_payload(&pool, vec![0u8; frame_bytes]);
@@ -1790,7 +1790,7 @@ mod tests {
                         usable: true,
                     }),
                 ),
-                fake_device_blocks(),
+                fake_device_blocks(&profile),
             ))
         })
     }

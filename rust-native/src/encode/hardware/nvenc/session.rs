@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use cudarc::driver::CudaContext;
 
-use super::cuda::PinnedHost;
+use super::cuda::PinnedHostHandle;
 use super::dl::NvencDriver;
 use super::ffi::*;
 use super::session_params::{
@@ -182,7 +182,7 @@ impl NvencSession {
         cuda_ctx: Arc<CudaContext>,
         profile: StreamingProfile,
         codec: VideoCodec,
-        blocks: &[PinnedHost],
+        blocks: &[PinnedHostHandle],
         io_stream: CUstream,
     ) -> Result<Self, String> {
         let (width, height) = (profile.width() as u32, profile.height() as u32);
