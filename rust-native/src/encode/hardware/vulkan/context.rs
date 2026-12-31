@@ -7,7 +7,9 @@
 //! 不同族，任何「第一个编码族」的取法都是对某一块卡的过拟合。
 
 use std::ffi::{CString, c_char};
-use std::sync::{Arc, OnceLock};
+#[cfg(test)]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 
 // `push` 是 `TaggedStructure` trait 的方法，不导入就无法链 pNext
 use ash::vk::{self, TaggedStructure};
@@ -230,18 +232,44 @@ fn probe() -> Result<VulkanProbe, String> {
     load_probe()
 }
 
+/// 进程级共享实例缓存；[`VulkanInstance::release_shared`] 置空后下一次调用重建实例
+static SHARED: Mutex<Option<VulkanInstance>> = Mutex::new(None);
+
 impl VulkanInstance {
     /// 探测底座构造：动态加载系统 loader → 建 instance → 挑物理设备并快照队列族能力
     ///
-    /// 进程内共享同一份实例；`VkDevice` 仍由 [`VideoDevice::new`](super::device::VideoDevice::new)
-    /// 按 codec 各自创建。
+    /// 进程内共享同一份实例（缓存可被 [`Self::release_shared`] 显式释放）；`VkDevice`
+    /// 仍由 [`VideoDevice::new`](super::device::VideoDevice::new) 按 codec 各自创建。
     ///
     /// loader 或设备低于 1.3 下限、无设备可选即报错（fail-fast，被挡设备逐条列出原因）；
     /// 校验层只在显式设置 `VISTREL_VULKAN_VALIDATION` 时启用，被要求却不可用会告警。
     /// 不创建 `VkDevice`——那是 `VideoDevice::new` 的事
     pub fn new(app_name: &str) -> Result<Self, String> {
-        static SHARED: OnceLock<Result<VulkanInstance, String>> = OnceLock::new();
-        SHARED.get_or_init(|| Self::create(app_name)).clone()
+        if let Some(instance) = SHARED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+        {
+            return Ok(instance);
+        }
+        // 建实例不持锁：创建可能较慢，且测试并发闸等待期间不得阻塞其他线程
+        let created = Self::create(app_name)?;
+        let mut cached = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cached.as_ref() {
+            return Ok(existing.clone());
+        }
+        *cached = Some(created.clone());
+        Ok(created)
+    }
+
+    /// 释放进程级共享缓存中的实例引用
+    ///
+    /// 现存的设备/后端各自持有 `Arc` 克隆，最后一个引用释放时销毁 `VkInstance`；
+    /// 之后再调用 [`Self::new`] 会重新创建实例。
+    pub(crate) fn release_shared() {
+        let taken = SHARED.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(taken);
     }
 
     fn create(app_name: &str) -> Result<Self, String> {

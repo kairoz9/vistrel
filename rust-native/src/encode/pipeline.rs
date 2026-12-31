@@ -169,8 +169,8 @@ impl VideoPipeline {
                 if outcome.is_err() {
                     log::error!("编码 Actor 发生 panic");
                 }
-                // 此时编码器与块均已析构或弃置：在本线程归还进程级 primary context
-                crate::encode::hardware::nvenc::cuda::release_cuda_context();
+                // 此时编码器与块均已析构或弃置：归还全部进程级硬编驱动资源
+                crate::encode::hardware::retain_backend_resources(None);
             })
             .expect("Failed to spawn vistrel-encoder-actor thread");
         // 探测完成、或在探测/线程启动期 panic 导致发送端断开时解除等待

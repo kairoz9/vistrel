@@ -645,6 +645,10 @@ impl EncoderActor {
         if let Some(old) = self.encoder.take() {
             self.retire_encoder(old);
         }
+        // 只保留目标后端的进程级驱动资源：旧后端已退役，其余后端的缓存立即释放
+        crate::encode::hardware::retain_backend_resources(
+            (target != EncodeBackendKind::Software).then_some(target),
+        );
         let built = if target == EncodeBackendKind::Software {
             self.install_software(profile, codec);
             self.encoder.is_some()

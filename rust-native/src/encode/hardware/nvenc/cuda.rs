@@ -27,10 +27,10 @@ pub(super) const COLOR_NUM_CHANNELS_RGBA: u32 = 4;
 /// 由 [`release_cuda_context`] 在编码线程退出前统一归还
 static CUDA_CONTEXT: Mutex<Option<(i32, Arc<CudaContext>)>> = Mutex::new(None);
 
-/// 归还 primary context 锚；须在编码线程退出前（编码器与块均已析构或弃置）调用
+/// 归还 primary context 锚；引擎停机与切换到其他后端时调用
 ///
-/// 调用线程已长期绑定该上下文，cudarc 的 Drop 绑定为 no-op；该线程随后即退出，
-/// 不存在把上下文残留在宿主线程上的问题。
+/// 现存 `NvencBackend` 各自持有上下文引用，最后一个引用释放时由 cudarc 归还
+/// primary context；本线程若继续使用 CUDA，须经 `CudaContext::new` 重新 retain 并绑定。
 pub(crate) fn release_cuda_context() {
     let old = {
         let mut anchor = CUDA_CONTEXT.lock().unwrap_or_else(|e| e.into_inner());

@@ -428,7 +428,8 @@ fn encoder_caps_options_json_with(software_enabled: bool) -> Vec<serde_json::Val
 ///
 /// 探测按 Vulkan 主设备厂商圈定候选：NVIDIA 上 NVENC 与 Vulkan Video 都试，
 /// NVENC 优先（Tier 1）；AMD/Intel 探测 Vulkan Video；无 Vulkan 环境兜底探测
-/// NVENC。全部成功的后端进入清单，优先序即清单序。
+/// NVENC。全部成功的后端进入清单，优先序即清单序。探测后只保留首选后端的
+/// 常驻驱动资源，其余后端的缓存经 [`retain_backend_resources`] 释放。
 ///
 /// # 返回
 /// 探测后的完整清单；本机无硬编时为 `None`。
@@ -475,11 +476,33 @@ pub fn bootstrap_hardware_caps() -> Option<Arc<[BackendCapability]>> {
         );
         ProbeOutcome::Capabilities(detected.into())
     };
+    let selected = probe
+        .backends()
+        .and_then(|list| list.first().map(|p| p.backend_type));
 
     // 一次 store 发布「已探测」与探测结果——两者同处一个值，不存在标志与内容分叉的窗口
     HARDWARE_CAPS.store(Arc::new(probe));
 
+    // 探测期两套驱动栈都可能已初始化；只保留默认首选后端的常驻资源，
+    // 其余后端的实例/上下文缓存立即释放，待切换选中时按需重建
+    retain_backend_resources(selected);
+
     hardware_backends()
+}
+
+/// 收敛进程级硬编驱动资源：只保留 `selected` 后端的常驻资源，释放其余后端的缓存
+///
+/// 能力快照不受影响（清单仍如实列出全部硬编后端），仅摘除驱动驻留资源：
+/// [`VulkanInstance::release_shared`](vulkan::context::VulkanInstance::release_shared)
+/// 与 CUDA primary context 锚。现存设备/后端各自持有引用，最后一个引用释放时完成销毁；
+/// `selected` 为 `None`（软编在位或引擎停机）时释放全部硬编资源。
+pub(crate) fn retain_backend_resources(selected: Option<EncodeBackendKind>) {
+    if selected != Some(EncodeBackendKind::VulkanVideo) {
+        vulkan::context::VulkanInstance::release_shared();
+    }
+    if selected != Some(EncodeBackendKind::Nvenc) {
+        nvenc::cuda::release_cuda_context();
+    }
 }
 
 /// 测试专用：GPU 资源并发闸
