@@ -33,11 +33,11 @@ class VistrelCommandsTest {
         Bootstrap.bootStrap();
     }*/
     //? }
-    private static void startService(FakeSessionServer.Factory factory, FakeSessionServer.FakeEncoderChannel channel) {
+    private static void startService(FakeSessionServer server, FakeSessionServer.FakeEncoderChannel channel) {
         VistrelService.stop();
         VistrelService.start(
                 () -> new VistrelConfig(30808, "old123", false, true),
-                factory,
+                server,
                 channel,
                 channel,
                 FakeSessionServer.FAKE_PROFILE_APPLIER
@@ -45,7 +45,7 @@ class VistrelCommandsTest {
     }
 
     private static void startService() {
-        startService(new FakeSessionServer.Factory(), new FakeSessionServer.FakeEncoderChannel());
+        startService(new FakeSessionServer(), new FakeSessionServer.FakeEncoderChannel());
     }
 
     @Test
@@ -75,8 +75,7 @@ class VistrelCommandsTest {
     @Test
     void testApplyPasswordChangeUpdatesConfig() {
         String original = VistrelConfig.current().password();
-        FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
-        startService(factory, new FakeSessionServer.FakeEncoderChannel());
+        startService(new FakeSessionServer(), new FakeSessionServer.FakeEncoderChannel());
         try {
             String message = VistrelCommands.applyPasswordChange(" new456 ");
             Assertions.assertTrue(message.contains("new456"), "反馈须携带新密码");
@@ -181,9 +180,8 @@ class VistrelCommandsTest {
         FakeSessionServer.FakeEncoderChannel channel = new FakeSessionServer.FakeEncoderChannel();
         // 能力判定仍认为本机可硬编（显存直通门控据此放行）
         channel.vramDirectSupported = true;
-        FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
-        startService(factory, channel);
-        FakeSessionServer server = factory.latest();
+        FakeSessionServer server = new FakeSessionServer();
+        startService(server, channel);
         try {
             server.simulateClientConnected(1280, 720, 60, "software");
             String status = VistrelCommands.statusMessage().getString();
@@ -203,7 +201,7 @@ class VistrelCommandsTest {
     void testStatusShowsNoBackendWithoutSession() {
         FakeSessionServer.FakeEncoderChannel channel = new FakeSessionServer.FakeEncoderChannel();
         channel.vramDirectSupported = true;
-        startService(new FakeSessionServer.Factory(), channel);
+        startService(new FakeSessionServer(), channel);
         try {
             String status = VistrelCommands.statusMessage().getString();
             Assertions.assertTrue(status.contains("无活跃会话"), status);
@@ -224,9 +222,8 @@ class VistrelCommandsTest {
                 EncoderCaps.State.CAPABILITIES,
                 List.of(new EncoderCaps.Backend("vulkan_video", List.of("H264", "H265"), "AMD Radeon RX 7900 XTX"))
         );
-        FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
-        startService(factory, channel);
-        FakeSessionServer server = factory.latest();
+        FakeSessionServer server = new FakeSessionServer();
+        startService(server, channel);
         try {
             server.simulateClientConnected(1280, 720, 60, "vulkan_video");
             String status = VistrelCommands.statusMessage().getString();

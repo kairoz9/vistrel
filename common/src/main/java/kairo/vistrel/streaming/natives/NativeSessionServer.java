@@ -2,12 +2,11 @@ package kairo.vistrel.streaming.natives;
 
 import java.util.List;
 import java.util.Objects;
-import java.util.function.Consumer;
 import kairo.vistrel.Constants;
 import kairo.vistrel.config.VistrelConfig;
 import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.NativeResult;
-import kairo.vistrel.streaming.ProfileCoordinatorPort;
+import kairo.vistrel.streaming.SessionCollaborators;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.http.EmbeddedHttpServer;
 import kairo.vistrel.streaming.http.ChannelPipelineFactory;
@@ -19,23 +18,118 @@ import kairo.vistrel.util.Addresses;
 
 /**
  * 基于底层 JNI NativeBridge 的 WebRTC 网络与信令服务实现
+ *
+ * <p>实例可重复启停：每次 {@link #start} 按当轮协调端口与文本输入出口重建信令层与
+ * HTTP/WS 宿主，{@link #stop} 释放它们并把实例留在可再次启动的状态。
  */
 public final class NativeSessionServer implements SessionServer {
-    private final SignalingServer signalingServer;
-    private final ChannelPipelineFactory pipelineFactory;
-    private final EmbeddedHttpServer httpServer;
+    private final HttpRouteTable routeTable;
+    private final SessionCollaborators collaborators;
+    private volatile SignalingServer signalingServer;
+    private volatile ChannelPipelineFactory pipelineFactory;
+    private volatile EmbeddedHttpServer httpServer;
     private volatile boolean running = false;
 
     /**
-     * @param profile    档位协调端口
-     * @param textInput  浏览器文本输入出口
-     * @param routeTable HTTP 路由表
+     * @param routeTable      HTTP 路由表
+     * @param collaborators   当轮协作对象；组合根每次启动前发布，本实例在 start 时读取
      */
-    public NativeSessionServer(ProfileCoordinatorPort profile, Consumer<String> textInput, HttpRouteTable routeTable) {
-        Objects.requireNonNull(profile, "profile 不能为空");
-        Objects.requireNonNull(textInput, "textInput 不能为空");
-        Objects.requireNonNull(routeTable, "routeTable 不能为空");
-        this.signalingServer = new SignalingServer(new SignalingDelegate() {
+    public NativeSessionServer(HttpRouteTable routeTable, SessionCollaborators collaborators) {
+        this.routeTable = Objects.requireNonNull(routeTable, "routeTable 不能为空");
+        this.collaborators = Objects.requireNonNull(collaborators, "collaborators 不能为空");
+    }
+
+    @Override
+    public void onSessionStateChanged() {
+        SignalingServer signaling = signalingServer;
+        if (signaling != null) {
+            signaling.onSessionStateChanged();
+        }
+    }
+
+    @Override
+    public synchronized void start(String address, int port) {
+        if (running) {
+            return;
+        }
+        NativeBridge.load();
+        String loadedCodecs = "";
+        try {
+            SessionCollaborators.Snapshot snapshot = collaborators.current();
+            SignalingServer signaling =
+                    new SignalingServer(signalingDelegate(), snapshot.profile(), snapshot.textInput(), List.of());
+            ChannelPipelineFactory pipeline = new ChannelPipelineFactory(routeTable);
+            EmbeddedHttpServer http =
+                    new EmbeddedHttpServer(() -> pipeline.pipeline(signaling), signaling::closeActiveSession);
+            signalingServer = signaling;
+            pipelineFactory = pipeline;
+            httpServer = http;
+            // 服务端 trickle 的候选经信令层推给当前活跃连接
+            NativeBridge.setLocalIceCandidateSink(signaling::sendToActiveClient);
+            // 软编库由 Native 在 natives 目录内按 codec 注册表解析（文件经网页设置导入），
+            // 不发起网络下载
+            // 媒体面与信令共用监听地址与端口号：固定端口，防火墙一条 TCP+UDP 规则就能放行
+            loadedCodecs = NativeBridge.startEngine(
+                    OpenH264Loader.nativesDirectory(),
+                    mediaBindAddress(address, port),
+                    VistrelConfig.current().softwareEncoder()
+            );
+            http.start(address, port);
+            running = true;
+        } catch (Throwable t) {
+            Constants.LOG.error("启动 NativeSessionServer 失败: {}", t.getMessage(), t);
+            shutdownComponents();
+            NativeBridge.stopEngine();
+        } finally {
+            // 以 Native 回执为准：解压/二次校验失败时状态接口必须如实报告未加载；
+            // 启动失败的引擎已被拆除，不能沿用回执
+            OpenH264Loader.confirmLoaded(running ? loadedCodecs : "");
+        }
+    }
+
+    @Override
+    public synchronized void stop() {
+        if (!running) {
+            return;
+        }
+        try {
+            AccessTokens.rotateKey();
+            shutdownComponents();
+            NativeBridge.stopEngine();
+        } catch (Throwable t) {
+            Constants.LOG.warn("停止 NativeSessionServer 时发生异常: {}", t.getMessage());
+        } finally {
+            running = false;
+        }
+    }
+
+    /**
+     * 关闭本轮信令层与 HTTP/WS 宿主并清空引用；可重复调用
+     */
+    private void shutdownComponents() {
+        EmbeddedHttpServer http = httpServer;
+        ChannelPipelineFactory pipeline = pipelineFactory;
+        httpServer = null;
+        pipelineFactory = null;
+        signalingServer = null;
+        if (http != null) {
+            try {
+                http.stop();
+            } catch (Throwable t) {
+                Constants.LOG.warn("停止 HTTP/WS 宿主异常: {}", t.getMessage());
+            }
+        }
+        if (pipeline != null) {
+            try {
+                pipeline.shutdown();
+            } catch (Throwable t) {
+                Constants.LOG.warn("停止 HTTP 管道执行器异常: {}", t.getMessage());
+            }
+        }
+    }
+
+    private static SignalingDelegate signalingDelegate() {
+        return new SignalingDelegate() {
             @Override
             public NativeResult onOffer(
                     String offerSdpJson,
@@ -66,65 +160,7 @@ public final class NativeSessionServer implements SessionServer {
             public void onSessionClosed() {
                 NativeBridge.closeSession();
             }
-        }, profile, textInput, List.of());
-        this.pipelineFactory = new ChannelPipelineFactory(routeTable);
-        this.httpServer = new EmbeddedHttpServer(
-                () -> pipelineFactory.pipeline(signalingServer),
-                signalingServer::closeActiveSession
-        );
-    }
-
-    @Override
-    public void onSessionStateChanged() {
-        signalingServer.onSessionStateChanged();
-    }
-
-    @Override
-    public synchronized void start(String address, int port) {
-        if (running) {
-            return;
-        }
-
-        NativeBridge.load();
-        String loadedCodecs = "";
-        try {
-            // 服务端 trickle 的候选经信令层推给当前活跃连接
-            NativeBridge.setLocalIceCandidateSink(signalingServer::sendToActiveClient);
-            // 软编库由 Native 在 natives 目录内按 codec 注册表解析（文件经网页设置导入），
-            // 不发起网络下载
-            // 媒体面与信令共用监听地址与端口号：固定端口，防火墙一条 TCP+UDP 规则就能放行
-            loadedCodecs = NativeBridge.startEngine(
-                    OpenH264Loader.nativesDirectory(),
-                    mediaBindAddress(address, port),
-                    VistrelConfig.current().softwareEncoder()
-            );
-            httpServer.start(address, port);
-            running = true;
-        } catch (Throwable t) {
-            Constants.LOG.error("启动 NativeSessionServer 失败: {}", t.getMessage(), t);
-            NativeBridge.stopEngine();
-        } finally {
-            // 以 Native 回执为准：解压/二次校验失败时状态接口必须如实报告未加载；
-            // 启动失败的引擎已被拆除，不能沿用回执
-            OpenH264Loader.confirmLoaded(running ? loadedCodecs : "");
-        }
-    }
-
-    @Override
-    public synchronized void stop() {
-        if (!running) {
-            return;
-        }
-        try {
-            AccessTokens.rotateKey();
-            httpServer.stop();
-            pipelineFactory.shutdown();
-            NativeBridge.stopEngine();
-        } catch (Throwable t) {
-            Constants.LOG.warn("停止 NativeSessionServer 时发生异常: {}", t.getMessage());
-        } finally {
-            running = false;
-        }
+        };
     }
 
     @Override
@@ -151,6 +187,9 @@ public final class NativeSessionServer implements SessionServer {
 
     @Override
     public void pushEvent(ClientEvent event) {
-        signalingServer.pushEvent(event);
+        SignalingServer signaling = signalingServer;
+        if (signaling != null) {
+            signaling.pushEvent(event);
+        }
     }
 }

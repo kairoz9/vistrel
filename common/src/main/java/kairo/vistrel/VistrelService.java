@@ -14,8 +14,8 @@ import kairo.vistrel.input.InputInjector;
 import kairo.vistrel.platform.Services;
 import kairo.vistrel.streaming.EncoderCaps;
 import kairo.vistrel.streaming.EncoderChannel;
+import kairo.vistrel.streaming.SessionCollaborators;
 import kairo.vistrel.streaming.SessionServer;
-import kairo.vistrel.streaming.SessionServerFactory;
 import kairo.vistrel.streaming.http.HttpRouteTable;
 import kairo.vistrel.streaming.http.endpoints.AuthHttpEndpoint;
 import kairo.vistrel.streaming.http.endpoints.DownloadHttpEndpoint;
@@ -63,8 +63,22 @@ public final class VistrelService {
      * 控制面：手动启停与自愈重启共用的串行队列 + 自愈冷却闸；冷却只约束自愈，手动不受限
      */
     private static final RestartGate CONTROL = new RestartGate(STALL_RESTART_MIN_INTERVAL_NS, System::nanoTime);
+    /**
+     * 当轮协作对象链路：组合根每次启动前发布当轮协调端口与文本输入出口，
+     * 控制面实例（含测试替身）构造时共享同一实例
+     */
+    private static final SessionCollaborators SESSION_COLLABORATORS = new SessionCollaborators();
 
     private VistrelService() {
+    }
+
+    /**
+     * 组合根持有的协作对象链路：控制面实例构造时与其共享同一实例
+     *
+     * @return 单例链路，不为 {@code null}
+     */
+    public static SessionCollaborators sessionCollaborators() {
+        return SESSION_COLLABORATORS;
     }
 
     /**
@@ -105,23 +119,22 @@ public final class VistrelService {
                         new DownloadHttpEndpoint(List.of(VistrelClientHooks::screenshotsDirectory))
         );
         NativeEncoderChannel dataPlane = new NativeEncoderChannel();
-        SessionServerFactory serverFactory =
-                (profile, textInput) -> new NativeSessionServer(profile, textInput, routeTable);
-        start(VistrelConfig::current, serverFactory, dataPlane, dataPlane, new NativeProfileApplier());
+        SessionServer server = new NativeSessionServer(routeTable, SESSION_COLLABORATORS);
+        start(VistrelConfig::current, server, dataPlane, dataPlane, new NativeProfileApplier());
     }
 
     /**
-     * 依赖注入启动入口：允许测试与高级场景注入自定义配置视图、控制面工厂、数据面通道与档位 ask 出口。
+     * 依赖注入启动入口：允许测试与高级场景注入自定义配置视图、控制面服务、数据面通道与档位 ask 出口。
      *
-     * @param config        配置视图
-     * @param serverFactory 控制面服务工厂；每次启动调用一次以端口装配新实例
-     * @param encoder       数据面编码通道实现
-     * @param inputEvents   输入事件源实现
-     * @param applier       阻塞式档位 ask 出口；只在后台工作线程调用
+     * @param config      配置视图
+     * @param server      控制面服务实例；可跨启停复用，每次启动按当轮协作对象装配
+     * @param encoder     数据面编码通道实现
+     * @param inputEvents 输入事件源实现
+     * @param applier     阻塞式档位 ask 出口；只在后台工作线程调用
      */
     public static synchronized void start(
             Supplier<VistrelConfig> config,
-            SessionServerFactory serverFactory,
+            SessionServer server,
             EncoderChannel encoder,
             InputEventSource inputEvents,
             ProfileCoordinator.Applier applier
@@ -131,7 +144,7 @@ public final class VistrelService {
             return;
         }
         Objects.requireNonNull(config, "配置视图不能为空");
-        Objects.requireNonNull(serverFactory, "SessionServerFactory 不能为空");
+        Objects.requireNonNull(server, "SessionServer 不能为空");
         Objects.requireNonNull(encoder, "EncoderChannel 不能为空");
         Objects.requireNonNull(inputEvents, "InputEventSource 不能为空");
         Objects.requireNonNull(applier, "档位 ask 出口不能为空");
@@ -166,20 +179,15 @@ public final class VistrelService {
             /*InputInjector injector = new InputInjector(
                     inputEvents, new GlfwInputAdapter(), VistrelService::isStreaming, VistrelClientHooks::onCursorState);*/
             //? }
-            // 5. 构造 WebRTC 网络信令服务：协调器与文本出口在构造期一次注入，服务实例每次启动独立装配
-            SessionServer server = Objects.requireNonNull(
-                    serverFactory.create(profileCoordinator, injector::enqueueText),
-                    "SessionServerFactory 返回 null"
-            );
-            // 6. 监听装配（唤醒不带状态）
+            // 5. 监听装配（唤醒不带状态）
             profileCoordinator.addListener(videoScheduler::applySessionState);
             profileCoordinator.addListener(audioScheduler::applySessionState);
             profileCoordinator.addListener(server::onSessionStateChanged);
             profileCoordinator.addListener(VistrelClientHooks::applySessionState);
-            // 整体发布运行期快照：协调器先于 server.start 启动，启动窗口内监听器即可见活跃组件
+            // 整体发布运行期快照与当轮协作对象绑定：协调器先于 server.start 启动，
+            // 启动窗口内监听器即可见活跃组件，控制面 start 时读得到当轮协作对象
             runtime = new StreamingRuntime(
                     config,
-                    serverFactory,
                     server,
                     encoder,
                     inputEvents,
@@ -188,6 +196,7 @@ public final class VistrelService {
                     audioScheduler,
                     injector
             );
+            SESSION_COLLABORATORS.bind(profileCoordinator, injector::enqueueText);
             profileCoordinator.start();
             server.start(cfg.bindAddress(), cfg.port());
             if (!server.isRunning()) {
@@ -250,6 +259,7 @@ public final class VistrelService {
         }
         // 摘取先于拆解：停机当刻起 isRunning / isStreaming / getters 即刻失效
         runtime = null;
+        SESSION_COLLABORATORS.clear();
         accessUrl = null;
         VistrelClientHooks.resetJoinNotice();
         // 先停服务：同步关闭监听入口、活跃会话与底层引擎，避免拆除窗口内建出半死活会话
@@ -378,7 +388,7 @@ public final class VistrelService {
         }
         start(
                 current.config(),
-                current.serverFactory(),
+                current.server(),
                 current.encoder(),
                 current.inputEvents(),
                 current.coordinator().applier()
@@ -498,7 +508,6 @@ public final class VistrelService {
      */
     private record StreamingRuntime(
             Supplier<VistrelConfig> config,
-            SessionServerFactory serverFactory,
             SessionServer server,
             EncoderChannel encoder,
             InputEventSource inputEvents,

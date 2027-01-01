@@ -17,15 +17,15 @@ public class VistrelServiceBrowserActionTest {
     private FakeSessionServer fakeServer;
 
     static FakeSessionServer startFakeService() {
-        FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
+        FakeSessionServer server = new FakeSessionServer();
         VistrelService.start(
                 () -> new VistrelConfig(30808, "testPassword123", false, true),
-                factory,
+                server,
                 new FakeSessionServer.FakeEncoderChannel(),
                 new FakeSessionServer.FakeEncoderChannel(),
                 FakeSessionServer.FAKE_PROFILE_APPLIER
         );
-        return factory.latest();
+        return server;
     }
 
     static void stopFakeService() {
