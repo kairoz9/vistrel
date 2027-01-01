@@ -5,4 +5,4 @@ edition = "2024"
 publish = false
 
 [dependencies]
-bindgen = "0.73"
+bindgen = "0.73.2"
