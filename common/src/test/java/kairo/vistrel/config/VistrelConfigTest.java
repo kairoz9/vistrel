@@ -22,7 +22,7 @@ class VistrelConfigTest {
 
     @Test
     void testMissingPasswordGeneratesSixCharCode() throws IOException {
-        Files.writeString(tempDir.resolve("vistrel.properties"), "port=38081\naudioBitrate=128\n");
+        Files.writeString(tempDir.resolve("vistrel.properties"), "port=38081\n");
         VistrelConfig.load(tempDir);
 
         Assertions.assertEquals(6, VistrelConfig.current().password().length(), "无密码可用时自动生成 6 位随机码");
@@ -31,7 +31,7 @@ class VistrelConfigTest {
     @Test
     void testVramDirectReadFromConfigAndWrittenBack() throws IOException {
         // 缺键时按默认值 true 补全并回写；显式 false 必须生效
-        Files.writeString(tempDir.resolve("vistrel.properties"), "port=38081\naudioBitrate=128\n");
+        Files.writeString(tempDir.resolve("vistrel.properties"), "port=38081\n");
         VistrelConfig.load(tempDir);
 
         Assertions.assertTrue(VistrelConfig.current().vramDirect(), "缺键时默认开启显存直通");

@@ -109,7 +109,6 @@ empty to disable authentication entirely — only advisable on a trusted network
 | `password`        | `auto`    | `auto` regenerates per start; a literal (6–64 chars) stays fixed; empty disables authentication.                                     |
 | `vramDirect`      | `true`    | VRAM Direct toggle. Disable to force RAM Readback.                                                                                   |
 | `softwareEncoder` | `true`    | Software encoder toggle. Disable to skip loading OpenH264.                                                                            |
-| `audioBitrate`    | `128`     | Audio bitrate in kbps (32–510).                                                                                                      |
 
 The native library is extracted from the jar into the loader's config directory
 at `vistrel/natives/<platform>/`. To use a custom build, pass

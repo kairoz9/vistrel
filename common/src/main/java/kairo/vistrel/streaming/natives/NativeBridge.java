@@ -327,13 +327,6 @@ public class NativeBridge {
     public static native void pushSystemFrame(java.nio.ByteBuffer buffer, int width, int height);
 
     /**
-     * 设置音频推流比特率 (kbps)
-     *
-     * @param bitrateKbps 目标比特率 (如 96, 128, 256)
-     */
-    public static native void setAudioBitrate(int bitrateKbps);
-
-    /**
      * 向 Native 引擎投递一帧音频 PCM 数据 (48kHz Stereo 16-bit PCM)
      *
      * @param buffer            包含 16-bit PCM 的堆外 DirectBuffer (单帧通常为 3840 字节)

@@ -39,7 +39,6 @@ public final class VistrelConfig {
      * 监听地址：默认 0.0.0.0（全部网卡）
      */
     private static final String KEY_BIND_ADDRESS = "bindAddress";
-    private static final String KEY_AUDIO_BITRATE = "audioBitrate";
     /**
      * 显存直通开关：关闭后恒定使用内存回读管线
      */
@@ -51,7 +50,6 @@ public final class VistrelConfig {
     private static final String KEY_SOFTWARE_ENCODER = "softwareEncoder";
     public static final String DEFAULT_BIND_ADDRESS = "0.0.0.0";
     public static final int DEFAULT_PORT = 30808;
-    public static final int DEFAULT_AUDIO_BITRATE = 128;
     public static final boolean DEFAULT_VRAM_DIRECT = true;
     public static final boolean DEFAULT_SOFTWARE_ENCODER = true;
     private static final String PASSWORD_CHARSET = "23456789abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -60,7 +58,6 @@ public final class VistrelConfig {
     private final String bindAddress;
     private final int port;
     private final String password;
-    private final int audioBitrate;
     private final boolean vramDirect;
     private final boolean softwareEncoder;
     // 密码是否为启动期临时生成（为真时只存在于内存，落盘写回哨兵值 auto）
@@ -71,19 +68,17 @@ public final class VistrelConfig {
      *
      * @param port            监听端口
      * @param password        访问密码；空串表示禁用密码认证（任何连接免密直连）
-     * @param audioBitrate    音频推流比特率 (kbps)
      * @param vramDirect      显存直通开关；关闭后恒定使用内存回读管线
      * @param softwareEncoder 软件编码开关；关闭后不加载 OpenH264
      */
-    public VistrelConfig(int port, String password, int audioBitrate, boolean vramDirect, boolean softwareEncoder) {
-        this(port, DEFAULT_BIND_ADDRESS, password, audioBitrate, vramDirect, softwareEncoder, false);
+    public VistrelConfig(int port, String password, boolean vramDirect, boolean softwareEncoder) {
+        this(port, DEFAULT_BIND_ADDRESS, password, vramDirect, softwareEncoder, false);
     }
 
     private VistrelConfig(
             int port,
             String bindAddress,
             String password,
-            int audioBitrate,
             boolean vramDirect,
             boolean softwareEncoder,
             boolean ephemeralPassword
@@ -91,7 +86,6 @@ public final class VistrelConfig {
         this.port = port;
         this.bindAddress = Objects.requireNonNull(bindAddress, "bindAddress 不能为空");
         this.password = Objects.requireNonNull(password, "password 不能为空");
-        this.audioBitrate = audioBitrate;
         this.vramDirect = vramDirect;
         this.softwareEncoder = softwareEncoder;
         this.ephemeralPassword = ephemeralPassword;
@@ -106,15 +100,7 @@ public final class VistrelConfig {
      */
     public VistrelConfig withPassword(String newPassword) {
         // 显式设定密码即退出自动轮换，玩家希望固定密码不变
-        return new VistrelConfig(
-                this.port,
-                this.bindAddress,
-                newPassword,
-                this.audioBitrate,
-                this.vramDirect,
-                this.softwareEncoder,
-                false
-        );
+        return new VistrelConfig(this.port, this.bindAddress, newPassword, this.vramDirect, this.softwareEncoder, false);
     }
 
     /**
@@ -128,25 +114,6 @@ public final class VistrelConfig {
                 newPort,
                 this.bindAddress,
                 this.password,
-                this.audioBitrate,
-                this.vramDirect,
-                this.softwareEncoder,
-                this.ephemeralPassword
-        );
-    }
-
-    /**
-     * 衍生一份更换音频比特率的配置快照，本实例不变
-     *
-     * @param newAudioBitrate 新音频推流比特率 (kbps)
-     * @return 仅音频比特率字段不同的新不可变实例
-     */
-    public VistrelConfig withAudioBitrate(int newAudioBitrate) {
-        return new VistrelConfig(
-                this.port,
-                this.bindAddress,
-                this.password,
-                newAudioBitrate,
                 this.vramDirect,
                 this.softwareEncoder,
                 this.ephemeralPassword
@@ -164,7 +131,6 @@ public final class VistrelConfig {
                 this.port,
                 this.bindAddress,
                 this.password,
-                this.audioBitrate,
                 newVramDirect,
                 this.softwareEncoder,
                 this.ephemeralPassword
@@ -182,7 +148,6 @@ public final class VistrelConfig {
                 this.port,
                 this.bindAddress,
                 this.password,
-                this.audioBitrate,
                 this.vramDirect,
                 newSoftwareEncoder,
                 this.ephemeralPassword
@@ -216,10 +181,6 @@ public final class VistrelConfig {
      */
     public boolean ephemeralPassword() {
         return ephemeralPassword;
-    }
-
-    public int audioBitrate() {
-        return audioBitrate;
     }
 
     public boolean vramDirect() {
@@ -343,25 +304,7 @@ public final class VistrelConfig {
             props.setProperty(KEY_PORT, String.valueOf(DEFAULT_PORT));
             modified = true;
         }
-        // 3. 音频推流比特率 (默认 128 kbps，支持 64 ~ 510)
-        int parsedAudioBitrate = DEFAULT_AUDIO_BITRATE;
-        String rawBitrate = props.getProperty(KEY_AUDIO_BITRATE);
-        if (rawBitrate != null) {
-            try {
-                int parsed = Integer.parseInt(rawBitrate.trim());
-                if (parsed >= 32 && parsed <= 510) {
-                    parsedAudioBitrate = parsed;
-                } else {
-                    Constants.LOG.warn("配置项 audioBitrate ({}) 越界 [32..510]，回退为默认值 {}", parsed, DEFAULT_AUDIO_BITRATE);
-                }
-            } catch (NumberFormatException e) {
-                Constants.LOG.warn("配置项 audioBitrate 非法，回退为默认值 {}", DEFAULT_AUDIO_BITRATE);
-            }
-        } else {
-            props.setProperty(KEY_AUDIO_BITRATE, String.valueOf(DEFAULT_AUDIO_BITRATE));
-            modified = true;
-        }
-        // 4. 显存直通硬件开关 (默认 true)
+        // 3. 显存直通硬件开关 (默认 true)
         boolean parsedVramDirect = DEFAULT_VRAM_DIRECT;
         String rawVramDirect = props.getProperty(KEY_VRAM_DIRECT);
         if (rawVramDirect != null) {
@@ -370,7 +313,7 @@ public final class VistrelConfig {
             props.setProperty(KEY_VRAM_DIRECT, String.valueOf(DEFAULT_VRAM_DIRECT));
             modified = true;
         }
-        // 5. 软件编码开关 (默认 true)；关闭后不加载 OpenH264
+        // 4. 软件编码开关 (默认 true)；关闭后不加载 OpenH264
         boolean parsedSoftwareEncoder = DEFAULT_SOFTWARE_ENCODER;
         String rawSoftwareEncoder = props.getProperty(KEY_SOFTWARE_ENCODER);
         if (rawSoftwareEncoder != null) {
@@ -379,7 +322,7 @@ public final class VistrelConfig {
             props.setProperty(KEY_SOFTWARE_ENCODER, String.valueOf(DEFAULT_SOFTWARE_ENCODER));
             modified = true;
         }
-        // 6. 监听地址 (默认 0.0.0.0 即全部网卡)；合法性在绑定期校验，非法直接 fail-closed
+        // 5. 监听地址 (默认 0.0.0.0 即全部网卡)；合法性在绑定期校验，非法直接 fail-closed
         String parsedBindAddress = DEFAULT_BIND_ADDRESS;
         String rawBindAddress = props.getProperty(KEY_BIND_ADDRESS);
         if (rawBindAddress != null && !rawBindAddress.trim().isEmpty()) {
@@ -397,7 +340,6 @@ public final class VistrelConfig {
                 parsedPort,
                 parsedBindAddress,
                 parsedPassword,
-                parsedAudioBitrate,
                 parsedVramDirect,
                 parsedSoftwareEncoder,
                 ephemeralPassword
@@ -416,7 +358,6 @@ public final class VistrelConfig {
         props.setProperty(KEY_PASSWORD, config.ephemeralPassword() ? PASSWORD_AUTO : config.password());
         props.setProperty(KEY_PORT, String.valueOf(config.port()));
         props.setProperty(KEY_BIND_ADDRESS, config.bindAddress());
-        props.setProperty(KEY_AUDIO_BITRATE, String.valueOf(config.audioBitrate()));
         props.setProperty(KEY_VRAM_DIRECT, String.valueOf(config.vramDirect()));
         props.setProperty(KEY_SOFTWARE_ENCODER, String.valueOf(config.softwareEncoder()));
 

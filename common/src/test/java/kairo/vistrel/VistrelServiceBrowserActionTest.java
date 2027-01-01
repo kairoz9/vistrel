@@ -19,7 +19,7 @@ public class VistrelServiceBrowserActionTest {
     static FakeSessionServer startFakeService() {
         FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
         VistrelService.start(
-                () -> new VistrelConfig(30808, "testPassword123", 128, false, true),
+                () -> new VistrelConfig(30808, "testPassword123", false, true),
                 factory,
                 new FakeSessionServer.FakeEncoderChannel(),
                 new FakeSessionServer.FakeEncoderChannel()

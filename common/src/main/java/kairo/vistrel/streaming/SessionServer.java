@@ -23,11 +23,6 @@ public interface SessionServer {
     boolean isRunning();
 
     /**
-     * 设置音频推流编码码率 (kbps)
-     */
-    void setAudioBitrate(int bitrateKbps);
-
-    /**
      * 推送下行控制事件
      *
      * <p>调用方线程不限，实现必须异步入队；无活跃连接时静默丢弃。

@@ -83,11 +83,6 @@ impl AudioEncoder {
             .map_err(AudioEncodeError::Opus)?;
         Ok(&self.output_buffer[..encoded_len])
     }
-
-    /// 动态调节音频比特率
-    pub fn set_bitrate(&mut self, bitrate_bps: i32) -> Result<(), OpusError> {
-        self.encoder.set_bitrate(Bitrate::Bits(bitrate_bps))
-    }
 }
 
 #[cfg(test)]

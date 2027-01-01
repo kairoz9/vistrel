@@ -30,7 +30,7 @@ public class VistrelServiceTest {
         FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
         FakeSessionServer.FakeEncoderChannel fakeChannel = new FakeSessionServer.FakeEncoderChannel();
 
-        VistrelConfig config = new VistrelConfig(30808, "testPassword123", 128, false, true);
+        VistrelConfig config = new VistrelConfig(30808, "testPassword123", false, true);
         // 启动服务 (注入冻结配置视图、控制面工厂与数据面)
         VistrelService.start(() -> config, factory, fakeChannel, fakeChannel);
         FakeSessionServer fakeServer = factory.latest();
@@ -38,7 +38,6 @@ public class VistrelServiceTest {
         Assertions.assertTrue(VistrelService.isRunning(), "启动后应处于运行状态");
         Assertions.assertSame(fakeServer, VistrelService.getServer());
         Assertions.assertSame(fakeChannel, VistrelService.getChannel());
-        Assertions.assertEquals(128, fakeServer.getAudioBitrate());
         // 模拟远程客户端连入
         fakeServer.simulateClientConnected(1280, 720, 30);
         Assertions.assertTrue(VistrelService.isStreaming(), "客户端接入后应当处于推流活跃状态");
@@ -60,7 +59,7 @@ public class VistrelServiceTest {
         FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
         FakeSessionServer.FakeEncoderChannel fakeChannel = new FakeSessionServer.FakeEncoderChannel();
 
-        VistrelConfig config = new VistrelConfig(30808, "testPassword123", 128, false, true);
+        VistrelConfig config = new VistrelConfig(30808, "testPassword123", false, true);
         VistrelService.start(() -> config, factory, fakeChannel, fakeChannel);
         FakeSessionServer fakeServer = factory.latest();
         Assertions.assertTrue(fakeServer.emitTextInput("停机前"), "运行中 sink 已接线，文本照常送达");
@@ -76,8 +75,8 @@ public class VistrelServiceTest {
         FakeSessionServer.FakeEncoderChannel channel1 = new FakeSessionServer.FakeEncoderChannel();
         FakeSessionServer.FakeEncoderChannel channel2 = new FakeSessionServer.FakeEncoderChannel();
 
-        VistrelConfig config1 = new VistrelConfig(30808, "pass1", 128, false, true);
-        VistrelConfig config2 = new VistrelConfig(30808, "pass2", 128, false, true);
+        VistrelConfig config1 = new VistrelConfig(30808, "pass1", false, true);
+        VistrelConfig config2 = new VistrelConfig(30808, "pass2", false, true);
 
         VistrelService.start(() -> config1, factory1, channel1, channel1);
         FakeSessionServer server1 = factory1.latest();
@@ -96,7 +95,7 @@ public class VistrelServiceTest {
     void testStallAutoRestartRebuildsService() {
         FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
         FakeSessionServer.FakeEncoderChannel channel1 = new FakeSessionServer.FakeEncoderChannel();
-        VistrelConfig config = new VistrelConfig(30808, "restartPass123", 128, false, true);
+        VistrelConfig config = new VistrelConfig(30808, "restartPass123", false, true);
         VistrelService.resetRestartCooldownForTest();
         VistrelService.start(() -> config, factory, channel1, channel1);
         FakeSessionServer server1 = factory.latest();
@@ -129,7 +128,7 @@ public class VistrelServiceTest {
         FakeSessionServer.FakeEncoderChannel channel1 = new FakeSessionServer.FakeEncoderChannel();
         // 生产同构的可变视图（生产即 VistrelConfig::current）：改密 = 视图更新 + 推活实例
         AtomicReference<VistrelConfig> view =
-                new AtomicReference<>(new VistrelConfig(30808, "initialPass123", 128, false, true));
+                new AtomicReference<>(new VistrelConfig(30808, "initialPass123", false, true));
         VistrelService.start(view::get, factory, channel1, channel1);
         FakeSessionServer server1 = factory.latest();
         view.set(view.get().withPassword("changedPass456"));
@@ -150,7 +149,7 @@ public class VistrelServiceTest {
         LoopbackBinding.markContextReady();
         FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
         FakeSessionServer.FakeEncoderChannel channel1 = new FakeSessionServer.FakeEncoderChannel();
-        VistrelConfig config = new VistrelConfig(30808, "audioPass123", 128, false, true);
+        VistrelConfig config = new VistrelConfig(30808, "audioPass123", false, true);
         VistrelService.start(() -> config, factory, channel1, channel1);
         VistrelService.stop();
         VistrelService.start(() -> config, factory, channel1, channel1);

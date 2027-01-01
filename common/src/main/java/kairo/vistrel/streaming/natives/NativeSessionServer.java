@@ -145,12 +145,6 @@ public final class NativeSessionServer implements SessionServer {
     }
 
     @Override
-    public void setAudioBitrate(int bitrateKbps) {
-        NativeBridge.load();
-        NativeBridge.setAudioBitrate(bitrateKbps);
-    }
-
-    @Override
     public void pushEvent(ClientEvent event) {
         signalingServer.pushEvent(event);
     }

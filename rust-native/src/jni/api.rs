@@ -771,25 +771,6 @@ fn validate_display_extent(
 
 const _: jni::NativeMethod = native_method! {
     java_type = "kairo.vistrel.streaming.natives.NativeBridge",
-    export = "Java_kairo_vistrel_streaming_natives_NativeBridge_setAudioBitrate",
-    error_policy = LogErrorAndDefault,
-    static fn set_audio_bitrate(bitrate_kbps: jint) -> void,
-};
-
-fn set_audio_bitrate<'caller>(
-    _env: &mut Env<'caller>,
-    _class: JClass<'caller>,
-    bitrate_kbps: jint,
-) -> jni::errors::Result<()> {
-    let state = get_global();
-    if let Some(sessions) = state.streaming_engine.load().as_ref() {
-        sessions.audio().set_bitrate(bitrate_kbps);
-    }
-    Ok(())
-}
-
-const _: jni::NativeMethod = native_method! {
-    java_type = "kairo.vistrel.streaming.natives.NativeBridge",
     export = "Java_kairo_vistrel_streaming_natives_NativeBridge_pushAudioPcm",
     error_policy = LogErrorAndDefault,
     static fn push_audio_pcm(buffer: JByteBuffer, samples_per_channel: jint) -> void,

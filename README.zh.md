@@ -89,7 +89,6 @@ OpenH264 软件编码在每条 Minecraft 版本线和无论什么显卡上都可
 | `password`        | `auto`    | auto 为每次启动换新密码；字面值（6–64 位）固定不变；空值禁用密码认证 |
 | `vramDirect`      | `true`    | 显存直通开关，关闭则固定走内存回读                                   |
 | `softwareEncoder` | `true`    | 软件编码开关，关闭后不加载 OpenH264                                  |
-| `audioBitrate`    | `128`     | 音频码率 (kbps)，允许范围 32–510                                     |
 
 原生库默认从 jar 内解压到加载器配置目录下的 `vistrel/natives/<平台>/`（默认 `config/`）；如需改用自定义库，可加 JVM 参数 `-Dvistrel.nativeLib=<库文件路径>`。
 

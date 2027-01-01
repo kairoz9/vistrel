@@ -102,17 +102,4 @@ impl AudioLoopback {
             Err(e) => log::warn!("Opus 音频编码失败: {:?}", e),
         }
     }
-
-    /// 调整 Opus 编码码率（kbps 输入，内部转 bps）；非正值回落到默认码率。
-    /// 编码器缺位（构造期初始化失败）时静默无效，无声语义不变
-    pub(crate) fn set_bitrate(&self, bitrate_kbps: i32) {
-        let bitrate_bps = if bitrate_kbps > 0 {
-            bitrate_kbps * 1000
-        } else {
-            DEFAULT_AUDIO_BITRATE_BPS
-        };
-        if let Some(encoder) = self.encoder.lock().as_mut() {
-            let _ = encoder.set_bitrate(bitrate_bps);
-        }
-    }
 }

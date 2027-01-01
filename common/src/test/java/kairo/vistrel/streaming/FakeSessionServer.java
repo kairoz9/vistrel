@@ -101,7 +101,6 @@ public class FakeSessionServer implements SessionServer {
     private final ProfileCoordinatorPort profile;
     private final Consumer<String> textInput;
     private volatile boolean running = false;
-    private volatile int audioBitrate = 0;
 
     /**
      * @param profile   档位协调端口
@@ -134,11 +133,6 @@ public class FakeSessionServer implements SessionServer {
     }
 
     @Override
-    public void setAudioBitrate(int bitrateKbps) {
-        this.audioBitrate = bitrateKbps;
-    }
-
-    @Override
     public void pushEvent(ClientEvent event) {
         events.add(event);
     }
@@ -159,10 +153,6 @@ public class FakeSessionServer implements SessionServer {
         }
         textInput.accept(text);
         return true;
-    }
-
-    public int getAudioBitrate() {
-        return audioBitrate;
     }
 
     /**

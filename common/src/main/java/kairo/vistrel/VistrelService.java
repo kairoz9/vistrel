@@ -203,7 +203,6 @@ public final class VistrelService {
             activeContext = new ServiceContext(config, serverFactory, server, encoder, inputEvents);
             activeProfileCoordinator = profileCoordinator;
             profileCoordinator.start();
-            server.setAudioBitrate(cfg.audioBitrate());
             server.start(cfg.bindAddress(), cfg.port());
             if (!server.isRunning()) {
                 // 实现内部吞掉了启动异常（端口被占 / 引擎拒启等）：在此显式失败，
