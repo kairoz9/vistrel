@@ -1,4 +1,4 @@
-package kairo.vistrel.streaming.http.endpoints;
+package kairo.vistrel.streaming.http;
 
 import com.google.common.hash.Hashing;
 import java.nio.charset.StandardCharsets;

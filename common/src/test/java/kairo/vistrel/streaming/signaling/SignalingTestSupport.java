@@ -5,7 +5,7 @@ import com.google.gson.JsonParser;
 import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.SessionServer;
-import kairo.vistrel.streaming.http.endpoints.AccessTokens;
+import kairo.vistrel.streaming.http.AccessTokens;
 import kairo.vistrel.streaming.http.endpoints.AuthHttpEndpoint;
 import kairo.vistrel.streaming.http.endpoints.DownloadHttpEndpoint;
 import kairo.vistrel.streaming.http.endpoints.HttpEndpoints;

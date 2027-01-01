@@ -1,4 +1,4 @@
-package kairo.vistrel.streaming.natives;
+package kairo.vistrel.streaming;
 
 import com.google.common.hash.Hashing;
 import com.google.common.io.MoreFiles;
@@ -155,7 +155,7 @@ public final class OpenH264Loader {
      *
      * @return {@code <configDir>/vistrel/natives} 的绝对路径
      */
-    public static String nativesDirectory() {
+    public static String libDir() {
         return cacheDir().toAbsolutePath().toString();
     }
 

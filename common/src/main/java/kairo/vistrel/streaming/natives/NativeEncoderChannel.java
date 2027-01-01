@@ -4,7 +4,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import java.nio.ByteBuffer;
 import java.util.List;
-import kairo.vistrel.capture.ExportedHandleCloser;
+import kairo.vistrel.util.ExportedHandleCloser;
 import kairo.vistrel.input.InputEventSource;
 import kairo.vistrel.streaming.EncoderCaps;
 import kairo.vistrel.streaming.EncoderChannel;

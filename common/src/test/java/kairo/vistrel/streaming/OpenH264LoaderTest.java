@@ -1,4 +1,4 @@
-package kairo.vistrel.streaming.natives;
+package kairo.vistrel.streaming;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;

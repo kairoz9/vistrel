@@ -7,6 +7,7 @@ import com.google.common.io.ByteStreams;
 import com.google.common.io.MoreFiles;
 import kairo.vistrel.Constants;
 import kairo.vistrel.platform.Services;
+import kairo.vistrel.streaming.OpenH264Loader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -146,7 +147,7 @@ public class NativeBridge {
     /**
      * 初始化 Rust Native 多媒体编解码与 WebRTC 核心引擎
      *
-     * @param softwareLibDir        软件编码外部库目录（{@code vistrel/natives/}）：Native 按 codec
+     * @param libDir                软件编码外部库目录（{@code vistrel/natives/}）：Native 按 codec
      *                              注册表自行解析解压后的库文件或官方归档，Java 只负责安装与展示
      * @param udpBindAddress        媒体面 UDP 绑定地址（`ip:port`）：复用信令的监听地址与端口号；
      *                              缺失或空白抛 {@link IllegalArgumentException}
@@ -155,11 +156,7 @@ public class NativeBridge {
      * @return 本次成功注入的软件编码 codec 令牌 JSON 数组（如 {@code ["H264"]}）；禁用或全部缺失时
      *         为空数组，调用方据此刷新 {@link OpenH264Loader} 的加载状态
      */
-    public static native String startEngine(
-            String softwareLibDir,
-            String udpBindAddress,
-            boolean softwareEncoderEnabled
-    );
+    public static native String startEngine(String libDir, String udpBindAddress, boolean softwareEncoderEnabled);
 
     /**
      * 平滑停止 Rust Native 引擎

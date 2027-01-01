@@ -5,12 +5,13 @@ import java.util.Objects;
 import kairo.vistrel.Constants;
 import kairo.vistrel.config.VistrelConfig;
 import kairo.vistrel.streaming.ClientEvent;
+import kairo.vistrel.streaming.OpenH264Loader;
 import kairo.vistrel.streaming.SessionCollaborators;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.http.EmbeddedHttpServer;
 import kairo.vistrel.streaming.http.ChannelPipelineFactory;
 import kairo.vistrel.streaming.http.HttpRouteTable;
-import kairo.vistrel.streaming.http.endpoints.AccessTokens;
+import kairo.vistrel.streaming.http.AccessTokens;
 import kairo.vistrel.streaming.signaling.OfferResult;
 import kairo.vistrel.streaming.signaling.SignalingDelegate;
 import kairo.vistrel.streaming.signaling.SignalingServer;
@@ -70,7 +71,7 @@ public final class NativeSessionServer implements SessionServer {
             // 不发起网络下载
             // 媒体面与信令共用监听地址与端口号：固定端口，防火墙一条 TCP+UDP 规则就能放行
             loadedCodecs = NativeBridge.startEngine(
-                    OpenH264Loader.nativesDirectory(),
+                    OpenH264Loader.libDir(),
                     mediaBindAddress(address, port),
                     VistrelConfig.current().softwareEncoder()
             );

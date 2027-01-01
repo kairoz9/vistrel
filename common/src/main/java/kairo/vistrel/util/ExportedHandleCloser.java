@@ -1,4 +1,4 @@
-package kairo.vistrel.capture;
+package kairo.vistrel.util;
 
 //? if vulkan_backend {
 import kairo.vistrel.Constants;

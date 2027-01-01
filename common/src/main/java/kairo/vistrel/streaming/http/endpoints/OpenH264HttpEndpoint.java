@@ -8,7 +8,7 @@ import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.http.HttpWire;
-import kairo.vistrel.streaming.natives.OpenH264Loader;
+import kairo.vistrel.streaming.OpenH264Loader;
 
 /**
  * OpenH264 软件编码库的管理 HTTP 端点：状态查询与文件导入安装

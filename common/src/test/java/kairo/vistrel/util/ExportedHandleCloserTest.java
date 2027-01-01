@@ -1,5 +1,5 @@
 //? if vulkan_backend {
-package kairo.vistrel.capture;
+package kairo.vistrel.util;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;

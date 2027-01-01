@@ -1,4 +1,4 @@
-package kairo.vistrel.streaming.http.endpoints;
+package kairo.vistrel.streaming.http;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
