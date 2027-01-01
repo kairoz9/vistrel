@@ -3,6 +3,7 @@ package kairo.vistrel.mixin;
 import com.mojang.blaze3d.platform.NativeImage;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import kairo.vistrel.VistrelClientHooks;
 import kairo.vistrel.VistrelService;
 import net.minecraft.client.Minecraft;
 import org.spongepowered.asm.mixin.Mixin;
@@ -29,7 +30,7 @@ public abstract class MixinNativeImage {
         if (!isScreenshotInDirectory(screenshotsDir, normalized)) {
             return;
         }
-        VistrelService.onScreenshotWritten(normalized, screenshotDownloadName(normalized));
+        VistrelClientHooks.onScreenshotWritten(normalized, screenshotDownloadName(normalized));
     }
 
     /**

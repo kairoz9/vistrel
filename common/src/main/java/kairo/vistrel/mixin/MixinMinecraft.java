@@ -29,12 +29,12 @@ public class MixinMinecraft {
     // 输入轮询与采集兜底挂在 runTick；提前采集由限频器 Mixin 触发，额外调用点同样有效
     @Inject(at = @At("HEAD"), method = "runTick")
     private void onRunTickHead(boolean renderLevel, CallbackInfo info) {
-        kairo.vistrel.VistrelService.onRenderFrameHead();
+        kairo.vistrel.VistrelClientHooks.onRenderFrameHead();
     }
 
     @Inject(at = @At("TAIL"), method = "runTick")
     private void onRunTick(boolean renderLevel, CallbackInfo info) {
-        kairo.vistrel.VistrelService.onRenderFrameTail();
+        kairo.vistrel.VistrelClientHooks.onRenderFrameTail();
     }
 
     /**

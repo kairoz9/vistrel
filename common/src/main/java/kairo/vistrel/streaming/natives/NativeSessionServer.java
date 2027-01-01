@@ -75,6 +75,11 @@ public final class NativeSessionServer implements SessionServer {
     }
 
     @Override
+    public void onSessionStateChanged() {
+        signalingServer.onSessionStateChanged();
+    }
+
+    @Override
     public synchronized void start(String address, int port) {
         if (running) {
             return;

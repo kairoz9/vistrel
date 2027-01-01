@@ -1,6 +1,6 @@
 package kairo.vistrel.mixin;
 
-import kairo.vistrel.VistrelService;
+import kairo.vistrel.VistrelClientHooks;
 import net.minecraft.client.KeyboardHandler;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -16,6 +16,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public class MixinKeyboardHandler {
     @Inject(method = "setClipboard(Ljava/lang/String;)V", at = @At("HEAD"))
     private void onSetClipboard(String clipboard, CallbackInfo ci) {
-        VistrelService.onClipboardWritten(clipboard);
+        VistrelClientHooks.onClipboardWritten(clipboard);
     }
 }

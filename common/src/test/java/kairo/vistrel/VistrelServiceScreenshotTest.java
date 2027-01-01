@@ -41,7 +41,7 @@ public class VistrelServiceScreenshotTest {
         Path file = screenshotFile("shot.png");
 
         Assertions.assertFalse(VistrelService.isStreaming(), "前置条件：无远程会话");
-        VistrelService.onScreenshotWritten(file, "vistrel-shot.png");
+        VistrelClientHooks.onScreenshotWritten(file, "vistrel-shot.png");
         Assertions.assertTrue(fakeServer.getEvents().isEmpty(), "未串流时不得推送截图事件");
     }
 
@@ -50,7 +50,7 @@ public class VistrelServiceScreenshotTest {
         fakeServer.simulateClientConnected(1280, 720, 60);
 
         Path valid = screenshotFile("2026-12-16_12.34.56.png");
-        VistrelService.onScreenshotWritten(valid, "vistrel-2026-12-16_12.34.56.png");
+        VistrelClientHooks.onScreenshotWritten(valid, "vistrel-2026-12-16_12.34.56.png");
         List<ClientEvent> events = fakeServer.getEvents();
         Assertions.assertEquals(1, events.size(), "串流截图必须推送 screenshot 事件");
         ClientEvent.Screenshot event = Assertions.assertInstanceOf(ClientEvent.Screenshot.class, events.get(0));
@@ -68,7 +68,7 @@ public class VistrelServiceScreenshotTest {
         fakeServer.simulateClientDisconnected();
 
         Path file = screenshotFile("shot.png");
-        VistrelService.onScreenshotWritten(file, "vistrel-shot.png");
+        VistrelClientHooks.onScreenshotWritten(file, "vistrel-shot.png");
         Assertions.assertTrue(fakeServer.getEvents().isEmpty(), "会话断开后不得推送截图事件");
     }
 }

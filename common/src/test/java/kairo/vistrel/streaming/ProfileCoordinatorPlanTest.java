@@ -19,7 +19,10 @@ class ProfileCoordinatorPlanTest {
     private static Tier plan(ContentSnapshot snapshot, int vpW, int vpH, double bpp) {
         ProfileCoordinator worker = new ProfileCoordinator(null, null);
         worker.onContentSnapshot(snapshot, 0L);
-        return worker.plan(vpW, vpH, bpp);
+        if (vpW > 0 && vpH > 0) {
+            worker.onClientSettings(vpW, vpH, null);
+        }
+        return worker.plan(bpp);
     }
 
     @Test

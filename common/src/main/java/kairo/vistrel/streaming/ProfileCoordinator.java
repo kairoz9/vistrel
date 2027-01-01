@@ -56,6 +56,13 @@ public final class ProfileCoordinator implements ProfileCoordinatorPort {
      * （配置帧率上限、VSync、显示器刷新率）一并采集，由 {@link ProfileCoordinator#plan}
      * 合并成目标档位。宽高为 0 表示最小化 / 无 framebuffer，语义是暂停而非修正。
      */
+    /**
+     * 视口物理像素上限（settings / offer 同步的最新值），0 = 无上限
+     */
+    private record Viewport(int width, int height) {
+        private static final Viewport NONE = new Viewport(0, 0);
+    }
+
     public record ContentSnapshot(int frameWidth, int frameHeight, int configFps, boolean vsync, int refreshHz) {
         /**
          * 空快照：客户端线程尚未产出任何采样（启动窗口），规划器据此回退 1080p60
@@ -82,10 +89,8 @@ public final class ProfileCoordinator implements ProfileCoordinatorPort {
     private final AtomicReference<SessionServer.Tier> pending = new AtomicReference<>(null);
     private final Thread worker;
     private volatile boolean stopped = false;
-    // 视口物理像素上限（网页端算好 CSS × DPR），0 = 无上限；两字段独立写，
-    // 撕裂最坏是单帧内一维短暂滞后，稳定窗口会吸收，不值得为此上打包编码
-    private volatile int viewportWidth = 0;
-    private volatile int viewportHeight = 0;
+    // 视口物理像素上限（网页端算好 CSS × DPR），0 = 无上限；成对不可变，原子替换
+    private volatile Viewport viewport = Viewport.NONE;
     /**
      * 当前会话状态；null = 无会话。任何变化都整体替换实例
      */
@@ -116,6 +121,13 @@ public final class ProfileCoordinator implements ProfileCoordinatorPort {
     }
 
     /**
+     * 本协调器使用的阻塞 ask 出口
+     */
+    public Applier applier() {
+        return applier;
+    }
+
+    /**
      * 单监听器便捷构造：等同构造后立即 {@link #addListener}，测试与简单装配用
      *
      * @param applier 阻塞 ask 出口，语义同主构造（{@code null} 等同空实现）
@@ -131,7 +143,6 @@ public final class ProfileCoordinator implements ProfileCoordinatorPort {
      *
      * @param listener 唤醒回调；{@code null} 忽略不注册，重复注册重复收
      */
-    @Override
     public void addListener(Runnable listener) {
         if (listener != null) {
             listeners.add(listener);
@@ -210,7 +221,7 @@ public final class ProfileCoordinator implements ProfileCoordinatorPort {
             publishPhase(SessionServer.Phase.STREAMING);
         }
         // latestSnapshot 此刻已是本次快照，plan 直读内部状态
-        SessionServer.Tier target = plan(viewportWidth, viewportHeight, currentBpp());
+        SessionServer.Tier target = plan(currentBpp());
         if (target.equals(lastAttempted)) {
             return;
         }
@@ -248,14 +259,12 @@ public final class ProfileCoordinator implements ProfileCoordinatorPort {
             return;
         }
         boolean viewportChanged = false;
-        if (viewportWidth != null
-                && viewportHeight != null
-                && viewportWidth > 0
-                && viewportHeight > 0
-                && (viewportWidth != this.viewportWidth || viewportHeight != this.viewportHeight)) {
-            this.viewportWidth = viewportWidth;
-            this.viewportHeight = viewportHeight;
-            viewportChanged = true;
+        if (viewportWidth != null && viewportHeight != null && viewportWidth > 0 && viewportHeight > 0) {
+            Viewport current = this.viewport;
+            if (viewportWidth != current.width() || viewportHeight != current.height()) {
+                this.viewport = new Viewport(viewportWidth, viewportHeight);
+                viewportChanged = true;
+            }
         }
         boolean bppChanged = false;
         double requestedBpp = MIN_BPP;
@@ -286,30 +295,18 @@ public final class ProfileCoordinator implements ProfileCoordinatorPort {
     }
 
     /**
-     * 当前视口物理像素上限（settings 同步的最新值），供 offer 规划在消息未携带视口时回退；0 = 无上限
-     */
-    @Override
-    public int viewportWidth() {
-        return viewportWidth;
-    }
-
-    @Override
-    public int viewportHeight() {
-        return viewportHeight;
-    }
-
-    /**
-     * 用当前内容快照规划目标：快照由渲染线程持续喂入（latestSnapshot），调用方无需传递。
+     * 用当前内容快照与内部已落账视口规划目标：两者都由协调器内部维护，调用方无需传递。
      * 输出是「请求」而非最终档位——4K 包络、偶数对齐与 level 预算由 Native sanitize 最终裁定
      *
-     * @param viewportWidth  视口物理像素上限，0 = 无上限
-     * @param viewportHeight 视口物理像素上限，0 = 无上限
-     * @param bpp            请求画质档位 (BPP)
+     * @param bpp 请求画质档位 (BPP)
      * @return 档位请求，只作为 ask 目标下发，并非最终生效档位
      */
     @Override
-    public SessionServer.Tier plan(int viewportWidth, int viewportHeight, double bpp) {
+    public SessionServer.Tier plan(double bpp) {
         ContentSnapshot snapshot = latestSnapshot;
+        Viewport viewport = this.viewport;
+        int vpWidth = viewport.width();
+        int vpHeight = viewport.height();
         int width;
         int height;
         int fps;
@@ -327,17 +324,17 @@ public final class ProfileCoordinator implements ProfileCoordinatorPort {
         }
         fps = Math.max(1, Math.min(STREAM_MAX_FPS, fps));
 
-        if (viewportWidth > 0 && viewportHeight > 0) {
-            if (width > viewportWidth || height > viewportHeight) {
+        if (vpWidth > 0 && vpHeight > 0) {
+            if (width > vpWidth || height > vpHeight) {
                 // 等比只缩：取视口宽高两边中更紧的约束，交叉乘比较避免除法误差
-                if ((long) width * viewportHeight > (long) viewportWidth * height) {
-                    int scaledHeight = (int) Math.max(1L, (long) height * viewportWidth / width);
-                    width = viewportWidth;
+                if ((long) width * vpHeight > (long) vpWidth * height) {
+                    int scaledHeight = (int) Math.max(1L, (long) height * vpWidth / width);
+                    width = vpWidth;
                     height = scaledHeight;
                 } else {
-                    int scaledWidth = (int) Math.max(1L, (long) width * viewportHeight / height);
+                    int scaledWidth = (int) Math.max(1L, (long) width * vpHeight / height);
                     width = scaledWidth;
-                    height = viewportHeight;
+                    height = vpHeight;
                 }
             }
         }
@@ -483,7 +480,7 @@ public final class ProfileCoordinator implements ProfileCoordinatorPort {
             SessionServer.Tier applied = published.get().tier();
             return new SessionServer.Tier(applied.width(), applied.height(), applied.fps(), bpp);
         }
-        return plan(viewportWidth, viewportHeight, bpp);
+        return plan(bpp);
     }
 
     private void applyTarget(SessionServer.Tier target) {

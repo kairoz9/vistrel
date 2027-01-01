@@ -136,6 +136,11 @@ public class FakeSessionServer implements SessionServer {
         events.add(event);
     }
 
+    @Override
+    public void onSessionStateChanged() {
+        // 测试替身无活跃下行连接：状态刷新为空操作
+    }
+
     /**
      * 测试辅助：检索已推送的下行控制事件（record 等值比较可直接断言）
      */
