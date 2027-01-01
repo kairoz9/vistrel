@@ -28,7 +28,7 @@ final class VistrelClientBootstrap {
         // 内容采样随客户端 tick（20Hz）
         MinecraftForge.EVENT_BUS.addListener((TickEvent.ClientTickEvent event) -> {
             if (event.phase == TickEvent.Phase.END) {
-                VistrelService.onClientTick();
+                VistrelClientHooks.onClientTick();
             }
         });
     }

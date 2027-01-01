@@ -116,6 +116,13 @@ public final class ProfileCoordinator implements ProfileCoordinatorPort {
     }
 
     /**
+     * 本协调器使用的阻塞 ask 出口
+     */
+    public Applier applier() {
+        return applier;
+    }
+
+    /**
      * 单监听器便捷构造：等同构造后立即 {@link #addListener}，测试与简单装配用
      *
      * @param applier 阻塞 ask 出口，语义同主构造（{@code null} 等同空实现）

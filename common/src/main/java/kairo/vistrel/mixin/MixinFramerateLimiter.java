@@ -1,7 +1,7 @@
 package kairo.vistrel.mixin;
 
 //? if gpu_device {
-import kairo.vistrel.VistrelService;
+import kairo.vistrel.VistrelClientHooks;
 import net.minecraft.client.FramerateLimiter;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -18,7 +18,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public class MixinFramerateLimiter {
     @Inject(at = @At("HEAD"), method = "limitDisplayFPS")
     private static void onLimitDisplayFPS(int limit, CallbackInfo info) {
-        VistrelService.onBeforeFrameLimitSleep();
+        VistrelClientHooks.onBeforeFrameLimitSleep();
     }
 }
 //? }

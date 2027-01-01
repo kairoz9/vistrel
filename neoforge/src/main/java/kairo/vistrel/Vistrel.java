@@ -20,7 +20,7 @@ public class Vistrel {
         // 注册游戏内服务控制命令：客户端命令在 game bus（非 mod bus），树体在 common
         NeoForge.EVENT_BUS.addListener(this::onRegisterClientCommands);
         // 内容采样随客户端 tick（20Hz）
-        NeoForge.EVENT_BUS.addListener(ClientTickEvent.Post.class, event -> VistrelService.onClientTick());
+        NeoForge.EVENT_BUS.addListener(ClientTickEvent.Post.class, event -> VistrelClientHooks.onClientTick());
     }
 
     private void onRegisterClientCommands(RegisterClientCommandsEvent event) {

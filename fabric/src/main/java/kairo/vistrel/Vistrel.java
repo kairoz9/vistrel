@@ -19,6 +19,6 @@ public class Vistrel implements ModInitializer {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, buildContext) -> dispatcher.register(VistrelCommands.tree()
         ));
         // 内容采样随客户端 tick（20Hz）
-        ClientTickEvents.END_CLIENT_TICK.register(client -> VistrelService.onClientTick());
+        ClientTickEvents.END_CLIENT_TICK.register(client -> VistrelClientHooks.onClientTick());
     }
 }

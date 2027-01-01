@@ -45,8 +45,8 @@ public class VistrelServiceBrowserActionTest {
     @Test
     void testNoForwardWhenNotStreaming() {
         Assertions.assertFalse(VistrelService.isStreaming(), "前置条件：无远程会话");
-        Assertions.assertFalse(VistrelService.forwardOpenUrl(URI.create("https://example.com")));
-        VistrelService.onClipboardWritten("hello");
+        Assertions.assertFalse(VistrelClientHooks.onOpenUrl(URI.create("https://example.com")));
+        VistrelClientHooks.onClipboardWritten("hello");
         Assertions.assertTrue(fakeServer.getEvents().isEmpty(), "未串流时不得透传任何动作");
     }
 
@@ -54,13 +54,13 @@ public class VistrelServiceBrowserActionTest {
     void testOpenUrlOnlyHttpSchemeForwarded() {
         fakeServer.simulateClientConnected(1280, 720, 60);
 
-        Assertions.assertTrue(VistrelService.forwardOpenUrl(URI.create("https://example.com/mc?a=1")));
-        Assertions.assertTrue(VistrelService.forwardOpenUrl(URI.create("HTTP://EXAMPLE.COM")));
-        Assertions.assertFalse(VistrelService.forwardOpenUrl(URI.create("file:///tmp/mods")));
-        Assertions.assertFalse(VistrelService.forwardOpenUrl(URI.create("javascript:alert(1)")));
-        Assertions.assertFalse(VistrelService.forwardOpenUrl(URI.create("data:text/plain,hi")));
-        Assertions.assertFalse(VistrelService.forwardOpenUrl(URI.create("mailto:a@example.com")));
-        Assertions.assertFalse(VistrelService.forwardOpenUrl(null));
+        Assertions.assertTrue(VistrelClientHooks.onOpenUrl(URI.create("https://example.com/mc?a=1")));
+        Assertions.assertTrue(VistrelClientHooks.onOpenUrl(URI.create("HTTP://EXAMPLE.COM")));
+        Assertions.assertFalse(VistrelClientHooks.onOpenUrl(URI.create("file:///tmp/mods")));
+        Assertions.assertFalse(VistrelClientHooks.onOpenUrl(URI.create("javascript:alert(1)")));
+        Assertions.assertFalse(VistrelClientHooks.onOpenUrl(URI.create("data:text/plain,hi")));
+        Assertions.assertFalse(VistrelClientHooks.onOpenUrl(URI.create("mailto:a@example.com")));
+        Assertions.assertFalse(VistrelClientHooks.onOpenUrl(null));
 
         Assertions.assertEquals(
                 List.of(
@@ -75,12 +75,12 @@ public class VistrelServiceBrowserActionTest {
     void testClipboardForwardFilters() {
         fakeServer.simulateClientConnected(1280, 720, 60);
 
-        VistrelService.onClipboardWritten(null);
-        VistrelService.onClipboardWritten("");
-        VistrelService.onClipboardWritten("长".repeat(8193));
+        VistrelClientHooks.onClipboardWritten(null);
+        VistrelClientHooks.onClipboardWritten("");
+        VistrelClientHooks.onClipboardWritten("长".repeat(8193));
         Assertions.assertTrue(fakeServer.getEvents().isEmpty(), "空串与超限文本必须静默丢弃");
 
-        VistrelService.onClipboardWritten("hello vistrel");
+        VistrelClientHooks.onClipboardWritten("hello vistrel");
         Assertions.assertEquals(List.of(ClientEvent.ClipboardWrite.of("hello vistrel")), fakeServer.getEvents());
     }
 
@@ -89,8 +89,8 @@ public class VistrelServiceBrowserActionTest {
         fakeServer.simulateClientConnected(1280, 720, 60);
         fakeServer.simulateClientDisconnected();
 
-        Assertions.assertFalse(VistrelService.forwardOpenUrl(URI.create("https://example.com")));
-        VistrelService.onClipboardWritten("hello");
+        Assertions.assertFalse(VistrelClientHooks.onOpenUrl(URI.create("https://example.com")));
+        VistrelClientHooks.onClipboardWritten("hello");
         Assertions.assertTrue(fakeServer.getEvents().isEmpty(), "会话断开后应恢复空闲静默");
     }
 }

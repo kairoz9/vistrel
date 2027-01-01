@@ -4,7 +4,6 @@ import kairo.vistrel.capture.AudioCaptureScheduler;
 import kairo.vistrel.capture.VideoCaptureScheduler;
 import kairo.vistrel.config.VistrelConfig;
 import kairo.vistrel.streaming.ProfileCoordinator;
-import kairo.vistrel.streaming.ProfileCoordinator.ContentSnapshot;
 //? if >=26.3 {
 import kairo.vistrel.input.Sdl3InputAdapter;
 //? } else {
@@ -12,26 +11,20 @@ import kairo.vistrel.input.Sdl3InputAdapter;
 //? }
 import kairo.vistrel.input.InputEventSource;
 import kairo.vistrel.input.InputInjector;
-import kairo.vistrel.streaming.natives.NativeEncoderChannel;
-import kairo.vistrel.streaming.natives.NativeProfileApplier;
-import kairo.vistrel.streaming.natives.NativeSessionServer;
 import kairo.vistrel.platform.Services;
 import kairo.vistrel.streaming.EncoderCaps;
 import kairo.vistrel.streaming.EncoderChannel;
-import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.SessionServerFactory;
 import kairo.vistrel.streaming.http.HttpRouteTable;
 import kairo.vistrel.streaming.http.endpoints.AuthHttpEndpoint;
 import kairo.vistrel.streaming.http.endpoints.DownloadHttpEndpoint;
 import kairo.vistrel.streaming.http.endpoints.HttpEndpoints;
+import kairo.vistrel.streaming.natives.NativeEncoderChannel;
+import kairo.vistrel.streaming.natives.NativeProfileApplier;
+import kairo.vistrel.streaming.natives.NativeSessionServer;
 import kairo.vistrel.util.Addresses;
-import java.net.URI;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
 import java.util.List;
-import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -50,34 +43,14 @@ import net.minecraft.client.Minecraft;
  * 视频捕获 (VideoCaptureScheduler)、音频采集 (AudioCaptureScheduler) 与输入注入 (InputInjector)。
  */
 public final class VistrelService {
-    private static volatile boolean running = false;
     /**
-     * 启动时注入的配置视图、server 与数据面两面：编码停滞自愈按同一套视图与实例重启。
+     * 当前运行期快照：活跃组件整体不可变，一次原子发布、一次原子摘取（null = 未运行）
      */
-    private static volatile ServiceContext activeContext = null;
-    private static volatile VideoCaptureScheduler activeVideoScheduler = null;
-    /**
-     * 本 tick 是否已取得采集时机（渲染线程独占）
-     *
-     * 帧限频器前采集与 runTick 尾部兜底同属一个 tick：限频器被调用时前者先到，
-     * 长睡眠后尾部再跑一次会把同一帧采集两遍，故以此标志二选一
-     */
-    private static boolean captureTakenThisTick = false;
-    private static volatile AudioCaptureScheduler activeAudioScheduler = null;
-    private static volatile InputInjector activeInputInjector = null;
-    static volatile ProfileCoordinator activeProfileCoordinator = null;
-    /**
-     * 是否已发过接入提示：不承担会话状态
-     */
-    private static volatile boolean joinNoticeSent = false;
+    private static volatile StreamingRuntime runtime = null;
     /**
      * 浏览器访问地址缓存：启动期在启动线程解析一次（解析含 DNS 查询与网卡枚举）
      */
     private static volatile String accessUrl = null;
-    /**
-     * 剪贴板长度上限：超长复制静默丢弃
-     */
-    private static final int MAX_CLIPBOARD_FORWARD_LENGTH = 8192;
     /**
      * 两次自动重启的最小间隔：编码线程若反复停滞，避免重启风暴
      */
@@ -127,7 +100,10 @@ public final class VistrelService {
     public static synchronized void start() {
         AuthHttpEndpoint auth = new AuthHttpEndpoint(() -> VistrelConfig.current().password());
         HttpRouteTable routeTable =
-                HttpEndpoints.assemble(auth, new DownloadHttpEndpoint(List.of(VistrelService::screenshotsDirectory)));
+                HttpEndpoints.assemble(
+                        auth,
+                        new DownloadHttpEndpoint(List.of(VistrelClientHooks::screenshotsDirectory))
+        );
         NativeEncoderChannel dataPlane = new NativeEncoderChannel();
         SessionServerFactory serverFactory =
                 (profile, textInput) -> new NativeSessionServer(profile, textInput, routeTable);
@@ -150,7 +126,7 @@ public final class VistrelService {
             InputEventSource inputEvents,
             ProfileCoordinator.Applier applier
     ) {
-        if (running) {
+        if (runtime != null) {
             Constants.LOG.warn("VistrelService 已处于运行状态，忽略重复启动请求");
             return;
         }
@@ -160,8 +136,7 @@ public final class VistrelService {
         Objects.requireNonNull(inputEvents, "InputEventSource 不能为空");
         Objects.requireNonNull(applier, "档位 ask 出口不能为空");
 
-        activeContext = new ServiceContext(config, serverFactory, null, encoder, inputEvents, applier);
-        joinNoticeSent = false;
+        VistrelClientHooks.resetJoinNotice();
 
         try {
             VistrelConfig cfg = Objects.requireNonNull(config.get(), "配置视图求值结果不能为空");
@@ -177,35 +152,42 @@ public final class VistrelService {
             );
             // 编码线程停滞时由显存管线心跳超时触发，整套推流服务自动重启自愈
             videoScheduler.setEncoderStallListener(() -> autoRestartEngine(videoScheduler));
-            activeVideoScheduler = videoScheduler;
             // 3. 唤醒音频环回会话
             AudioCaptureScheduler audioScheduler = new AudioCaptureScheduler(encoder, profileCoordinator::current);
-            activeAudioScheduler = audioScheduler;
             // 4. 构造输入注入器（平台适配器的版本差异在此单点选择）；光标内缝在此转统一事件
             //? if >=26.3 {
             InputInjector injector = new InputInjector(
                     inputEvents,
                     new Sdl3InputAdapter(),
                     VistrelService::isStreaming,
-                    VistrelService::pushCursorEvent
+                    VistrelClientHooks::onCursorState
             );
             //? } else {
             /*InputInjector injector = new InputInjector(
-                    inputEvents, new GlfwInputAdapter(), VistrelService::isStreaming, VistrelService::pushCursorEvent);*/
+                    inputEvents, new GlfwInputAdapter(), VistrelService::isStreaming, VistrelClientHooks::onCursorState);*/
             //? }
-            activeInputInjector = injector;
             // 5. 监听装配（唤醒不带状态）
             profileCoordinator.addListener(videoScheduler::applySessionState);
             profileCoordinator.addListener(audioScheduler::applySessionState);
-            profileCoordinator.addListener(VistrelService::applySessionState);
+            profileCoordinator.addListener(VistrelClientHooks::applySessionState);
             // 6. 构造并启动 WebRTC 网络信令服务：协调器与文本出口在构造期一次注入，
             //    服务实例每次启动独立装配
             SessionServer server = Objects.requireNonNull(
                     serverFactory.create(profileCoordinator, injector::enqueueText),
                     "SessionServerFactory 返回 null"
             );
-            activeContext = new ServiceContext(config, serverFactory, server, encoder, inputEvents, applier);
-            activeProfileCoordinator = profileCoordinator;
+            // 整体发布运行期快照：协调器先于 server.start 启动，启动窗口内监听器即可见活跃组件
+            runtime = new StreamingRuntime(
+                    config,
+                    serverFactory,
+                    server,
+                    encoder,
+                    inputEvents,
+                    profileCoordinator,
+                    videoScheduler,
+                    audioScheduler,
+                    injector
+            );
             profileCoordinator.start();
             server.start(cfg.bindAddress(), cfg.port());
             if (!server.isRunning()) {
@@ -215,7 +197,6 @@ public final class VistrelService {
             }
             // 解析只在启动线程做一次，status 展示只读缓存
             accessUrl = Addresses.accessUrl(cfg.bindAddress(), cfg.port());
-            running = true;
             if (Services.PLATFORM.isDevelopmentEnvironment()) {
                 Constants.LOG.info("================================================================================");
                 Constants.LOG.info("  Vistrel 服务已启动");
@@ -263,40 +244,27 @@ public final class VistrelService {
      * @return 拆除落地后归零的闩锁；服务本就未运行时返回 null，无需等待
      */
     private static synchronized CountDownLatch stopInternal() {
-        if (!running && activeContext == null) {
+        StreamingRuntime rt = runtime;
+        if (rt == null) {
             return null;
         }
-        running = false;
-        joinNoticeSent = false;
-        VideoCaptureScheduler videoScheduler = activeVideoScheduler;
-        AudioCaptureScheduler audioScheduler = activeAudioScheduler;
-        ProfileCoordinator profileCoordinator = activeProfileCoordinator;
-        InputInjector inputInjector = activeInputInjector;
-        // 服务实例同样在停机当刻摘取：拆除可能推迟到渲染线程，届时 activeContext 已空
-        SessionServer server = getServer();
-        // 先停服务：同步关闭监听入口、活跃会话与底层引擎，避免拆除窗口内建出半死活会话
-        if (server != null) {
-            try {
-                server.stop();
-            } catch (Throwable t) {
-                Constants.LOG.warn("停止 SessionServer 异常: {}", t.getMessage());
-            }
-        }
-        activeVideoScheduler = null;
-        activeAudioScheduler = null;
-        activeInputInjector = null;
-        activeProfileCoordinator = null;
-        activeContext = null;
+        // 摘取先于拆解：停机当刻起 isRunning / isStreaming / getters 即刻失效
+        runtime = null;
         accessUrl = null;
-        if (profileCoordinator != null) {
-            profileCoordinator.shutdown();
+        VistrelClientHooks.resetJoinNotice();
+        // 先停服务：同步关闭监听入口、活跃会话与底层引擎，避免拆除窗口内建出半死活会话
+        try {
+            rt.server().stop();
+        } catch (Throwable t) {
+            Constants.LOG.warn("停止 SessionServer 异常: {}", t.getMessage());
         }
+        rt.coordinator().shutdown();
 
         CountDownLatch teardownDone = new CountDownLatch(1);
         Runnable teardownTask =
                 () -> {
             try {
-                teardown(videoScheduler, audioScheduler, inputInjector, true);
+                teardown(rt, true);
             } finally {
                 teardownDone.countDown();
             }
@@ -315,7 +283,7 @@ public final class VistrelService {
             // 宁可留资源随引擎关停回收，也不赌一帧中段的并发拆除
             Constants.LOG.warn("停机任务投递渲染线程失败，GPU 拆除跳过: {}", t.getMessage());
             try {
-                teardown(videoScheduler, audioScheduler, inputInjector, false);
+                teardown(rt, false);
             } finally {
                 teardownDone.countDown();
             }
@@ -340,24 +308,17 @@ public final class VistrelService {
      * {@code includeGpu} 为 false 时跳过视频调度器（GL/Vulkan 资源只能渲染线程拆，
      * 投递渲染线程失败的兜底路径就地带音频、输入与网络收尾）
      */
-    private static void teardown(
-            VideoCaptureScheduler videoScheduler,
-            AudioCaptureScheduler audioScheduler,
-            InputInjector inputInjector,
-            boolean includeGpu
-    ) {
+    private static void teardown(StreamingRuntime rt, boolean includeGpu) {
         try {
-            // 0. 先释放远端按住的按键：injector 已摘除，帧头的 STREAMING_EXIT 不会再触发
-            if (inputInjector != null) {
-                inputInjector.releaseAll();
-            }
+            // 0. 先释放远端按住的按键：运行期已摘除，帧头的 STREAMING_EXIT 不会再触发
+            rt.injector().releaseAll();
         } catch (Throwable t) {
             Constants.LOG.warn("释放输入状态异常: {}", t.getMessage());
         }
         try {
             // 1. 关闭视频捕获调度器（GL/Vulkan 资源，必须渲染线程）
-            if (includeGpu && videoScheduler != null) {
-                videoScheduler.cleanup();
+            if (includeGpu) {
+                rt.video().cleanup();
             }
         } catch (Throwable t) {
             Constants.LOG.warn("停止 VideoCaptureScheduler 异常: {}", t.getMessage());
@@ -365,29 +326,12 @@ public final class VistrelService {
 
         try {
             // 2. 关闭音频环回会话 (内部会 join 等待采集线程退出)
-            if (audioScheduler != null) {
-                audioScheduler.cleanup();
-            }
+            rt.audio().cleanup();
         } catch (Throwable t) {
             Constants.LOG.warn("停止 AudioCaptureScheduler 异常: {}", t.getMessage());
         }
 
         Constants.LOG.info("Vistrel 服务已停止");
-    }
-
-    /**
-     * 会话状态变更唤醒：只做接入提示的边沿检测
-     */
-    private static void applySessionState() {
-        ProfileCoordinator coordinator = activeProfileCoordinator;
-        boolean live = coordinator != null && coordinator.current() != null;
-        if (!live) {
-            joinNoticeSent = false;
-        } else if (!joinNoticeSent) {
-            joinNoticeSent = true;
-            // 一次会话只提示一次
-            kairo.vistrel.command.VistrelCommands.feedback("§e远程会话已接入");
-        }
     }
 
     /**
@@ -410,7 +354,8 @@ public final class VistrelService {
      * 生产视图跟随全局 current，运行期改密在重启时自然生效
      */
     static void restartEngine(VideoCaptureScheduler origin) {
-        if (activeVideoScheduler != origin) {
+        StreamingRuntime current = runtime;
+        if (current == null || current.video() != origin) {
             Constants.LOG.info("编码停滞信号已过期（实例已换代），跳过自愈重启");
             return;
         }
@@ -419,8 +364,7 @@ public final class VistrelService {
             return;
         }
         Constants.LOG.error("编码线程停滞，自动重启推流引擎以重建编码管线");
-        // 停机会清空注入件，这里先持有引用
-        ServiceContext ctx = activeContext;
+        // 停机摘除运行期快照，current 不可变且仍持有启动参数
         CountDownLatch tornDown = stopInternal();
         if (tornDown == null) {
             // 服务已不在运行：无需自愈
@@ -432,83 +376,13 @@ public final class VistrelService {
             Constants.LOG.error("引擎拆除未在期限内完成，放弃自动重启");
             return;
         }
-        if (ctx != null) {
-            start(ctx.config(), ctx.serverFactory(), ctx.encoder(), ctx.inputEvents(), ctx.applier());
-        } else {
-            start();
-        }
-    }
-
-    /**
-     * 主渲染循环头部回调（由 MixinMinecraft 触发）
-     */
-    public static void onRenderFrameHead() {
-        captureTakenThisTick = false;
-        InputInjector injector = activeInputInjector;
-        if (injector != null) {
-            injector.pollAndDispatch();
-        }
-    }
-
-    /**
-     * 客户端 tick 回调（由各加载器的客户端 tick 事件触发，20Hz）
-     */
-    public static void onClientTick() {
-        ProfileCoordinator profileCoordinator = activeProfileCoordinator;
-        if (profileCoordinator == null) {
-            return;
-        }
-        Minecraft mc = Minecraft.getInstance();
-        if (mc == null || mc.getWindow() == null) {
-            return;
-        }
-        int width = mc.getWindow().getWidth();
-        int height = mc.getWindow().getHeight();
-        int configFps = mc.options.framerateLimit().get();
-        boolean vsync = mc.options.enableVsync().get();
-        //? if >=26.3 {
-        com.mojang.blaze3d.platform.VideoMode videoMode = mc.getWindow().getActiveVideoMode();
-        int refreshHz = videoMode != null ? Math.round(videoMode.getRefreshRate()) : 0;
-        //? } else {
-        /*int refreshHz = mc.getWindow().getRefreshRate();*/
-        //? }
-        ContentSnapshot snapshot = new ContentSnapshot(width, height, configFps, vsync, refreshHz);
-        if (isStreaming()) {
-            profileCoordinator.onContentSnapshot(snapshot, System.nanoTime());
-        } else {
-            // 无会话只种子快照：纯 Java 读取，不碰采集/输入/JNI，让 offer 按真实内容规划
-            profileCoordinator.seedContentSnapshot(snapshot);
-        }
-    }
-
-    /**
-     * 帧限频器入睡前回调（由 FramerateLimiter / RenderSystem Mixin 触发）
-     *
-     * 限频器在 present 之后调用：此处提交采集，编码与限频睡眠并行，省掉睡眠造成的整段延迟；
-     * framerateLimit >= 260 时限频器不被调用，由 {@link #onRenderFrameTail()} 兜底
-     */
-    public static void onBeforeFrameLimitSleep() {
-        captureTakenThisTick = true;
-        VideoCaptureScheduler scheduler = activeVideoScheduler;
-        if (scheduler != null) {
-            scheduler.capture();
-        }
-    }
-
-    /**
-     * 主渲染循环尾部回调（由 MixinMinecraft 触发）
-     *
-     * 仅作限频器未被调用时的兜底；本 tick 已在限频器前采集过则不重复采集
-     */
-    public static void onRenderFrameTail() {
-        if (captureTakenThisTick) {
-            return;
-        }
-        captureTakenThisTick = true;
-        VideoCaptureScheduler scheduler = activeVideoScheduler;
-        if (scheduler != null) {
-            scheduler.capture();
-        }
+        start(
+                current.config(),
+                current.serverFactory(),
+                current.encoder(),
+                current.inputEvents(),
+                current.coordinator().applier()
+        );
     }
 
     /**
@@ -518,7 +392,8 @@ public final class VistrelService {
      *         实例随时可能被 start/stop 置空：先存到局部变量再判空使用
      */
     public static VideoCaptureScheduler getVideoCaptureScheduler() {
-        return activeVideoScheduler;
+        StreamingRuntime rt = runtime;
+        return rt == null ? null : rt.video();
     }
 
     /**
@@ -527,92 +402,8 @@ public final class VistrelService {
      * @return true 表示服务运行中且远程会话已接入；false 表示两者任一不成立
      */
     public static boolean isStreaming() {
-        ProfileCoordinator coordinator = activeProfileCoordinator;
-        return running && coordinator != null && coordinator.current() != null;
-    }
-
-    /**
-     * InputInjector 光标的统一下行事件出口：读当前活跃服务推送，无服务时静默丢弃
-     */
-    private static void pushCursorEvent(boolean visible, int x, int y) {
-        SessionServer server = getServer();
-        if (server != null) {
-            server.pushEvent(ClientEvent.CursorState.of(visible, x, y));
-        }
-    }
-
-    /**
-     * 串流中把游戏内打开网址动作传到远程浏览器
-     *
-     * @param uri 待打开的网址
-     * @return true 表示已接管并推送远程浏览器，调用方必须取消本地打开；false 表示
-     *         未接管（未推流、非 http/https 或 uri 为 {@code null}），本地照常打开
-     */
-    public static boolean forwardOpenUrl(URI uri) {
-        if (!isStreaming() || uri == null) {
-            return false;
-        }
-        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
-        if (!"http".equals(scheme) && !"https".equals(scheme)) {
-            return false;
-        }
-        SessionServer server = getServer();
-        if (server == null) {
-            return false;
-        }
-        server.pushEvent(ClientEvent.OpenUrl.of(uri.toString()));
-        return true;
-    }
-
-    /**
-     * 旁听 vanilla 剪贴板写入：串流中同步转发远程浏览器
-     *
-     * <p>空串与超长文本静默丢弃。
-     *
-     * @param text 剪贴板文本；超上限整体静默丢弃
-     */
-    public static void onClipboardWritten(String text) {
-        if (!isStreaming() || text == null || text.isEmpty() || text.length() > MAX_CLIPBOARD_FORWARD_LENGTH) {
-            return;
-        }
-        SessionServer server = getServer();
-        if (server == null) {
-            return;
-        }
-        server.pushEvent(ClientEvent.ClipboardWrite.of(text));
-    }
-
-    /**
-     * 截图写入完成回调（MixinNativeImage 判定 screenshots 路径与下载名后调用）
-     *
-     * <p>仅串流中发布截图事件；空闲期静默。运行于截图写入工作线程。
-     *
-     * @param file         已归一化的截图文件路径
-     * @param downloadName 带 {@code vistrel-} 前缀的安全下载文件名
-     */
-    public static void onScreenshotWritten(Path file, String downloadName) {
-        if (file == null || downloadName == null || !isStreaming()) {
-            return;
-        }
-        ServiceContext context = activeContext;
-        if (context == null) {
-            return;
-        }
-        Path fileName = file.getFileName();
-        if (fileName == null) {
-            return;
-        }
-        String url = DownloadHttpEndpoint.PATH_PREFIX
-                + URLEncoder.encode(fileName.toString(), StandardCharsets.UTF_8);
-        context.server().pushEvent(ClientEvent.Screenshot.of(downloadName, url));
-    }
-
-    private static Path screenshotsDirectory() {
-        Minecraft minecraft = Minecraft.getInstance();
-        if (minecraft == null || minecraft.gameDirectory == null) {
-            return null;
-        }
-        return minecraft.gameDirectory.toPath().toAbsolutePath().normalize().resolve("screenshots");
+        StreamingRuntime rt = runtime;
+        return rt != null && rt.coordinator().current() != null;
     }
 
     /**
@@ -624,7 +415,8 @@ public final class VistrelService {
      * Mixin 钩子直达；本方法仅供 init 尾部钩子取调度器唤醒采集线程。
      */
     public static AudioCaptureScheduler getAudioScheduler() {
-        return activeAudioScheduler;
+        StreamingRuntime rt = runtime;
+        return rt == null ? null : rt.audio();
     }
 
     /**
@@ -633,7 +425,7 @@ public final class VistrelService {
      * @return true 表示服务处于运行状态；不代表存在远程会话（会话活跃见 {@link #isStreaming()}）
      */
     public static boolean isRunning() {
-        return running;
+        return runtime != null;
     }
 
     /**
@@ -643,8 +435,8 @@ public final class VistrelService {
      *         start/stop 置空，先存局部变量再判空使用
      */
     public static SessionServer getServer() {
-        ServiceContext ctx = activeContext;
-        return ctx == null ? null : ctx.server();
+        StreamingRuntime rt = runtime;
+        return rt == null ? null : rt.server();
     }
 
     /**
@@ -654,8 +446,8 @@ public final class VistrelService {
      *         start/stop 置空，先存局部变量再判空使用
      */
     public static EncoderChannel getChannel() {
-        ServiceContext ctx = activeContext;
-        return ctx == null ? null : ctx.encoder();
+        StreamingRuntime rt = runtime;
+        return rt == null ? null : rt.encoder();
     }
 
     /**
@@ -667,8 +459,24 @@ public final class VistrelService {
      * @return 当前会话状态；服务未启动、已停机或尚无活跃会话时返回 {@code null}
      */
     public static SessionServer.SessionState getSessionState() {
-        ProfileCoordinator coordinator = activeProfileCoordinator;
-        return coordinator == null ? null : coordinator.current();
+        StreamingRuntime rt = runtime;
+        return rt == null ? null : rt.coordinator().current();
+    }
+
+    /**
+     * 当前活跃的档位协调器
+     */
+    static ProfileCoordinator getProfileCoordinator() {
+        StreamingRuntime rt = runtime;
+        return rt == null ? null : rt.coordinator();
+    }
+
+    /**
+     * 当前活跃的输入注入器
+     */
+    static InputInjector getInputInjector() {
+        StreamingRuntime rt = runtime;
+        return rt == null ? null : rt.injector();
     }
 
     /**
@@ -685,15 +493,19 @@ public final class VistrelService {
     }
 
     /**
-     * 启动时注入的配置、控制面工厂与数据面通道，以及当次启动创建的控制面实例
+     * 一次启停周期的运行期快照：活跃组件与重建所需启动参数整体不可变，
+     * 只经原子发布与摘取迁移
      */
-    private record ServiceContext(
+    private record StreamingRuntime(
             Supplier<VistrelConfig> config,
             SessionServerFactory serverFactory,
             SessionServer server,
             EncoderChannel encoder,
             InputEventSource inputEvents,
-            ProfileCoordinator.Applier applier
+            ProfileCoordinator coordinator,
+            VideoCaptureScheduler video,
+            AudioCaptureScheduler audio,
+            InputInjector injector
     ) {}
 
     /**

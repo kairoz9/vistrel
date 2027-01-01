@@ -1,7 +1,7 @@
 package kairo.vistrel.mixin;
 
 //? if <26.3 {
-/*import kairo.vistrel.VistrelService;
+/*import kairo.vistrel.VistrelClientHooks;
 import java.net.URI;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Pseudo;
@@ -22,7 +22,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;*/
 public abstract class MixinUtilOs {
     @Inject(method = "openUri(Ljava/net/URI;)V", at = @At("HEAD"), cancellable = true)
     private void forwardOpenUriWhenStreaming(URI uri, CallbackInfo ci) {
-        if (VistrelService.forwardOpenUrl(uri)) {
+        if (VistrelClientHooks.onOpenUrl(uri)) {
             ci.cancel();
         }
     }
