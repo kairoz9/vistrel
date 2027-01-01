@@ -39,28 +39,27 @@ public interface EncoderChannel {
     }
 
     /**
-     * 把当前导出资源整批绑定到 Native 编码器。
+     * 把当前导出资源整批绑定到编码器。
      *
      * <p>整批处理：要么全成要么全败。绑定只对导入时取得的绑定句柄有效；编码器重建后
-     * 旧绑定的推送在 Native 入口丢弃，调用方应重新导入。
+     * 旧绑定的推送在入口丢弃，调用方应重新导入。
      *
-     * <p>一旦提交给 Native，这批槽位的原始系统句柄就由 Native 一次性接管：导入失败后
+     * <p>一旦提交给编码器，这批槽位的原始系统句柄就由编码侧一次性接管：导入失败后
      * 句柄也不可再次提交，调用方必须弃用整个导出集。
      *
-     * @param slots 槽位描述，索引与几何由调用方与 Native 双重校验
+     * @param slots 槽位描述，索引与几何由调用方与编码侧双重校验
      * @return 已导入的显存绑定
      * @throws UnsupportedOperationException 实现不支持显存直通
-     * @throws ControlException              Native 拒绝整批导入
+     * @throws VramControlException           通道拒绝整批导入
      */
     default VramBinding bindVram(List<VramSlotDescriptor> slots) {
         throw new UnsupportedOperationException("此通道不支持显存直通");
     }
 
     /**
-     * 一个可被 Native 硬件编码器导入的显存槽位描述。
+     * 一个可被硬件编码器导入的显存槽位描述。
      *
-     * <p>这是 Java 侧的类型化视图；JNI 的 {@code long[]} 7 元组编码只发生在
-     * {@code NativeEncoderChannel} 内，采集来源不接触线协议。
+     * <p>这是采集侧的类型化视图；线协议编码由数据面实现封装，采集来源不接触底层句柄布局。
      *
      * @param slotIdx   槽位索引，0 起始，必须小于槽位环容量
      * @param memHandle 外部显存句柄（Linux fd / Win32 handle / OpenGL 纹理 ID）
@@ -97,43 +96,6 @@ public interface EncoderChannel {
             if (memoryTypeIndex < 0) {
                 throw new IllegalArgumentException("槽位 " + slotIdx + " memoryTypeIndex 不能为负");
             }
-        }
-    }
-
-    /**
-     * 控制命令失败的异常载体，消费方按 {@link #status} 分支。
-     */
-    class ControlException extends IllegalStateException {
-        private static final long serialVersionUID = 1L;
-        /**
-         * Native 原始判别值；表外码也保留。
-         */
-        public final int code;
-        /**
-         * 对应枚举；表外码为 {@code null}。
-         */
-        public final ControlStatus status;
-
-        public ControlException(String message, int code) {
-            super(message + " (" + code + ": " + ControlStatus.describe(code) + ")");
-            this.code = code;
-            this.status = ControlStatus.fromCode(code);
-        }
-
-        public ControlException(String message, ControlStatus status) {
-            this(message, status.code());
-        }
-
-        /**
-         * 是否属于「编码器不可用」类故障（无硬编 / 建成失败）：降级采集救不了，
-         * 唯一恢复路径是整引擎自愈重启。
-         *
-         * @return true 表示应触发引擎自愈而不是降级到 RAM
-         */
-        public boolean encoderUnavailable() {
-            return status == ControlStatus.ENCODER_UNAVAILABLE
-                    // Actor 已死：降级 RAM 救不了没有编码器的流，只能整引擎自愈
-            || status == ControlStatus.PIPELINE_DEAD;
         }
     }
 }

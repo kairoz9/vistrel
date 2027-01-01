@@ -5,13 +5,13 @@ import java.util.Objects;
 import kairo.vistrel.Constants;
 import kairo.vistrel.config.VistrelConfig;
 import kairo.vistrel.streaming.ClientEvent;
-import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.SessionCollaborators;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.http.EmbeddedHttpServer;
 import kairo.vistrel.streaming.http.ChannelPipelineFactory;
 import kairo.vistrel.streaming.http.HttpRouteTable;
 import kairo.vistrel.streaming.http.endpoints.AccessTokens;
+import kairo.vistrel.streaming.signaling.OfferResult;
 import kairo.vistrel.streaming.signaling.SignalingDelegate;
 import kairo.vistrel.streaming.signaling.SignalingServer;
 import kairo.vistrel.util.Addresses;
@@ -131,7 +131,7 @@ public final class NativeSessionServer implements SessionServer {
     private static SignalingDelegate signalingDelegate() {
         return new SignalingDelegate() {
             @Override
-            public NativeResult onOffer(
+            public OfferResult onOffer(
                     String offerSdpJson,
                     int width,
                     int height,
@@ -140,7 +140,7 @@ public final class NativeSessionServer implements SessionServer {
                     String codec,
                     String backend
             ) {
-                return NativeResult.parse(NativeBridge.negotiateOffer(
+                NativeResult result = NativeResult.parse(NativeBridge.negotiateOffer(
                         offerSdpJson,
                         width,
                         height,
@@ -149,6 +149,10 @@ public final class NativeSessionServer implements SessionServer {
                         codec,
                         backend
                 ));
+                if (!result.ok() || result.data() == null) {
+                    return OfferResult.rejected(result.message(), result.retryable());
+                }
+                return OfferResult.accepted(result.data().toString());
             }
 
             @Override

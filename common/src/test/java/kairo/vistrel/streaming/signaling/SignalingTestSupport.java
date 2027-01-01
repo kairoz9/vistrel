@@ -4,7 +4,6 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.ProfileCoordinator;
-import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.http.endpoints.AccessTokens;
 import kairo.vistrel.streaming.http.endpoints.AuthHttpEndpoint;
@@ -77,7 +76,7 @@ public abstract class SignalingTestSupport {
         volatile boolean rejectNextOffer;
 
         @Override
-        public NativeResult onOffer(
+        public OfferResult onOffer(
                 String offerSdpJson,
                 int width,
                 int height,
@@ -99,13 +98,13 @@ public abstract class SignalingTestSupport {
             }
             if (rejectNextOffer) {
                 rejectNextOffer = false;
-                return NativeResult.error(false, "指定的 codec 不可行");
+                return OfferResult.rejected("指定的 codec 不可行", false);
             }
             // 合法 JSON：信令层会把它交给协调器落账（预拆分拼接防格式化器拆坏转义）
-            return NativeResult.ok(JsonParser.parseString(
+            return OfferResult.accepted(
                     "{\"width\":1920,\"height\":1080,\"fps\":60,\"bpp\":0.1,"
                     + "\"bitrate\":4000000,\"codec\":\"H264\",\"backend\":\"nvenc\"}"
-            ));
+            );
         }
 
         @Override

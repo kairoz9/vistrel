@@ -1,4 +1,6 @@
-package kairo.vistrel.streaming;
+package kairo.vistrel.streaming.natives;
+
+import kairo.vistrel.streaming.VramControlException;
 
 /**
  * Native 控制面结果码的 Java 侧类型表。
@@ -89,5 +91,36 @@ public enum ControlStatus {
     public static String describe(int code) {
         ControlStatus status = fromCode(code);
         return status != null ? status.description : "未知错误码 " + code;
+    }
+
+    /**
+     * 按原始判别值构造端口层异常：码表语义在此翻译，消费方只按恢复类别分支
+     *
+     * @param message 失败原因
+     * @param code    Native 原始判别值；表外码保留原值
+     * @return 控制异常
+     */
+    public static VramControlException exception(String message, int code) {
+        ControlStatus status = fromCode(code);
+        String text =
+                status != null
+                ? message + " (" + code + ": " + status.description + ")"
+                : message + " (未知错误码 " + code + ")";
+        return new VramControlException(
+                text,
+                code,
+                status == ENCODER_UNAVAILABLE || status == PIPELINE_DEAD,
+                status == POISONED
+        );
+    }
+
+    /**
+     * 按本枚举构造端口层异常
+     *
+     * @param message 失败原因
+     * @return 显存控制异常
+     */
+    public VramControlException exception(String message) {
+        return exception(message, code);
     }
 }

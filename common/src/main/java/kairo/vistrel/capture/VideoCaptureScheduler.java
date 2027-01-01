@@ -3,6 +3,7 @@ package kairo.vistrel.capture;
 import kairo.vistrel.Constants;
 import kairo.vistrel.streaming.EncoderChannel;
 import kairo.vistrel.streaming.SessionServer;
+import kairo.vistrel.streaming.VramControlException;
 import net.minecraft.client.Minecraft;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
@@ -197,7 +198,7 @@ public class VideoCaptureScheduler {
         int width = tier.width();
         int height = tier.height();
         if (width <= 0 || height <= 0) {
-            // 防御兜底：合法档位不会有 0 几何（Native 拒绝暂停信号），坏值按停采处理
+            // 防御兜底：合法档位不会有 0 几何（编码侧拒绝暂停信号），坏值按停采处理
             this.state = CaptureState.IDLE;
             cleanupPipelines();
             return;
@@ -238,7 +239,7 @@ public class VideoCaptureScheduler {
                 if (this.vramPipeline == null) {
                     demoteVram("当前版本不支持显存直通");
                 }
-            } catch (EncoderChannel.ControlException t) {
+            } catch (VramControlException t) {
                 this.vramPipeline = null;
                 handleVramControlFailure(t);
             } catch (Throwable t) {
@@ -252,7 +253,7 @@ public class VideoCaptureScheduler {
             this.vramBreaker.reset();
             try {
                 rebindVramPipeline(this.vramPipeline, state.generation());
-            } catch (EncoderChannel.ControlException t) {
+            } catch (VramControlException t) {
                 closeVramPipeline();
                 handleVramControlFailure(t);
             } catch (Throwable t) {
@@ -265,7 +266,7 @@ public class VideoCaptureScheduler {
     /**
      * 显存管线控制面失败：编码器不在了就触发整引擎自愈，否则降级 RAM 续流。
      */
-    private void handleVramControlFailure(EncoderChannel.ControlException t) {
+    private void handleVramControlFailure(VramControlException t) {
         if (t.encoderUnavailable()) {
             // 编码器不在了：降级救不了没有编码器的流，只能整引擎自愈重启；
             // 建成失败与探测不到同属「无编码器可用」
@@ -282,7 +283,7 @@ public class VideoCaptureScheduler {
     }
 
     /**
-     * 读取显存直通能力：失败按禁用处理，绝不让 JNI 能力查询异常掀翻渲染线程
+     * 读取显存直通能力：失败按禁用处理，绝不让能力查询异常掀翻渲染线程
      */
     private boolean resolveVramDirect(boolean hardwareBackend) {
         try {

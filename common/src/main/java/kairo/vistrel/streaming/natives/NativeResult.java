@@ -1,4 +1,4 @@
-package kairo.vistrel.streaming;
+package kairo.vistrel.streaming.natives;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;

@@ -1,7 +1,6 @@
 package kairo.vistrel.streaming.natives;
 
 import kairo.vistrel.Constants;
-import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.ProfileCoordinator;
 
 /**

@@ -1,8 +1,5 @@
 package kairo.vistrel.streaming.natives;
 
-import kairo.vistrel.streaming.ControlStatus;
-import kairo.vistrel.streaming.EncoderChannel.ControlException;
-import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.VramBinding;
 
 /**
@@ -59,14 +56,14 @@ final class NativeVramBinding implements VramBinding {
         long reply = NativeBridge.vramSlotState(handle);
         ControlStatus status = statusOf(reply);
         if (status == null) {
-            throw new ControlException("NativeBridge.vramSlotState 返回未知状态", ControlStatus.PIPELINE_DEAD);
+            throw ControlStatus.PIPELINE_DEAD.exception("NativeBridge.vramSlotState 返回未知状态");
         }
         if (status == ControlStatus.STALE_BINDING || status == ControlStatus.PIPELINE_DEAD) {
             // 旧绑定/引擎不在：不刷新心跳基准，让停滞判定在阈值后接管
             return BINDING_UNAVAILABLE;
         }
         if (status != ControlStatus.OK) {
-            throw new ControlException("NativeBridge.vramSlotState 失败", status);
+            throw status.exception("NativeBridge.vramSlotState 失败");
         }
         observe(heartbeatOf(reply), nowNanos);
         long free = ~inFlightOf(reply) & importedMask;
@@ -81,7 +78,7 @@ final class NativeVramBinding implements VramBinding {
         int reply = NativeBridge.pushVramSlot(handle, slot, signalVal);
         ControlStatus status = statusOf(reply);
         if (status == null) {
-            throw new ControlException("NativeBridge.pushVramSlot 返回未知状态", ControlStatus.PIPELINE_DEAD);
+            throw ControlStatus.PIPELINE_DEAD.exception("NativeBridge.pushVramSlot 返回未知状态");
         }
         if (status == ControlStatus.OK) {
             return true;
@@ -90,7 +87,7 @@ final class NativeVramBinding implements VramBinding {
             // 帧被入口丢弃，Native 未置位；换代由调度器 rebind
             return false;
         }
-        throw new ControlException("NativeBridge.pushVramSlot 失败", status);
+        throw status.exception("NativeBridge.pushVramSlot 失败");
     }
 
     @Override

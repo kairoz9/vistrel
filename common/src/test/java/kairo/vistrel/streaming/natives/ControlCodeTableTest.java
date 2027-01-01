@@ -1,4 +1,4 @@
-package kairo.vistrel.streaming;
+package kairo.vistrel.streaming.natives;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -44,17 +44,12 @@ public class ControlCodeTableTest {
      */
     @Test
     void testPipelineDeadCountsAsEncoderUnavailable() {
-        Assertions.assertTrue(new EncoderChannel.ControlException("dead", ControlStatus.PIPELINE_DEAD)
-            .encoderUnavailable()
-        );
-        Assertions.assertTrue(new EncoderChannel.ControlException("unavailable", ControlStatus.ENCODER_UNAVAILABLE)
-            .encoderUnavailable()
-        );
-        Assertions.assertFalse(new EncoderChannel.ControlException("busy", ControlStatus.CONTROL_BUSY)
-            .encoderUnavailable()
-        );
-        Assertions.assertFalse(new EncoderChannel.ControlException("vram", ControlStatus.VRAM_FAULT)
-            .encoderUnavailable()
-        );
+        Assertions.assertTrue(ControlStatus.PIPELINE_DEAD.exception("dead").encoderUnavailable());
+        Assertions.assertTrue(ControlStatus.ENCODER_UNAVAILABLE.exception("unavailable").encoderUnavailable());
+        Assertions.assertFalse(ControlStatus.CONTROL_BUSY.exception("busy").encoderUnavailable());
+        Assertions.assertFalse(ControlStatus.VRAM_FAULT.exception("vram").encoderUnavailable());
+        Assertions.assertTrue(ControlStatus.POISONED.exception("poisoned").poisoned());
+        Assertions.assertFalse(ControlStatus.PIPELINE_DEAD.exception("dead").poisoned());
+        Assertions.assertEquals(7, ControlStatus.exception("unknown", 7).code, "表外码须保留原始判别值");
     }
 }

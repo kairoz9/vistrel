@@ -6,10 +6,8 @@ import java.nio.ByteBuffer;
 import java.util.List;
 import kairo.vistrel.capture.ExportedHandleCloser;
 import kairo.vistrel.input.InputEventSource;
-import kairo.vistrel.streaming.ControlStatus;
 import kairo.vistrel.streaming.EncoderCaps;
 import kairo.vistrel.streaming.EncoderChannel;
-import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.VramBinding;
 
 /**
@@ -117,23 +115,20 @@ public final class NativeEncoderChannel implements EncoderChannel, InputEventSou
         long[] flat = encodeSlots(slots);
         NativeResult result = NativeResult.parse(NativeBridge.importVramSlots(flat));
         if (!result.ok() || result.data() == null || !result.data().isJsonObject()) {
-            throw new EncoderChannel.ControlException(
-                    result.message() != null ? result.message() : "显存槽位导入失败",
-                    ControlStatus.PIPELINE_DEAD
-            );
+            throw ControlStatus.PIPELINE_DEAD.exception(result.message() != null ? result.message() : "显存槽位导入失败");
         }
         JsonObject data = result.data().getAsJsonObject();
         JsonElement codeElement = data.get("code");
         if (codeElement == null || !codeElement.isJsonPrimitive()) {
-            throw new EncoderChannel.ControlException("显存槽位导入结果缺少结果码", ControlStatus.PIPELINE_DEAD);
+            throw ControlStatus.PIPELINE_DEAD.exception("显存槽位导入结果缺少结果码");
         }
         int code = codeElement.getAsInt();
         if (code != ControlStatus.OK.code()) {
-            throw new EncoderChannel.ControlException("NativeBridge.importVramSlots 失败", code);
+            throw ControlStatus.exception("NativeBridge.importVramSlots 失败", code);
         }
         JsonElement handleElement = data.get("handle");
         if (handleElement == null || !handleElement.isJsonPrimitive()) {
-            throw new EncoderChannel.ControlException("显存槽位导入结果缺少句柄", ControlStatus.PIPELINE_DEAD);
+            throw ControlStatus.PIPELINE_DEAD.exception("显存槽位导入结果缺少句柄");
         }
         long handle = handleElement.getAsLong();
         long importedMask = 0L;

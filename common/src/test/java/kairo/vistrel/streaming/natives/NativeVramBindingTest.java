@@ -1,6 +1,5 @@
 package kairo.vistrel.streaming.natives;
 
-import kairo.vistrel.streaming.ControlStatus;
 import kairo.vistrel.streaming.VramBinding;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;

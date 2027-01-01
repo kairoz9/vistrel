@@ -1,7 +1,5 @@
 package kairo.vistrel.streaming.signaling;
 
-import kairo.vistrel.streaming.NativeResult;
-
 /**
  * WebRTC 信令协议委托接口 (Decoupled Signaling Delegate)
  *
@@ -25,10 +23,10 @@ public interface SignalingDelegate {
      *                     {@code null} 表示无偏好；无法满足时协商被拒绝）
      * @param backend      客户端编码后端偏好（线上词汇 {@code nvenc}/{@code vulkan_video}/{@code software}；
      *                     {@code null} 表示无偏好；无法满足时协商被拒绝）
-     * @return 统一信封；成功时 {@code data} 是 Answer（含实际生效的档位、能力清单与
-     *         Answer SDP），拒绝时按 {@code retry} / {@code fatal} 携带原因
+     * @return 协商结果；成功时 {@code answerJson} 是 Answer（含实际生效的档位、能力清单与
+     *         Answer SDP），拒绝时携带原因与可重试标记
      */
-    NativeResult onOffer(String offerSdpJson, int width, int height, int fps, double bpp, String codec, String backend);
+    OfferResult onOffer(String offerSdpJson, int width, int height, int fps, double bpp, String codec, String backend);
 
     /**
      * 收到客户端追加的 ICE Candidate

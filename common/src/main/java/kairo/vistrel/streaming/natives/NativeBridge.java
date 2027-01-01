@@ -262,7 +262,7 @@ public class NativeBridge {
     /**
      * 批量注册全部显存槽位与同步原语 (JNI 原语层)。
      *
-     * <p>协议与结果码（8 元组字段序、{@link kairo.vistrel.streaming.ControlStatus}）
+     * <p>协议与结果码（8 元组字段序、{@link ControlStatus}）
      * 只在 {@link NativeWireContract} 定义一次，与 Native 侧
      * {@code encode::hardware::slots::FLAT_STRIDE} 是同一条约定的两端。
      *
@@ -277,7 +277,7 @@ public class NativeBridge {
      * 安全注销并释放 Native 引擎内部缓存的所有外部显存槽位与同步原语
      *
      * @param handle 导入时取得的绑定句柄；旧句柄的注销按空操作成功（导入已随实例销毁）
-     * @return 统一信封；成功时 {@code data} 是 {@link kairo.vistrel.streaming.ControlStatus}
+     * @return 统一信封；成功时 {@code data} 是 {@link ControlStatus}
      *         判别值，仅 0 表示原生侧已确认注销完毕；未确认时调用方不得销毁导出资源——
      *         后果与处置在 {@link kairo.vistrel.streaming.VramBinding#close()} 与
      *         {@link kairo.vistrel.streaming.VramBinding.ReleaseStatus} 定义一次

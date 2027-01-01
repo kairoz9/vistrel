@@ -3,10 +3,10 @@ package kairo.vistrel.capture;
 //? if vulkan_backend {
 import kairo.vistrel.Constants;
 import kairo.vistrel.capture.BlitPipelines.FlipBlit;
-import kairo.vistrel.streaming.ControlStatus;
 import kairo.vistrel.streaming.EncoderChannel;
 import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.VramBinding;
+import kairo.vistrel.streaming.VramControlException;
 //? if renderpearl_era {
 import kairo.vistrel.mixin.FrontendGpuDeviceAccessor;
 //? } else {
@@ -223,7 +223,7 @@ public class RenderpearlVramPipeline implements FrameSource {
      *
      * @param generation 新编码器代次；与控制面快照中的对象身份一致
      * @throws IllegalArgumentException                     generation 为 {@code null}
-     * @throws kairo.vistrel.streaming.EncoderChannel.ControlException 通道拒绝重新导入
+     * @throws kairo.vistrel.streaming.VramControlException 通道拒绝重新导入
      *         或新编码器不可用；失败后本管线已无可用的显存绑定，且导出集句柄已被通道
      *         消费，不得用同一导出集重试
      */
@@ -517,10 +517,10 @@ public class RenderpearlVramPipeline implements FrameSource {
                 globalFrameIndex++;
                 CaptureProfiler.end(CaptureProfiler.Stage.VRAM_PUSH, stageStart);
             }
-            // Native 未受理（旧绑定）：帧已被入口丢弃，按主动丢帧处理
+            // 控制面未受理（旧绑定）：帧已被入口丢弃，按主动丢帧处理
             return queued ? CaptureOutcome.Delivered : CaptureOutcome.Dropped;
-        } catch (EncoderChannel.ControlException e) {
-            if (e.status == ControlStatus.POISONED) {
+        } catch (VramControlException e) {
+            if (e.poisoned()) {
                 onEncoderPoisoned();
                 return CaptureOutcome.Dropped;
             }

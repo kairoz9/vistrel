@@ -15,7 +15,6 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import kairo.vistrel.Constants;
 import kairo.vistrel.streaming.ClientEvent;
-import kairo.vistrel.streaming.NativeResult;
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.ProfileCoordinatorPort;
 import kairo.vistrel.streaming.SessionServer;
@@ -129,7 +128,7 @@ public final class SignalingServer extends SimpleChannelInboundHandler<TextWebSo
         double bpp = msg.bpp() != null ? msg.bpp() : ProfileCoordinator.MIN_BPP;
         String sdpJson = msg.sdp() != null ? msg.sdp().toString() : "{}";
         SessionServer.Tier target = profile.plan(bpp);
-        NativeResult result =
+        OfferResult result =
                 delegate.onOffer(
                         sdpJson,
                         target.width(),
@@ -140,17 +139,17 @@ public final class SignalingServer extends SimpleChannelInboundHandler<TextWebSo
                         msg.backend()
         );
         if (result == null) {
-            result = NativeResult.error(true, "Signaling delegate negotiate offer failed");
+            result = OfferResult.rejected("Signaling delegate negotiate offer failed", true);
         }
         if (activeChannel.get() != ctx.channel() || !ctx.channel().isActive()) {
             return;
         }
-        if (!result.ok() || result.data() == null) {
-            String message = result.message() != null ? result.message() : "协商被拒绝";
+        if (!result.ok()) {
+            String message = result.error() != null ? result.error() : "协商被拒绝";
             ctx.writeAndFlush(new TextWebSocketFrame(SignalingMessages.errorText(message, result.retryable())));
             return;
         }
-        String answerJson = result.data().toString();
+        String answerJson = result.answerJson();
         SessionServer.Tier settled = profile.noteOfferAnswer(answerJson, bpp);
         if (settled != null) {
             sentGeometry.set(geometryKey(settled.width(), settled.height()));
