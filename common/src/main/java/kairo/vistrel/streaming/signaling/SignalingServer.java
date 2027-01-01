@@ -87,8 +87,6 @@ public final class SignalingServer extends SimpleChannelInboundHandler<TextWebSo
         this.profile = Objects.requireNonNull(profile, "profile");
         this.textInput = Objects.requireNonNull(textInput, "textInput");
         this.sessionListeners = List.copyOf(Objects.requireNonNull(sessionListeners, "sessionListeners"));
-        // 显示几何变化唤醒推给浏览器（Answer 已带初值，等值不重发）
-        profile.addListener(this::onSessionStateChanged);
     }
 
     @Override
@@ -125,14 +123,12 @@ public final class SignalingServer extends SimpleChannelInboundHandler<TextWebSo
     private void handleOffer(ChannelHandlerContext ctx, Offer msg) {
         Viewport viewport = msg.viewport();
         boolean valid = viewport != null && viewport.valid();
-        int viewportWidth = valid ? viewport.width() : profile.viewportWidth();
-        int viewportHeight = valid ? viewport.height() : profile.viewportHeight();
         if (valid) {
-            profile.onClientSettings(viewportWidth, viewportHeight, null);
+            profile.onClientSettings(viewport.width(), viewport.height(), null);
         }
         double bpp = msg.bpp() != null ? msg.bpp() : ProfileCoordinator.MIN_BPP;
         String sdpJson = msg.sdp() != null ? msg.sdp().toString() : "{}";
-        SessionServer.Tier target = profile.plan(viewportWidth, viewportHeight, bpp);
+        SessionServer.Tier target = profile.plan(bpp);
         NativeResult result =
                 delegate.onOffer(
                         sdpJson,
@@ -222,7 +218,10 @@ public final class SignalingServer extends SimpleChannelInboundHandler<TextWebSo
      * <p>唤醒可能来自渲染线程、后台 ask 线程或信令线程；收敛到事件循环后与信令帧写入串行，
      * 也不必在唤醒方线程上序列化信令帧。
      */
-    private void onSessionStateChanged() {
+    /**
+     * 显示几何变化唤醒：状态变化时按当前快照向活跃连接推送几何（等值不重发）
+     */
+    public void onSessionStateChanged() {
         Channel channel = activeChannel.get();
         if (channel == null) {
             return;

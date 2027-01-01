@@ -331,7 +331,8 @@ class ProfileCoordinatorTest {
         ProfileCoordinator worker = newWorker(countingApplier(askCount), listener);
         worker.start();
         worker.seedContentSnapshot(new ContentSnapshot(856, 480, 120, false, 0));
-        Tier planned = worker.plan(1156, 650, 0.1);
+        worker.onClientSettings(1156, 650, null);
+        Tier planned = worker.plan(0.1);
         assertEquals(856, planned.width(), "offer 规划必须基于种子快照的宽度");
         assertEquals(480, planned.height(), "offer 规划必须基于种子快照的高度");
         assertEquals(120, planned.fps(), "offer 规划必须基于种子快照的帧率");

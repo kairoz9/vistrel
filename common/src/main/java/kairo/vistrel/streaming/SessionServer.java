@@ -31,6 +31,11 @@ public interface SessionServer {
     void pushEvent(ClientEvent event);
 
     /**
+     * 会话状态变化
+     */
+    void onSessionStateChanged();
+
+    /**
      * 内容相位：STREAMING 内容在流动；PAUSED 会话在线但内容丢失
      */
     enum Phase {

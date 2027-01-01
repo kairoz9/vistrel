@@ -146,6 +146,7 @@ public abstract class SignalingTestSupport {
                 HttpRouteTable routeTable
         ) {
             signaling = new SignalingServer(delegate, worker, textInput, listeners);
+            worker.addListener(signaling::onSessionStateChanged);
             ChannelPipelineFactory pipelineFactory = new ChannelPipelineFactory(routeTable);
             handlerFactory = () -> pipelineFactory.pipeline(signaling);
             http = new EmbeddedHttpServer(handlerFactory, signaling::closeActiveSession);

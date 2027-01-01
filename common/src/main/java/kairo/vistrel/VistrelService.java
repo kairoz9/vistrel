@@ -166,16 +166,16 @@ public final class VistrelService {
             /*InputInjector injector = new InputInjector(
                     inputEvents, new GlfwInputAdapter(), VistrelService::isStreaming, VistrelClientHooks::onCursorState);*/
             //? }
-            // 5. 监听装配（唤醒不带状态）
-            profileCoordinator.addListener(videoScheduler::applySessionState);
-            profileCoordinator.addListener(audioScheduler::applySessionState);
-            profileCoordinator.addListener(VistrelClientHooks::applySessionState);
-            // 6. 构造并启动 WebRTC 网络信令服务：协调器与文本出口在构造期一次注入，
-            //    服务实例每次启动独立装配
+            // 5. 构造 WebRTC 网络信令服务：协调器与文本出口在构造期一次注入，服务实例每次启动独立装配
             SessionServer server = Objects.requireNonNull(
                     serverFactory.create(profileCoordinator, injector::enqueueText),
                     "SessionServerFactory 返回 null"
             );
+            // 6. 监听装配（唤醒不带状态）
+            profileCoordinator.addListener(videoScheduler::applySessionState);
+            profileCoordinator.addListener(audioScheduler::applySessionState);
+            profileCoordinator.addListener(server::onSessionStateChanged);
+            profileCoordinator.addListener(VistrelClientHooks::applySessionState);
             // 整体发布运行期快照：协调器先于 server.start 启动，启动窗口内监听器即可见活跃组件
             runtime = new StreamingRuntime(
                     config,
