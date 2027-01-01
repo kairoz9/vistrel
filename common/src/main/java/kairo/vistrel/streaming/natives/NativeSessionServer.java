@@ -128,16 +128,6 @@ public final class NativeSessionServer implements SessionServer {
     }
 
     /**
-     * 关入口：停止接客与关闭复位广播，Native 引擎保持存活，供采集等写者先退出
-     */
-    @Override
-    public void stopAccepting() {
-        if (running) {
-            httpServer.stopAccepting();
-        }
-    }
-
-    /**
      * 媒体面 UDP 绑定地址：复用信令的监听地址与端口号；IPv6 字面量按 SocketAddr 语法加方括号
      * （格式化交给 {@link Addresses#socketAddress}）
      *

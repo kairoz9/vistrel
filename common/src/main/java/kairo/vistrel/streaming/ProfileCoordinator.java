@@ -162,6 +162,10 @@ public final class ProfileCoordinator implements ProfileCoordinatorPort {
      */
     public void shutdown() {
         stopped = true;
+        synchronized (settlementLock) {
+            published.set(null);
+        }
+        pending.set(null);
         worker.interrupt();
     }
 

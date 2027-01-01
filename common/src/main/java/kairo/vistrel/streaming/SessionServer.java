@@ -13,14 +13,9 @@ public interface SessionServer {
     void start(String address, int port);
 
     /**
-     * 停止服务并清理
+     * 停止服务并清理：关闭监听入口、活跃会话与底层引擎（幂等）
      */
     void stop();
-
-    /**
-     * 停止接收新连接（幂等）：供采集等写者先退出；默认空实现
-     */
-    default void stopAccepting() {}
 
     /**
      * 服务当前是否正在运行

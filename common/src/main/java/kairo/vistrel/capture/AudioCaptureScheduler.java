@@ -101,6 +101,7 @@ public class AudioCaptureScheduler {
     private final EncoderChannel channel;
     private final SampleRenderer sampleRenderer;
     private volatile boolean running = false;
+    private volatile boolean tornDown = false;
     private Thread captureThread = null;
     private final Object stateLock = new Object();
     private final Object renderLock = new Object();
@@ -168,6 +169,9 @@ public class AudioCaptureScheduler {
      * 会话在线即置位启动，内容暂停只停视频、音频照常
      */
     public void applySessionState() {
+        if (tornDown) {
+            return;
+        }
         SessionServer.SessionState state = this.sessionState.get();
         if (state == null) {
             this.isStreaming = false;
@@ -188,7 +192,7 @@ public class AudioCaptureScheduler {
      * 启动 50Hz 高精度等时音频捕获守护线程；首个接入会话触发，幂等
      */
     public synchronized void start() {
-        if (running) {
+        if (running || tornDown) {
             return;
         }
         running = true;
@@ -200,12 +204,14 @@ public class AudioCaptureScheduler {
     }
 
     /**
-     * 终止音频捕获线程 (同步等待线程退出)；绑定正本在 {@link LoopbackBinding}，
-     * 不随本类销毁
+     * 终止音频捕获线程 (同步等待线程退出) 并置入终态，迟到会话唤醒一律拒绝；
+     * 绑定正本在 {@link LoopbackBinding}，不随本类销毁
      */
     public void cleanup() {
         Thread threadToJoin;
         synchronized (this) {
+            tornDown = true;
+            isStreaming = false;
             if (!running && captureThread == null) {
                 return;
             }

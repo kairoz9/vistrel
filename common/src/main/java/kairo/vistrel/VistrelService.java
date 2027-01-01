@@ -82,8 +82,7 @@ public final class VistrelService {
      */
     private static final long STALL_RESTART_MIN_INTERVAL_NS = 30_000_000_000L;
     /**
-     * 拆除落地等待上限：含会话关闭（写者排空 + 端口放手，原生侧 1s 预算）、
-     * 信令线程池收尾与最长 5s 的编码注销确认
+     * 拆除落地等待上限：含写者清理（音频采集线程 join 500ms）与最长 5s 的显存注销确认
      */
     private static final long TEARDOWN_AWAIT_SECONDS = 10;
     /**
@@ -229,7 +228,7 @@ public final class VistrelService {
     }
 
     /**
-     * 统一停机入口：按视频采集 → 音频采集 → 网络服务的顺序依次停止
+     * 统一停机入口：先停网络控制面与底层引擎，再按视频采集 → 音频采集的顺序拆除写者
      *
      * <p>
      * 拆除动作会释放 {@code capture()} 正在使用的 GPU 资源，两者必须同处渲染线程才不会交错，
@@ -272,12 +271,12 @@ public final class VistrelService {
         InputInjector inputInjector = activeInputInjector;
         // 服务实例同样在停机当刻摘取：拆除可能推迟到渲染线程，届时 activeContext 已空
         SessionServer server = getServer();
-        // 先关入口：避免拆除窗口内建出半死活会话
+        // 先停服务：同步关闭监听入口、活跃会话与底层引擎，避免拆除窗口内建出半死活会话
         if (server != null) {
             try {
-                server.stopAccepting();
+                server.stop();
             } catch (Throwable t) {
-                Constants.LOG.warn("停止入口异常: {}", t.getMessage());
+                Constants.LOG.warn("停止 SessionServer 异常: {}", t.getMessage());
             }
         }
         activeVideoScheduler = null;
@@ -294,7 +293,7 @@ public final class VistrelService {
         Runnable teardownTask =
                 () -> {
             try {
-                teardown(videoScheduler, audioScheduler, inputInjector, server, true);
+                teardown(videoScheduler, audioScheduler, inputInjector, true);
             } finally {
                 teardownDone.countDown();
             }
@@ -313,7 +312,7 @@ public final class VistrelService {
             // 宁可留资源随引擎关停回收，也不赌一帧中段的并发拆除
             Constants.LOG.warn("停机任务投递渲染线程失败，GPU 拆除跳过: {}", t.getMessage());
             try {
-                teardown(videoScheduler, audioScheduler, inputInjector, server, false);
+                teardown(videoScheduler, audioScheduler, inputInjector, false);
             } finally {
                 teardownDone.countDown();
             }
@@ -342,7 +341,6 @@ public final class VistrelService {
             VideoCaptureScheduler videoScheduler,
             AudioCaptureScheduler audioScheduler,
             InputInjector inputInjector,
-            SessionServer server,
             boolean includeGpu
     ) {
         try {
@@ -371,14 +369,6 @@ public final class VistrelService {
             Constants.LOG.warn("停止 AudioCaptureScheduler 异常: {}", t.getMessage());
         }
 
-        try {
-            // 3. 最终停止 WebRTC 网络服务与活跃对端连接
-            if (server != null) {
-                server.stop();
-            }
-        } catch (Throwable t) {
-            Constants.LOG.warn("停止 SessionServer 异常: {}", t.getMessage());
-        }
         Constants.LOG.info("Vistrel 服务已停止");
     }
 

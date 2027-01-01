@@ -101,7 +101,6 @@ public class FakeSessionServer implements SessionServer {
     private final ProfileCoordinatorPort profile;
     private final Consumer<String> textInput;
     private volatile boolean running = false;
-    private volatile boolean accepting = false;
     private volatile int audioBitrate = 0;
 
     /**
@@ -121,19 +120,12 @@ public class FakeSessionServer implements SessionServer {
     @Override
     public synchronized void start(String address, int port) {
         this.running = true;
-        this.accepting = true;
         startCount.incrementAndGet();
     }
 
     @Override
     public synchronized void stop() {
         this.running = false;
-        this.accepting = false;
-    }
-
-    @Override
-    public synchronized void stopAccepting() {
-        this.accepting = false;
     }
 
     @Override
@@ -162,7 +154,7 @@ public class FakeSessionServer implements SessionServer {
      * 测试辅助：模拟浏览器输入文本经已接线的 sink 送达，返回是否仍处于接客窗口
      */
     public boolean emitTextInput(String text) {
-        if (!accepting) {
+        if (!running) {
             return false;
         }
         textInput.accept(text);
