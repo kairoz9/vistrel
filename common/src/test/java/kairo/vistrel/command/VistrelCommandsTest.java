@@ -35,7 +35,13 @@ class VistrelCommandsTest {
     //? }
     private static void startService(FakeSessionServer.Factory factory, FakeSessionServer.FakeEncoderChannel channel) {
         VistrelService.stop();
-        VistrelService.start(() -> new VistrelConfig(30808, "old123", false, true), factory, channel, channel);
+        VistrelService.start(
+                () -> new VistrelConfig(30808, "old123", false, true),
+                factory,
+                channel,
+                channel,
+                FakeSessionServer.FAKE_PROFILE_APPLIER
+        );
     }
 
     private static void startService() {

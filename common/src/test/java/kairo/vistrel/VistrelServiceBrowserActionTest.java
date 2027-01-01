@@ -22,7 +22,8 @@ public class VistrelServiceBrowserActionTest {
                 () -> new VistrelConfig(30808, "testPassword123", false, true),
                 factory,
                 new FakeSessionServer.FakeEncoderChannel(),
-                new FakeSessionServer.FakeEncoderChannel()
+                new FakeSessionServer.FakeEncoderChannel(),
+                FakeSessionServer.FAKE_PROFILE_APPLIER
         );
         return factory.latest();
     }

@@ -68,7 +68,7 @@ public final class ProfileCoordinator implements ProfileCoordinatorPort {
     }
 
     /**
-     * 阻塞 ask 出口：生产是 NativeBridge::applyProfile，测试注入假实现。
+     * 阻塞 ask 出口：生产是 NativeProfileApplier，测试注入假实现。
      * 返回应答 JSON（成功时含实际生效档位）；无会话 / 引擎未启动 / 请求被拒返回空串或 null
      */
     public interface Applier {

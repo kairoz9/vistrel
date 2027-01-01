@@ -32,7 +32,7 @@ public class VistrelServiceTest {
 
         VistrelConfig config = new VistrelConfig(30808, "testPassword123", false, true);
         // 启动服务 (注入冻结配置视图、控制面工厂与数据面)
-        VistrelService.start(() -> config, factory, fakeChannel, fakeChannel);
+        VistrelService.start(() -> config, factory, fakeChannel, fakeChannel, FakeSessionServer.FAKE_PROFILE_APPLIER);
         FakeSessionServer fakeServer = factory.latest();
 
         Assertions.assertTrue(VistrelService.isRunning(), "启动后应处于运行状态");
@@ -60,7 +60,7 @@ public class VistrelServiceTest {
         FakeSessionServer.FakeEncoderChannel fakeChannel = new FakeSessionServer.FakeEncoderChannel();
 
         VistrelConfig config = new VistrelConfig(30808, "testPassword123", false, true);
-        VistrelService.start(() -> config, factory, fakeChannel, fakeChannel);
+        VistrelService.start(() -> config, factory, fakeChannel, fakeChannel, FakeSessionServer.FAKE_PROFILE_APPLIER);
         FakeSessionServer fakeServer = factory.latest();
         Assertions.assertTrue(fakeServer.emitTextInput("停机前"), "运行中 sink 已接线，文本照常送达");
 
@@ -78,12 +78,12 @@ public class VistrelServiceTest {
         VistrelConfig config1 = new VistrelConfig(30808, "pass1", false, true);
         VistrelConfig config2 = new VistrelConfig(30808, "pass2", false, true);
 
-        VistrelService.start(() -> config1, factory1, channel1, channel1);
+        VistrelService.start(() -> config1, factory1, channel1, channel1, FakeSessionServer.FAKE_PROFILE_APPLIER);
         FakeSessionServer server1 = factory1.latest();
         Assertions.assertSame(server1, VistrelService.getServer());
         Assertions.assertSame(channel1, VistrelService.getChannel());
         // 重复启动应被忽略
-        VistrelService.start(() -> config2, factory2, channel2, channel2);
+        VistrelService.start(() -> config2, factory2, channel2, channel2, FakeSessionServer.FAKE_PROFILE_APPLIER);
         Assertions.assertSame(server1, VistrelService.getServer(), "重复启动不应替换现有活跃 server");
         Assertions.assertSame(channel1, VistrelService.getChannel());
         Assertions.assertEquals(0, factory2.createdCount(), "重复启动不得再调用服务工厂");
@@ -97,7 +97,7 @@ public class VistrelServiceTest {
         FakeSessionServer.FakeEncoderChannel channel1 = new FakeSessionServer.FakeEncoderChannel();
         VistrelConfig config = new VistrelConfig(30808, "restartPass123", false, true);
         VistrelService.resetRestartCooldownForTest();
-        VistrelService.start(() -> config, factory, channel1, channel1);
+        VistrelService.start(() -> config, factory, channel1, channel1, FakeSessionServer.FAKE_PROFILE_APPLIER);
         FakeSessionServer server1 = factory.latest();
         Assertions.assertTrue(VistrelService.isRunning(), "自愈前置：服务应处于运行状态");
         // 编码停滞自愈：拆除落地后经同一工厂重新创建控制面实例（origin 取当前活跃调度器）
@@ -129,7 +129,7 @@ public class VistrelServiceTest {
         // 生产同构的可变视图（生产即 VistrelConfig::current）：改密 = 视图更新 + 推活实例
         AtomicReference<VistrelConfig> view =
                 new AtomicReference<>(new VistrelConfig(30808, "initialPass123", false, true));
-        VistrelService.start(view::get, factory, channel1, channel1);
+        VistrelService.start(view::get, factory, channel1, channel1, FakeSessionServer.FAKE_PROFILE_APPLIER);
         FakeSessionServer server1 = factory.latest();
         view.set(view.get().withPassword("changedPass456"));
         // 清冷却账目保证自愈真实拆装（不受其他用例的冷却残留影响）
@@ -150,9 +150,9 @@ public class VistrelServiceTest {
         FakeSessionServer.Factory factory = new FakeSessionServer.Factory();
         FakeSessionServer.FakeEncoderChannel channel1 = new FakeSessionServer.FakeEncoderChannel();
         VistrelConfig config = new VistrelConfig(30808, "audioPass123", false, true);
-        VistrelService.start(() -> config, factory, channel1, channel1);
+        VistrelService.start(() -> config, factory, channel1, channel1, FakeSessionServer.FAKE_PROFILE_APPLIER);
         VistrelService.stop();
-        VistrelService.start(() -> config, factory, channel1, channel1);
+        VistrelService.start(() -> config, factory, channel1, channel1, FakeSessionServer.FAKE_PROFILE_APPLIER);
         Assertions.assertTrue(VistrelService.isRunning());
         // 绑定正本随 MC 音频库存亡：服务启停既不清空也无需回填，重启窗口不再丢句柄与就绪位
         Assertions.assertEquals(0x1234L, LoopbackBinding.current().device(), "服务重启不得丢失环回设备句柄");

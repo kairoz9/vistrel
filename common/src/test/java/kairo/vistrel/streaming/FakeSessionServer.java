@@ -11,6 +11,20 @@ import java.util.function.Consumer;
  * 纯 Java 内存测试替身 (Test Double)：0 JNI、0 端口占用、秒级模拟推流会话与输入事件
  */
 public class FakeSessionServer implements SessionServer {
+    /**
+     * 测试用档位 ask 出口：直接接受请求档位；应答只含档位字段（codec 与后端身份是会话常量）
+     */
+    public static final ProfileCoordinator.Applier FAKE_PROFILE_APPLIER =
+            (width, height, fps, bpp) -> "{\"width\":"
+            + width
+            + ",\"height\":"
+            + height
+            + ",\"fps\":"
+            + fps
+            + ",\"bpp\":"
+            + bpp
+            + ",\"bitrate\":4000000}";
+
     public static class FakeEncoderChannel implements EncoderChannel, InputEventSource {
         public int systemFramesPushed = 0;
         public int audioFramesPushed = 0;
@@ -43,21 +57,6 @@ public class FakeSessionServer implements SessionServer {
                 );
             }
             return new EncoderCaps(EncoderCaps.State.NO_HARDWARE, List.of());
-        }
-
-        @Override
-        public String applyProfile(int width, int height, int fps, double bpp) {
-            // 测试替身直接接受请求档位（真实 Native 会回实际生效档位）；
-            // 应答只含档位字段——codec 与后端身份是会话常量，不随档位应答走
-            return "{\"width\":"
-                    + width
-                    + ",\"height\":"
-                    + height
-                    + ",\"fps\":"
-                    + fps
-                    + ",\"bpp\":"
-                    + bpp
-                    + ",\"bitrate\":4000000}";
         }
     }
 

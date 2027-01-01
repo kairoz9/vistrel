@@ -13,6 +13,7 @@ import kairo.vistrel.input.Sdl3InputAdapter;
 import kairo.vistrel.input.InputEventSource;
 import kairo.vistrel.input.InputInjector;
 import kairo.vistrel.streaming.natives.NativeEncoderChannel;
+import kairo.vistrel.streaming.natives.NativeProfileApplier;
 import kairo.vistrel.streaming.natives.NativeSessionServer;
 import kairo.vistrel.platform.Services;
 import kairo.vistrel.streaming.EncoderCaps;
@@ -130,22 +131,24 @@ public final class VistrelService {
         NativeEncoderChannel dataPlane = new NativeEncoderChannel();
         SessionServerFactory serverFactory =
                 (profile, textInput) -> new NativeSessionServer(profile, textInput, routeTable);
-        start(VistrelConfig::current, serverFactory, dataPlane, dataPlane);
+        start(VistrelConfig::current, serverFactory, dataPlane, dataPlane, new NativeProfileApplier());
     }
 
     /**
-     * 依赖注入启动入口：允许测试与高级场景注入自定义配置视图、控制面工厂与数据面通道。
+     * 依赖注入启动入口：允许测试与高级场景注入自定义配置视图、控制面工厂、数据面通道与档位 ask 出口。
      *
      * @param config        配置视图
      * @param serverFactory 控制面服务工厂；每次启动调用一次以端口装配新实例
      * @param encoder       数据面编码通道实现
      * @param inputEvents   输入事件源实现
+     * @param applier       阻塞式档位 ask 出口；只在后台工作线程调用
      */
     public static synchronized void start(
             Supplier<VistrelConfig> config,
             SessionServerFactory serverFactory,
             EncoderChannel encoder,
-            InputEventSource inputEvents
+            InputEventSource inputEvents,
+            ProfileCoordinator.Applier applier
     ) {
         if (running) {
             Constants.LOG.warn("VistrelService 已处于运行状态，忽略重复启动请求");
@@ -155,14 +158,15 @@ public final class VistrelService {
         Objects.requireNonNull(serverFactory, "SessionServerFactory 不能为空");
         Objects.requireNonNull(encoder, "EncoderChannel 不能为空");
         Objects.requireNonNull(inputEvents, "InputEventSource 不能为空");
+        Objects.requireNonNull(applier, "档位 ask 出口不能为空");
 
-        activeContext = new ServiceContext(config, serverFactory, null, encoder, inputEvents);
+        activeContext = new ServiceContext(config, serverFactory, null, encoder, inputEvents, applier);
         joinNoticeSent = false;
 
         try {
             VistrelConfig cfg = Objects.requireNonNull(config.get(), "配置视图求值结果不能为空");
             // 1. 内容档位协调器：会话状态的唯一生产者（三路输入的阻塞 ask 汇聚点，ask 只在工作线程）
-            ProfileCoordinator profileCoordinator = new ProfileCoordinator(encoder::applyProfile);
+            ProfileCoordinator profileCoordinator = new ProfileCoordinator(applier);
             // 2. 组装采集调度器：显存直通能力在此求值一次（本机是否有硬件编码能力），
             //    会话是否真的跑在硬编上由 applyState 里的 state.hardware() 二次判定——
             //    两者同时成立才启用显存直通
@@ -200,7 +204,7 @@ public final class VistrelService {
                     serverFactory.create(profileCoordinator, injector::enqueueText),
                     "SessionServerFactory 返回 null"
             );
-            activeContext = new ServiceContext(config, serverFactory, server, encoder, inputEvents);
+            activeContext = new ServiceContext(config, serverFactory, server, encoder, inputEvents, applier);
             activeProfileCoordinator = profileCoordinator;
             profileCoordinator.start();
             server.start(cfg.bindAddress(), cfg.port());
@@ -429,7 +433,7 @@ public final class VistrelService {
             return;
         }
         if (ctx != null) {
-            start(ctx.config(), ctx.serverFactory(), ctx.encoder(), ctx.inputEvents());
+            start(ctx.config(), ctx.serverFactory(), ctx.encoder(), ctx.inputEvents(), ctx.applier());
         } else {
             start();
         }
@@ -688,7 +692,8 @@ public final class VistrelService {
             SessionServerFactory serverFactory,
             SessionServer server,
             EncoderChannel encoder,
-            InputEventSource inputEvents
+            InputEventSource inputEvents,
+            ProfileCoordinator.Applier applier
     ) {}
 
     /**
