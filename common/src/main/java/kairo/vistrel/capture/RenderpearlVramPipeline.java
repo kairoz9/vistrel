@@ -36,6 +36,7 @@ import com.mojang.renderpearl.frontend.FrontendGpuDevice;
 //? }
 import net.minecraft.client.Minecraft;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.KHRSynchronization2;
 import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VK13;
@@ -494,7 +495,8 @@ public class RenderpearlVramPipeline implements FrameSource {
                 VkDependencyInfo dependency =
                         VkDependencyInfo.calloc(stack).sType$Default().pImageMemoryBarriers(imageBarrier);
                 VkCommandBuffer cmd = vkEncoder.allocateAndBeginTransientCommandBuffer();
-                VK13.vkCmdPipelineBarrier2(cmd, dependency);
+                // Renderpearl 以 VK_KHR_synchronization2 扩展启用同步 2；Vulkan 1.2 设备上 1.3 核心函数指针为 0
+                KHRSynchronization2.vkCmdPipelineBarrier2KHR(cmd, dependency);
                 VK12.vkEndCommandBuffer(cmd);
                 vkEncoder.execute(cmd);
             }
