@@ -54,7 +54,7 @@ public final class AuthHttpEndpoint {
             return sessionResponse(null);
         }
         if (isPasswordDisabled()) {
-            return sessionResponse(SessionCookies.issueSetCookie());
+            return sessionResponse(SessionCookies.issueSetCookie(request.secure()));
         }
         return HttpWire.error(HttpResponseStatus.UNAUTHORIZED, "unauthorized", "尚未认证，请输入访问密码");
     }
@@ -98,7 +98,7 @@ public final class AuthHttpEndpoint {
             return HttpWire.error(HttpResponseStatus.UNAUTHORIZED, "unauthorized", "密码错误，请重新输入");
         }
         throttle.onSuccess(ip);
-        return sessionResponse(SessionCookies.issueSetCookie());
+        return sessionResponse(SessionCookies.issueSetCookie(request.secure()));
     }
 
     private static HttpResponse sessionResponse(String setCookie) {

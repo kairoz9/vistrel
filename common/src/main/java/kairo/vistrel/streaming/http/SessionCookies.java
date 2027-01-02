@@ -52,15 +52,17 @@ public final class SessionCookies {
     /**
      * 生成 {@code Set-Cookie} 响应头值
      *
+     * @param secure 请求经 HTTPS 到达时为 {@code true}，追加 {@code Secure} 属性
      * @return 带 {@code HttpOnly; SameSite=Strict; Path=/} 的完整 Set-Cookie 头值
      */
-    public static String issueSetCookie() {
+    public static String issueSetCookie(boolean secure) {
         return COOKIE_NAME
                 + "="
                 + issueValue()
                 + "; Path=/; Max-Age="
                 + MAX_AGE_SECONDS
-                + "; HttpOnly; SameSite=Strict";
+                + "; HttpOnly; SameSite=Strict"
+                + (secure ? "; Secure" : "");
     }
 
     /**

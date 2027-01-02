@@ -17,8 +17,16 @@ import java.util.function.Function;
  * @param headers       小写头名到值的不可变映射
  * @param body          请求体字节（构造期复制）
  * @param clientIp      对端 IP，用于准入节流；无对端地址时为 {@code null}
+ * @param secure        请求是否经可信回环反向代理以 HTTPS 到达
  */
-public record HttpRequest(String method, String path, Map<String, String> headers, byte[] body, String clientIp) {
+public record HttpRequest(
+        String method,
+        String path,
+        Map<String, String> headers,
+        byte[] body,
+        String clientIp,
+        boolean secure
+) {
     public HttpRequest {
         Objects.requireNonNull(method, "method");
         Objects.requireNonNull(path, "path");
@@ -27,7 +35,20 @@ public record HttpRequest(String method, String path, Map<String, String> header
     }
 
     /**
-     * 不含对端地址的构造入口，供不依赖 IP 的调用方使用
+     * 明文 HTTP 请求构造入口，供不依赖代理协议与 IP 的调用方使用
+     *
+     * @param method    HTTP 方法（大写）
+     * @param path      去掉查询串后的请求路径
+     * @param headers   小写头名到值的不可变映射
+     * @param body      请求体字节
+     * @param clientIp  对端 IP；无对端地址时为 {@code null}
+     */
+    public HttpRequest(String method, String path, Map<String, String> headers, byte[] body, String clientIp) {
+        this(method, path, headers, body, clientIp, false);
+    }
+
+    /**
+     * 不含对端地址与代理协议的构造入口，供不依赖 IP 的调用方使用
      *
      * @param method  HTTP 方法（大写）
      * @param path    去掉查询串后的请求路径
@@ -35,7 +56,7 @@ public record HttpRequest(String method, String path, Map<String, String> header
      * @param body    请求体字节
      */
     public HttpRequest(String method, String path, Map<String, String> headers, byte[] body) {
-        this(method, path, headers, body, null);
+        this(method, path, headers, body, null, false);
     }
 
     /**

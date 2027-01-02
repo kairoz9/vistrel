@@ -179,6 +179,11 @@ public final class ChannelPipelineFactory {
             return Addresses.host(peer);
         }
 
+        static boolean isLoopbackPeer(SocketAddress remoteAddress) {
+            InetAddress peer = peerAddress(remoteAddress);
+            return peer != null && peer.isLoopbackAddress();
+        }
+
         private static InetAddress peerAddress(SocketAddress address) {
             if (address instanceof InetSocketAddress inet && inet.getAddress() != null) {
                 return inet.getAddress();
@@ -192,6 +197,34 @@ public final class ChannelPipelineFactory {
             } catch (IllegalArgumentException e) {
                 return null;
             }
+        }
+    }
+
+    /**
+     * 请求协议解析：仅当 TCP 对端是回环代理时信任 {@code X-Forwarded-Proto}，取逗号列表最靠服务端的
+     * 非空值是否为 https；非回环对端、空值或非法条目均按明文 HTTP 处理
+     */
+    static final class RequestSchemeResolver {
+        static final String FORWARDED_PROTO_HEADER = "x-forwarded-proto";
+
+        private RequestSchemeResolver() {
+        }
+
+        static boolean isSecure(SocketAddress remoteAddress, String forwardedProto) {
+            if (forwardedProto == null
+                    || forwardedProto.isEmpty()
+                    || !ClientIpResolver.isLoopbackPeer(remoteAddress)) {
+                return false;
+            }
+            String[] entries = forwardedProto.split(",", -1);
+            for (int i = entries.length - 1; i >= 0; i--) {
+                String token = entries[i].trim();
+                if (token.isEmpty()) {
+                    continue;
+                }
+                return "https".equalsIgnoreCase(token);
+            }
+            return false;
         }
     }
 
@@ -497,12 +530,30 @@ public final class ChannelPipelineFactory {
             if (body.length > 0) {
                 req.content().readBytes(body);
             }
-            handleRoute(ctx, route, new HttpRequest(method, path, headers, body, clientIp(req, ctx.channel())));
+            handleRoute(
+                    ctx,
+                    route,
+                    new HttpRequest(
+                            method,
+                            path,
+                            headers,
+                            body,
+                            clientIp(req, ctx.channel()),
+                            secure(req, ctx.channel())
+                    )
+            );
         }
 
         private static String clientIp(FullHttpRequest req, io.netty.channel.Channel channel) {
             String forwardedFor = String.join(",", req.headers().getAll(ClientIpResolver.FORWARDED_FOR_HEADER));
             return ClientIpResolver.resolve(channel.remoteAddress(), forwardedFor);
+        }
+
+        private static boolean secure(FullHttpRequest req, io.netty.channel.Channel channel) {
+            String forwardedProto = String.join(",", req
+                .headers()
+                .getAll(RequestSchemeResolver.FORWARDED_PROTO_HEADER));
+            return RequestSchemeResolver.isSecure(channel.remoteAddress(), forwardedProto);
         }
 
         private void handleRoute(ChannelHandlerContext ctx, HttpRoute route, HttpRequest request) {

@@ -732,6 +732,42 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
         );
     }
 
+    /**
+     * 请求协议解析：仅回环代理的 X-Forwarded-Proto 可信，取最靠服务端的非空值
+     */
+    @Test
+    void testRequestSchemeResolutionRespectsLoopbackProxyBoundary() {
+        Assertions.assertFalse(
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("203.0.113.5"), "https"),
+                "非回环对端不得采信 X-Forwarded-Proto"
+        );
+        Assertions.assertTrue(
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("127.0.0.1"), "https"),
+                "回环代理声明 https 必须识别为安全请求"
+        );
+        Assertions.assertTrue(
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("::1"), "http, HTTPS"),
+                "取最靠服务端的非空值并忽略大小写"
+        );
+        Assertions.assertFalse(
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("127.0.0.1"), "https, http"),
+                "最靠服务端的值为 http 时必须按明文处理"
+        );
+        Assertions.assertTrue(
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("127.0.0.1"), "https, "),
+                "尾部空项应跳过并取左侧非空值"
+        );
+        Assertions.assertFalse(
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("127.0.0.1"), null),
+                "缺少转发协议头时按明文处理"
+        );
+        Assertions.assertFalse(
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("127.0.0.1"), "  "),
+                "空白转发协议头时按明文处理"
+        );
+        Assertions.assertFalse(ChannelPipelineFactory.RequestSchemeResolver.isSecure(null, "https"), "缺少对端地址时按明文处理");
+    }
+
     private static SocketAddress peer(String ip) {
         return new InetSocketAddress(InetAddresses.forString(ip), 12345);
     }

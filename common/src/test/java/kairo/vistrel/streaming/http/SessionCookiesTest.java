@@ -30,14 +30,17 @@ class SessionCookiesTest {
 
     @Test
     void testSetCookieAttributesAndMaxAge() {
-        String header = SessionCookies.issueSetCookie();
-        Assertions.assertTrue(header.startsWith(SessionCookies.COOKIE_NAME + "="), header);
-        Assertions.assertTrue(header.contains("; Path=/"), header);
-        Assertions.assertTrue(header.contains("; Max-Age=" + SessionCookies.MAX_AGE_SECONDS), header);
-        Assertions.assertTrue(header.contains("; HttpOnly"), header);
-        Assertions.assertTrue(header.contains("; SameSite=Strict"), header);
-        String value = header.substring(header.indexOf('=') + 1, header.indexOf(';'));
-        Assertions.assertTrue(SessionCookies.verifyValue(value));
+        for (boolean secure : new boolean[] {false, true}) {
+            String header = SessionCookies.issueSetCookie(secure);
+            Assertions.assertTrue(header.startsWith(SessionCookies.COOKIE_NAME + "="), header);
+            Assertions.assertTrue(header.contains("; Path=/"), header);
+            Assertions.assertTrue(header.contains("; Max-Age=" + SessionCookies.MAX_AGE_SECONDS), header);
+            Assertions.assertTrue(header.contains("; HttpOnly"), header);
+            Assertions.assertTrue(header.contains("; SameSite=Strict"), header);
+            Assertions.assertEquals(secure, header.contains("; Secure"), header);
+            String value = header.substring(header.indexOf('=') + 1, header.indexOf(';'));
+            Assertions.assertTrue(SessionCookies.verifyValue(value));
+        }
     }
 
     @Test

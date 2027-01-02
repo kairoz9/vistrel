@@ -4,7 +4,11 @@ import io.netty.buffer.ByteBuf;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Map;
+import kairo.vistrel.streaming.http.HttpRequest;
+import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.SessionCookies;
+import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.signaling.SignalingTestSupport;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -82,6 +86,33 @@ class AuthHttpEndpointTest extends SignalingTestSupport {
         String disabledCheck = httpGet(server, "/api/auth");
         Assertions.assertTrue(disabledCheck.startsWith("HTTP/1.1 200"), "禁用口令时无 Cookie 查询应直接放行: " + disabledCheck);
         Assertions.assertNotNull(cookieFromSetCookie(disabledCheck), "禁用口令时查询应补发 Cookie");
+    }
+
+    @Test
+    void testSecureRequestIssuesSecureCookie() {
+        AuthHttpEndpoint auth = new AuthHttpEndpoint(() -> "pass123");
+        HttpRoute exchange =
+                auth
+            .routes()
+            .stream()
+            .filter(route -> route.matches("POST", "/api/auth"))
+            .findFirst()
+            .orElseThrow();
+        byte[] body = "{\"password\":\"pass123\"}".getBytes(StandardCharsets.UTF_8);
+        HttpResponse response = exchange.handle(
+                new HttpRequest("POST", "/api/auth", Map.of("origin", "https://embedded"), body, null, true)
+        );
+        Assertions.assertInstanceOf(HttpResponse.Bytes.class, response);
+        String setCookie = ((HttpResponse.Bytes) response).headers().get("set-cookie");
+        Assertions.assertNotNull(setCookie, "HTTPS 请求必须签发 Set-Cookie");
+        Assertions.assertTrue(setCookie.contains("; Secure"), "可信 HTTPS 代理请求必须追加 Secure 属性: " + setCookie);
+
+        HttpResponse plain = exchange.handle(
+                new HttpRequest("POST", "/api/auth", Map.of("origin", "http://embedded"), body, null, false)
+        );
+        String plainCookie = ((HttpResponse.Bytes) plain).headers().get("set-cookie");
+        Assertions.assertNotNull(plainCookie, "HTTP 请求也必须签发 Set-Cookie");
+        Assertions.assertFalse(plainCookie.contains("; Secure"), "明文 HTTP 请求不得带 Secure 属性: " + plainCookie);
     }
 
     @Test

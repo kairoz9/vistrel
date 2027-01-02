@@ -53,6 +53,37 @@ class EmbeddedHttpServerTest extends SignalingTestSupport {
     }
 
     @Test
+    void testLoopbackForwardedProtoMarksRequestSecure() throws Exception {
+        TestServer server = newRouteServer(List.of(HttpRoute.get("/api/scheme", request -> {
+            String scheme = request.secure() ? "https" : "http";
+            return new HttpResponse.Bytes(HttpResponseStatus.OK, "text/plain", scheme.getBytes(StandardCharsets.UTF_8));
+        })));
+        try {
+            server.start("127.0.0.1", 0);
+            Assertions.assertEquals("https", rawSchemeRequest(server.boundPort(), "X-Forwarded-Proto: https\r\n"));
+            Assertions.assertEquals("http", rawSchemeRequest(server.boundPort(), ""));
+            Assertions.assertEquals("http", rawSchemeRequest(server.boundPort(), "X-Forwarded-Proto: http\r\n"));
+        } finally {
+            server.stop();
+        }
+    }
+
+    private static String rawSchemeRequest(int port, String extraHeaders) throws Exception {
+        try (Socket socket = new Socket("127.0.0.1", port)) {
+            socket.setSoTimeout(3000);
+            socket
+                .getOutputStream()
+                .write(("GET /api/scheme HTTP/1.1\r\nHost: embedded\r\n" + extraHeaders + "Connection: close\r\n\r\n")
+                    .getBytes(StandardCharsets.ISO_8859_1)
+                );
+            socket.getOutputStream().flush();
+            String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+            Assertions.assertTrue(response.startsWith("HTTP/1.1 200 OK"), response);
+            return response.substring(response.indexOf("\r\n\r\n") + 4);
+        }
+    }
+
+    @Test
     void testUnresolvableBindAddressFailsClosed() {
         TestServer server = newTestServer(new RecordingDelegate());
         Assertions.assertThrows(Exception.class, () -> server.start("no-such-host.invalid", 0), "无法解析的地址必须拒绝启动");
