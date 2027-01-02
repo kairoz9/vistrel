@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -59,10 +60,24 @@ public sealed interface HttpResponse permits HttpResponse.Bytes, HttpResponse.Fi
      * @param status      状态码与原因短语（100–599，短语无控制字符）
      * @param contentType Content-Type（非空、无控制字符）
      * @param body        响应体字节，不得为 {@code null}
+     * @param headers     附加响应头（名与值均须合法且非空）
      * @throws IllegalArgumentException 状态码越界或头字段为空/含控制字符时抛出
      * @throws NullPointerException     status 或 body 为 {@code null} 时抛出
      */
-    record Bytes(HttpResponseStatus status, String contentType, byte[] body) implements HttpResponse {
+    record Bytes(HttpResponseStatus status, String contentType, byte[] body, Map<String, String> headers)
+            implements HttpResponse
+    {
+        /**
+         * 无附加响应头的内存响应
+         *
+         * @param status      状态码与原因短语
+         * @param contentType Content-Type
+         * @param body        响应体字节
+         */
+        public Bytes(HttpResponseStatus status, String contentType, byte[] body) {
+            this(status, contentType, body, Map.of());
+        }
+
         public Bytes {
             Objects.requireNonNull(status, "status");
             if (status.code() < 100 || status.code() > 599) {
@@ -72,11 +87,16 @@ public sealed interface HttpResponse permits HttpResponse.Bytes, HttpResponse.Fi
             requireHeaderValue(contentType, "contentType");
             Objects.requireNonNull(body, "body");
             body = body.clone();
+            headers = Map.copyOf(Objects.requireNonNull(headers, "headers"));
+            for (Map.Entry<String, String> entry : headers.entrySet()) {
+                requireHeaderName(entry.getKey());
+                requireHeaderValue(entry.getValue(), "header " + entry.getKey());
+            }
         }
 
         @Override
         public void writeTo(ChannelHandlerContext ctx) {
-            sendResponse(ctx, status, contentType, body);
+            sendResponse(ctx, status, contentType, body, headers);
         }
     }
 
@@ -155,7 +175,8 @@ public sealed interface HttpResponse permits HttpResponse.Bytes, HttpResponse.Fi
                     ctx,
                     status,
                     "text/plain",
-                    (status.code() + " " + status.reasonPhrase()).getBytes(StandardCharsets.UTF_8)
+                    (status.code() + " " + status.reasonPhrase()).getBytes(StandardCharsets.UTF_8),
+                    Map.of()
             );
         }
     }
@@ -164,14 +185,31 @@ public sealed interface HttpResponse permits HttpResponse.Bytes, HttpResponse.Fi
             ChannelHandlerContext ctx,
             HttpResponseStatus status,
             String contentType,
-            byte[] body
+            byte[] body,
+            Map<String, String> headers
     ) {
         ByteBuf content = Unpooled.wrappedBuffer(body);
         FullHttpResponse out = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, status, content);
         out.headers().set(HttpHeaderNames.CONTENT_TYPE, contentType);
         out.headers().set(HttpHeaderNames.CONTENT_LENGTH, Integer.toString(content.readableBytes()));
         out.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            out.headers().add(entry.getKey(), entry.getValue());
+        }
         ctx.writeAndFlush(out).addListener(ChannelFutureListener.CLOSE);
+    }
+
+    private static void requireHeaderName(String name) {
+        if (name == null || name.isEmpty()) {
+            throw new IllegalArgumentException("响应头名不能为空");
+        }
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (Character.isLetterOrDigit(c) || "!#$%&'*+-.^_`|~".indexOf(c) >= 0) {
+                continue;
+            }
+            throw new IllegalArgumentException("响应头名含非法字符: " + name);
+        }
     }
 
     private static void requireHeaderValue(String value, String name) {

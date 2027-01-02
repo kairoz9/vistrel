@@ -77,14 +77,14 @@ describe("downloadFile", () => {
         const blob = { size: 3 };
         const fetchImpl = vi.fn(async () => ({ ok: true, blob: async () => blob }));
         const saveBlob = vi.fn();
-        const ok = await downloadFile("/api/downloads/abc.png", "vistrel-shot.png", "tok-1", {
+        const ok = await downloadFile("/api/downloads/abc.png", "vistrel-shot.png", {
             fetchImpl,
             saveBlob,
         });
         expect(ok).toBe(true);
         expect(fetchImpl).toHaveBeenCalledWith("/api/downloads/abc.png", {
             cache: "no-store",
-            headers: { Authorization: "Bearer tok-1" },
+            credentials: "same-origin",
         });
         expect(saveBlob).toHaveBeenCalledWith(blob, "vistrel-shot.png");
     });
@@ -92,7 +92,7 @@ describe("downloadFile", () => {
     it("失败：非 2xx 不保存并返回 false", async () => {
         const fetchImpl = vi.fn(async () => ({ ok: false, status: 404, blob: async () => ({}) }));
         const saveBlob = vi.fn();
-        const ok = await downloadFile("/api/downloads/used.png", "vistrel-shot.png", "tok-1", {
+        const ok = await downloadFile("/api/downloads/used.png", "vistrel-shot.png", {
             fetchImpl,
             saveBlob,
         });
@@ -106,7 +106,7 @@ describe("downloadFile", () => {
             throw new Error("network down");
         });
         expect(
-            await downloadFile("/api/downloads/x.png", "vistrel-shot.png", "tok-1", {
+            await downloadFile("/api/downloads/x.png", "vistrel-shot.png", {
                 fetchImpl: rejectedFetch,
                 saveBlob,
             }),
@@ -118,7 +118,7 @@ describe("downloadFile", () => {
             },
         }));
         expect(
-            await downloadFile("/api/downloads/x.png", "vistrel-shot.png", "tok-1", {
+            await downloadFile("/api/downloads/x.png", "vistrel-shot.png", {
                 fetchImpl: brokenBody,
                 saveBlob,
             }),

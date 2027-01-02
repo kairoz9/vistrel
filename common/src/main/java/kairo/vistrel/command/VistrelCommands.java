@@ -111,13 +111,14 @@ public final class VistrelCommands {
     }
 
     /**
-     * 应用密码变更：仅更新配置口令，当前活跃会话不受影响，后续认证按新口令核验。
+     * 应用密码变更：更新配置口令并轮换 Cookie 签名密钥、踢掉活跃串流，后续认证按新口令核验。
      * 前提：{@code raw} 已通过 {@link #validatePassword} 校验，trim 只在这里做一次。
      * 返回成功文案
      */
     static String applyPasswordChange(String raw) {
         String newPassword = raw.trim();
         VistrelConfig.update(VistrelConfig.current().withPassword(newPassword));
+        VistrelService.onPasswordChanged();
         return "§a密码已更新: §b" + newPassword;
     }
 

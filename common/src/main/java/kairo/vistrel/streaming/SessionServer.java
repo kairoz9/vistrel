@@ -1,7 +1,7 @@
 package kairo.vistrel.streaming;
 
 /**
- * 推流控制面服务 (Control Plane)：负责网络服务生命周期、访问鉴权与推流会话感知。
+ * 推流控制面服务 (Control Plane) 契约：网络服务生命周期、访问鉴权与推流会话感知
  */
 public interface SessionServer {
     /**
@@ -9,8 +9,9 @@ public interface SessionServer {
      *
      * @param address 监听地址
      * @param port    监听端口号
+     * @return 服务处于运行态时为 {@code true}（已在运行时幂等返回 {@code true}），启动失败为 {@code false}
      */
-    void start(String address, int port);
+    boolean start(String address, int port);
 
     /**
      * 停止服务并清理：关闭监听入口、活跃会话与底层引擎（幂等）
@@ -18,9 +19,9 @@ public interface SessionServer {
     void stop();
 
     /**
-     * 服务当前是否正在运行
+     * 按指定原因关闭当前活跃会话；无活跃会话时静默
      */
-    boolean isRunning();
+    void closeActiveSession(CloseReason reason);
 
     /**
      * 推送下行控制事件
@@ -34,6 +35,20 @@ public interface SessionServer {
      * 会话状态变化
      */
     void onSessionStateChanged();
+
+    /**
+     * 关闭活跃会话的原因
+     */
+    enum CloseReason {
+        /**
+         * 停服关闭
+         */
+        SHUTDOWN,
+        /**
+         * 认证吊销
+         */
+        AUTH_REVOKED
+    }
 
     /**
      * 内容相位：STREAMING 内容在流动；PAUSED 会话在线但内容丢失

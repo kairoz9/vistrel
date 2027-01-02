@@ -6,6 +6,7 @@ import com.google.gson.JsonObject;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -68,9 +69,26 @@ public final class HttpWire {
      * @return 响应
      */
     public static HttpResponse json(HttpResponseStatus status, JsonObject body) {
+        return json(status, body, Map.of());
+    }
+
+    /**
+     * 以 JSON 对象构造 200 或错误状态响应并附加响应头
+     *
+     * @param status  响应状态码与原因短语
+     * @param body    JSON 对象体
+     * @param headers 附加响应头
+     * @return 响应
+     */
+    public static HttpResponse json(HttpResponseStatus status, JsonObject body, Map<String, String> headers) {
         Objects.requireNonNull(status, "status");
         Objects.requireNonNull(body, "body");
-        return new HttpResponse.Bytes(status, "application/json", GSON.toJson(body).getBytes(StandardCharsets.UTF_8));
+        return new HttpResponse.Bytes(
+                status,
+                "application/json",
+                GSON.toJson(body).getBytes(StandardCharsets.UTF_8),
+                headers
+        );
     }
 
     /**

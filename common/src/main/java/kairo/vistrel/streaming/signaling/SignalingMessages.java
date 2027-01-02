@@ -10,10 +10,6 @@ import com.google.gson.JsonParser;
  */
 public final class SignalingMessages {
     /**
-     * WebSocket 握手协商的子协议名；会话访问令牌随同一头以逗号分隔的第二项携带
-     */
-    public static final String SUBPROTOCOL = "vistrel";
-    /**
      * WebSocket 升级路径
      */
     public static final String WEBSOCKET_PATH = "/ws";

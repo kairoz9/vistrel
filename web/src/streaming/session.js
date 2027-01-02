@@ -1,4 +1,4 @@
-import { WS_IN, WS_OUT, CONTROL_IN, KICKED_CODE, parseCodecToken } from "./protocol.js";
+import { WS_IN, WS_OUT, CONTROL_IN, KICKED_CODE, AUTH_REVOKED_CODE, parseCodecToken } from "./protocol.js";
 
 /** 偏好束读取不可用（UI 层异常等）时的兜底：全部按自动档协商 */
 const DEFAULT_PREFERENCES = Object.freeze({
@@ -128,8 +128,7 @@ export class StreamingSession {
         this.lastInboundBytes = 0;
         this.lastInboundBytesTs = 0;
 
-        this.currentPassword = "";
-        this.authToken = null;
+        this.pendingPassword = "";
         this.startId = 0;
         this.isKicked = false;
         this.isAuthFailed = false;
@@ -190,16 +189,6 @@ export class StreamingSession {
         this.emit(SESSION_EVENTS.AUTH, result);
     }
 
-    /**
-     * 会话访问令牌：同源 POST /api/auth 以口令换取，WS 升级与 HTTP 受保护接口分别以
-     * Sec-WebSocket-Protocol 与 Bearer 携带；重连 / 断线 / 认证失败即清空
-     *
-     * @returns {string|null} 当前令牌明文；未认证时为 null
-     */
-    getAuthToken() {
-        return this.authToken;
-    }
-
     getInputDataChannel() {
         return this.dataChannel;
     }
@@ -215,9 +204,10 @@ export class StreamingSession {
         this.isAuthFailed = false;
         this.isFatal = false;
         this.auth = "pending";
-        this.authToken = null;
         this.offerSent = false;
-        this.currentPassword = password;
+        if (password) {
+            this.pendingPassword = password;
+        }
         this.clearReconnectTimer();
 
         this.detachWebSocket();
@@ -227,14 +217,17 @@ export class StreamingSession {
 
         let response;
         try {
-            response = await fetch("/api/auth", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ password: password || "" }),
-            });
+            const authRequest = this.pendingPassword
+                ? {
+                      method: "POST",
+                      credentials: "same-origin",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ password: this.pendingPassword }),
+                  }
+                : { method: "GET", credentials: "same-origin" };
+            response = await fetch("/api/auth", authRequest);
         } catch {
             if (startId !== this.startId) return;
-            this.authToken = null;
             this.setStatus(ConnectStatus.CLOSED);
             this.scheduleReconnect();
             return;
@@ -252,21 +245,22 @@ export class StreamingSession {
             return;
         }
         const data = await authResponseJson(response);
-        if (!response.ok || !data || typeof data.token !== "string" || !data.token) {
+        if (!response.ok || !data || data.ok !== true) {
             this.failAuth(
                 data && typeof data.message === "string" && data.message ? data.message : "认证失败，请重新输入",
             );
             return;
         }
         if (startId !== this.startId) return;
-        this.authToken = data.token;
+        // Cookie 由响应头落库，JS 侧不持有凭据；后续重连改用 GET /api/auth 检查登录态
+        this.pendingPassword = "";
 
         const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
-        const ws = new WebSocket(`${wsProtocol}//${location.host}/ws`, ["vistrel", this.authToken]);
+        const ws = new WebSocket(`${wsProtocol}//${location.host}/ws`);
         this.ws = ws;
 
         // 事件归属守卫：每次 start 都换新 socket，旧 socket 迟到的 onopen/onmessage/onclose
-        // 不得触碰新会话（否则会拆掉新连接、清掉新令牌并重新排入 3 秒重连）
+        // 不得触碰新会话（否则会拆掉新连接、清掉登录态并重新排入 3 秒重连）
         ws.onopen = () => {
             if (this.ws !== ws) return;
             this.createPeerConnection();
@@ -279,13 +273,16 @@ export class StreamingSession {
 
         ws.onclose = (event) => {
             if (this.ws !== ws) return;
-            this.authToken = null;
             if (this.isKicked || this.isAuthFailed || this.isFatal) return;
             this.setStatus(ConnectStatus.CLOSED);
             this.cleanupPeer();
             if (event && event.code === KICKED_CODE) {
                 this.isKicked = true;
                 this.emit(SESSION_EVENTS.KICKED);
+                return;
+            }
+            if (event && event.code === AUTH_REVOKED_CODE) {
+                this.failAuth("认证已失效，请重新输入密码");
                 return;
             }
             this.scheduleReconnect();
@@ -299,8 +296,7 @@ export class StreamingSession {
 
     failAuth(message) {
         this.isAuthFailed = true;
-        this.currentPassword = "";
-        this.authToken = null;
+        this.pendingPassword = "";
         this.clearReconnectTimer();
         this.cleanupPeer();
         this.detachWebSocket();
@@ -374,7 +370,7 @@ export class StreamingSession {
                     await this.pc.addIceCandidate(candidate);
                 }
 
-                // SDP 生效后才算认证成功：避免 setRemoteDescription 失败时提前持久化凭据
+                // SDP 生效后才算认证成功：避免 setRemoteDescription 失败时提前标记已认证
                 this.reconnectFailures = 0;
                 this.setAuth({ ok: true });
                 this.setProfile(ackCodec, msg.backend, msg.backends);
@@ -394,7 +390,7 @@ export class StreamingSession {
                 const message = msg.message || "unknown";
                 console.error("Vistrel: Signaling error from server:", message);
                 if (msg.retryable === false) {
-                    // 永久拒绝：保留已认证的 WS 与令牌，设置面板仍可通过 HTTP 管理接口
+                    // 永久拒绝：保留已认证的 WS 与 Cookie，设置面板仍可通过 HTTP 管理接口
                     // 安装软编库；只收口媒体会话与重连，等用户显式重试。
                     this.isFatal = true;
                     this.clearReconnectTimer();
@@ -692,7 +688,7 @@ export class StreamingSession {
         this.reconnectFailures++;
         this.reconnectTimer = setTimeout(() => {
             if (!this.isKicked && !this.isAuthFailed) {
-                this.start(this.currentPassword);
+                this.start(this.pendingPassword);
             }
         }, delay);
     }

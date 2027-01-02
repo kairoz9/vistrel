@@ -1,37 +1,40 @@
 package kairo.vistrel.streaming.http;
 
 import io.netty.channel.ChannelHandler;
-import io.netty.channel.Channel;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.handler.codec.DecoderResult;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpMessage;
 import io.netty.handler.codec.http.HttpObjectAggregator;
+import io.netty.handler.codec.http.HttpRequestDecoder;
+import io.netty.handler.codec.http.HttpResponseEncoder;
 import io.netty.handler.codec.http.HttpResponseStatus;
-import io.netty.handler.codec.http.HttpServerCodec;
 import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.LastHttpContent;
+import io.netty.handler.codec.http.websocketx.CloseWebSocketFrame;
+import io.netty.handler.codec.http.websocketx.PingWebSocketFrame;
+import io.netty.handler.codec.http.websocketx.PongWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolConfig;
 import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolHandler;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.DefaultEventExecutorGroup;
 import io.netty.util.concurrent.Future;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.net.InetSocketAddress;
-import java.net.SocketAddress;
 import kairo.vistrel.Constants;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.signaling.SignalingMessages;
 import kairo.vistrel.streaming.signaling.SignalingServer;
-import kairo.vistrel.util.Addresses;
 
 /**
  * 每条连接的 Netty handler 链工厂：装配 HTTP/WS 编解码、同源与准入校验、HTTP 路由分发，并挂载信令消息处理器
@@ -45,6 +48,7 @@ public final class ChannelPipelineFactory {
     private static final int MAX_HTTP_BODY_BYTES = 8 * 1024 * 1024;
     private static final int MAX_WS_FRAME_PAYLOAD = 10 * 1024 * 1024;
     private static final long HTTP_BODY_TIMEOUT_SECONDS = 15;
+    private static final long WS_HEARTBEAT_INTERVAL_SECONDS = 30;
     private final HttpRouteTable routeTable;
     // 连接并发闸的共享计数：所有连接各自新建的 ConnectionGuard 共用此实例
     private final ConnectionLimiter limiter = new ConnectionLimiter();
@@ -78,7 +82,8 @@ public final class ChannelPipelineFactory {
     public ChannelHandler[] pipeline(SignalingServer server) {
         return new ChannelHandler[] {
                 new ConnectionGuard(limiter),
-                new HttpServerCodec(4096, MAX_HTTP_HEADER_BYTES, 8192),
+                new HttpResponseEncoder(),
+                new StrictHttpRequestDecoder(),
                 new HttpRequestGuard(),
                 new HttpObjectAggregator(MAX_HTTP_BODY_BYTES) {
             @Override
@@ -92,14 +97,14 @@ public final class ChannelPipelineFactory {
             .newBuilder()
             .websocketPath(SignalingMessages.WEBSOCKET_PATH)
             .checkStartsWith(false)
-            .subprotocols(SignalingMessages.SUBPROTOCOL)
-            .dropPongFrames(true)
+            .dropPongFrames(false)
             .maxFramePayloadLength(MAX_WS_FRAME_PAYLOAD)
             // 普通 HTTP 响应关闭连接时不得附带 WebSocket Close 帧
             .sendCloseFrame(null)
             .build()
         ),
                 new SessionActivationHandler(server),
+                new WebSocketHeartbeatHandler(),
                 server
         };
     }
@@ -116,21 +121,18 @@ public final class ChannelPipelineFactory {
     }
 
     /**
-     * 校验 Origin：浏览器一定携带 Origin，跨站连接必须拒绝；非浏览器客户端不带 Origin 时放行
+     * 校验 Origin：浏览器一定携带 Origin，跨站连接必须拒绝；非浏览器客户端不带 Origin 时放行。
+     * Origin 必须与请求到达时使用的 scheme 及 Host 完全一致，HTTPS 下拒绝 {@code http://} 来源
      */
-    private static boolean isSameOrigin(String origin, String host) {
+    private static boolean isSameOrigin(String origin, String host, boolean secure) {
         if (origin == null || origin.isEmpty()) {
             return true;
         }
         if (host == null || host.isEmpty() || "null".equals(origin)) {
             return false;
         }
-        String authority = origin;
-        int schemeEnd = authority.indexOf("://");
-        if (schemeEnd >= 0) {
-            authority = authority.substring(schemeEnd + 3);
-        }
-        return authority.equalsIgnoreCase(host);
+        String expected = (secure ? "https" : "http") + "://" + host;
+        return origin.equalsIgnoreCase(expected);
     }
 
     private static final class ConnectionLimiter {
@@ -171,8 +173,26 @@ public final class ChannelPipelineFactory {
     }
 
     /**
-     * 请求头非法（重复 Content-Length、Transfer-Encoding、解码失败）拦截与正文等待超时：
-     * 头部已到但正文长期不来时主动断开，避免占住连接槽；收到末段或断连即取消
+     * HTTP 请求解码器：在保留报文解析正常行为的同时，将 Transfer-Encoding 与 Content-Length 共存的请求
+     * 标记为解码失败，交由 {@link HttpRequestGuard} 拒绝
+     */
+    private static final class StrictHttpRequestDecoder extends HttpRequestDecoder {
+        StrictHttpRequestDecoder() {
+            super(4096, MAX_HTTP_HEADER_BYTES, 8192);
+        }
+
+        @Override
+        protected void handleTransferEncodingChunkedWithContentLength(HttpMessage message) {
+            super.handleTransferEncodingChunkedWithContentLength(message);
+            message.setDecoderResult(DecoderResult.failure(
+                    new IllegalArgumentException("Transfer-Encoding 与 Content-Length 不能同时存在")
+            ));
+        }
+    }
+
+    /**
+     * 请求头非法（重复 Content-Length、非单层 chunked 的 Transfer-Encoding、TE+CL、解码失败）
+     * 拦截与正文等待超时：头部已到但正文长期不来时主动断开，避免占住连接槽；收到末段或断连即取消
      */
     private static final class HttpRequestGuard extends ChannelInboundHandlerAdapter {
         private ScheduledFuture<?> timer;
@@ -196,7 +216,7 @@ public final class ChannelPipelineFactory {
                 cancel();
                 if (req.decoderResult().isFailure()
                         || req.headers().getAll(HttpHeaderNames.CONTENT_LENGTH).size() > 1
-                        || req.headers().contains(HttpHeaderNames.TRANSFER_ENCODING)) {
+                        || hasUnsupportedTransferEncoding(req)) {
                     rejected = true;
                     HttpResponse.sendError(ctx, HttpResponseStatus.BAD_REQUEST);
                     return;
@@ -213,6 +233,16 @@ public final class ChannelPipelineFactory {
             ctx.fireChannelRead(msg);
         }
 
+        private static boolean hasUnsupportedTransferEncoding(io.netty.handler.codec.http.HttpRequest req) {
+            List<String> encodings = req.headers().getAll(HttpHeaderNames.TRANSFER_ENCODING);
+            if (encodings.isEmpty()) {
+                return false;
+            }
+            return encodings.size() != 1
+                    || !"chunked".equalsIgnoreCase(encodings.get(0).trim())
+                    || req.headers().contains(HttpHeaderNames.CONTENT_LENGTH);
+        }
+
         @Override
         public void channelInactive(ChannelHandlerContext ctx) throws Exception {
             cancel();
@@ -221,7 +251,82 @@ public final class ChannelPipelineFactory {
     }
 
     /**
-     * WS 升级准入闸门：仅接收分流后的 /ws 升级请求，核验同源与令牌
+     * WebSocket 心跳：握手后周期性发送 Ping，未收到 Pong 即关闭连接，清理断连连接的定时任务
+     */
+    private static final class WebSocketHeartbeatHandler extends ChannelInboundHandlerAdapter {
+        private ScheduledFuture<?> heartbeat;
+        private boolean awaitingPong;
+
+        @Override
+        public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+            if (evt instanceof WebSocketServerProtocolHandler.HandshakeComplete) {
+                start(ctx);
+            }
+            super.userEventTriggered(ctx, evt);
+        }
+
+        private void start(ChannelHandlerContext ctx) {
+            cancel();
+            awaitingPong = false;
+            heartbeat = ctx
+                .executor()
+                .scheduleAtFixedRate(
+                        () -> tick(ctx),
+                        WS_HEARTBEAT_INTERVAL_SECONDS,
+                        WS_HEARTBEAT_INTERVAL_SECONDS,
+                        TimeUnit.SECONDS
+                );
+        }
+
+        private void tick(ChannelHandlerContext ctx) {
+            if (!ctx.channel().isActive()) {
+                cancel();
+                return;
+            }
+            if (awaitingPong) {
+                cancel();
+                ctx.writeAndFlush(new CloseWebSocketFrame(1001, "Heartbeat timeout")).addListener(
+                        ChannelFutureListener.CLOSE
+                );
+                return;
+            }
+            awaitingPong = true;
+            ctx.writeAndFlush(new PingWebSocketFrame());
+        }
+
+        private void cancel() {
+            ScheduledFuture<?> current = heartbeat;
+            heartbeat = null;
+            if (current != null) {
+                current.cancel(false);
+            }
+        }
+
+        @Override
+        public void channelRead(ChannelHandlerContext ctx, Object msg) {
+            if (msg instanceof PongWebSocketFrame) {
+                awaitingPong = false;
+                ReferenceCountUtil.release(msg);
+                return;
+            }
+            ctx.fireChannelRead(msg);
+        }
+
+        @Override
+        public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+            cancel();
+            super.channelInactive(ctx);
+        }
+
+        @Override
+        public void handlerRemoved(ChannelHandlerContext ctx) throws Exception {
+            cancel();
+            super.handlerRemoved(ctx);
+        }
+    }
+
+    /**
+     * WS 升级准入闸门：仅接收分流后的 /ws 升级请求，核验同源与会话 Cookie
      */
     private static final class UpgradeAuthGuard extends ChannelInboundHandlerAdapter {
         @Override
@@ -232,42 +337,16 @@ public final class ChannelPipelineFactory {
             }
             String origin = req.headers().get(HttpHeaderNames.ORIGIN);
             String host = req.headers().get(HttpHeaderNames.HOST);
-            if (!isSameOrigin(origin, host)) {
+            if (!isSameOrigin(origin, host, ProxyHeaderResolver.isSecure(req, ctx.channel()))) {
                 Constants.LOG.warn("拒绝跨站 WebSocket 连接: Origin={} Host={}", origin, host);
                 reject(req, ctx, HttpResponseStatus.FORBIDDEN);
                 return;
             }
-            if (subprotocolSessionId(req.headers().get(HttpHeaderNames.SEC_WEBSOCKET_PROTOCOL)) == null) {
+            if (!SessionCookies.verifyRequestCookie(req.headers().get(HttpHeaderNames.COOKIE))) {
                 reject(req, ctx, HttpResponseStatus.UNAUTHORIZED);
                 return;
             }
             ctx.fireChannelRead(req);
-        }
-
-        private static String subprotocolSessionId(String header) {
-            if (header == null) {
-                return null;
-            }
-            boolean subprotocolPresent = false;
-            String sessionId = null;
-            for (String part : header.split(",")) {
-                String value = part.trim();
-                if (value.isEmpty()) {
-                    continue;
-                }
-                if (SignalingMessages.SUBPROTOCOL.equals(value)) {
-                    subprotocolPresent = true;
-                    continue;
-                }
-                if (sessionId != null) {
-                    return null;
-                }
-                sessionId = AccessTokens.verify(value);
-                if (sessionId == null) {
-                    return null;
-                }
-            }
-            return subprotocolPresent ? sessionId : null;
         }
 
         private void reject(FullHttpRequest req, ChannelHandlerContext ctx, HttpResponseStatus status) {
@@ -277,7 +356,7 @@ public final class ChannelPipelineFactory {
     }
 
     /**
-     * 握手成功后的活跃会话激活：握手失败的连接不会抢占旧会话，也不会误吊销令牌
+     * 握手成功后的活跃会话激活：仅在握手完成后抢占旧会话，握手失败的连接不触达会话层
      */
     private static final class SessionActivationHandler extends ChannelInboundHandlerAdapter {
         private final SignalingServer server;
@@ -288,19 +367,8 @@ public final class ChannelPipelineFactory {
 
         @Override
         public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
-            if (evt instanceof WebSocketServerProtocolHandler.HandshakeComplete complete) {
-                String sessionId =
-                        UpgradeAuthGuard.subprotocolSessionId(complete
-                    .requestHeaders()
-                    .get(HttpHeaderNames.SEC_WEBSOCKET_PROTOCOL)
-                );
-                if (sessionId != null) {
-                    server.activateSession(ctx.channel());
-                    ctx
-                        .channel()
-                        .closeFuture()
-                        .addListener(ignored -> AccessTokens.revoke(sessionId));
-                }
+            if (evt instanceof WebSocketServerProtocolHandler.HandshakeComplete) {
+                server.activateSession(ctx.channel());
             }
             ctx.fireUserEventTriggered(evt);
         }
@@ -357,7 +425,8 @@ public final class ChannelPipelineFactory {
             }
             String origin = req.headers().get(HttpHeaderNames.ORIGIN);
             String host = req.headers().get(HttpHeaderNames.HOST);
-            if (!"GET".equals(method) && !isSameOrigin(origin, host)) {
+            boolean secure = ProxyHeaderResolver.isSecure(req, ctx.channel());
+            if (!"GET".equals(method) && !isSameOrigin(origin, host, secure)) {
                 HttpResponse.sendError(ctx, HttpResponseStatus.FORBIDDEN);
                 return;
             }
@@ -369,15 +438,18 @@ public final class ChannelPipelineFactory {
             if (body.length > 0) {
                 req.content().readBytes(body);
             }
-            handleRoute(ctx, route, new HttpRequest(method, path, headers, body, clientIp(ctx.channel())));
-        }
-
-        private static String clientIp(Channel channel) {
-            SocketAddress address = channel.remoteAddress();
-            if (address instanceof InetSocketAddress inet && inet.getAddress() != null) {
-                return Addresses.host(inet.getAddress());
-            }
-            return "unknown";
+            handleRoute(
+                    ctx,
+                    route,
+                    new HttpRequest(
+                            method,
+                            path,
+                            headers,
+                            body,
+                            ProxyHeaderResolver.clientIp(req, ctx.channel()),
+                            secure
+                    )
+            );
         }
 
         private void handleRoute(ChannelHandlerContext ctx, HttpRoute route, HttpRequest request) {

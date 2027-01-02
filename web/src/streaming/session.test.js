@@ -74,22 +74,32 @@ function makeStats(reports) {
 }
 
 let authHandler = null;
+let authCheckHandler = null;
 
 function setAuthHandler(handler) {
     authHandler = handler;
 }
 
+function setAuthCheckHandler(handler) {
+    authCheckHandler = handler;
+}
+
 function installStubs() {
     FakeWebSocket.instances = [];
     FakeRTCPeerConnection.instances = [];
-    let tokenSeq = 0;
-    authHandler = async () => ({ ok: true, token: `tok-${++tokenSeq}` });
+    authHandler = async () => ({ ok: true });
+    authCheckHandler = async () => ({ ok: true });
     vi.stubGlobal(
         "fetch",
         vi.fn(async (url, init) => {
             if (url === "/api/auth" && init?.method === "POST") {
                 const { password } = JSON.parse(init.body);
                 const result = await authHandler(password || "");
+                if (result && result.response) return result.response;
+                return { ok: result.ok !== false, json: async () => result };
+            }
+            if (url === "/api/auth" && init?.method === "GET") {
+                const result = await authCheckHandler();
                 if (result && result.response) return result.response;
                 return { ok: result.ok !== false, json: async () => result };
             }
@@ -184,8 +194,8 @@ describe("会话启动", () => {
         await session.start("");
         expect(statuses).toEqual([ConnectStatus.CONNECTING]);
         expect(session.ws.url).toMatch(/^ws:\/\/[^/]+\/ws$/);
-        expect(session.ws.protocols).toEqual(["vistrel", "tok-1"]);
-        expect(session.getAuthToken()).toBe("tok-1");
+        expect(session.ws.protocols).toBeUndefined();
+        expect(session.pendingPassword).toBe("");
     });
 
     it("WS 就绪后建 PC、开输入通道并发出 offer", async () => {
@@ -363,7 +373,6 @@ describe("信令下行分流", () => {
                 message,
                 isFatal: session.isFatal,
                 wsKept: session.ws !== null,
-                token: session.getAuthToken(),
                 status: session.status,
             });
             // 与 main.js 的自动恢复一致：在事件回调内直接用新偏好发起连接
@@ -376,7 +385,6 @@ describe("信令下行分流", () => {
                 message: "指定的编码后端不在本机能力清单内",
                 isFatal: true,
                 wsKept: true,
-                token: "tok-1",
                 status: ConnectStatus.REJECTED,
             },
         ]);
@@ -387,13 +395,12 @@ describe("信令下行分流", () => {
         expect(session.isFatal).toBe(false);
     });
 
-    it("不可重试 error 后没有新连接：WS 与令牌保留用于管理请求，且不排重连", async () => {
+    it("不可重试 error 后没有新连接：WS 保留用于管理请求，且不排重连", async () => {
         const { session } = makeSession();
         const ws = await startOpenSession(session);
         await sendError(session, "无可用编码器", false);
 
         expect(session.ws).toBe(ws);
-        expect(session.getAuthToken()).toBe("tok-1");
         expect(ws.closeCalls).toBe(0);
         expect(session.reconnectTimer).toBeNull();
 
@@ -420,7 +427,6 @@ describe("信令下行分流", () => {
 
         expect(FakeWebSocket.instances).toHaveLength(2);
         expect(session.ws).toBe(newWs);
-        expect(session.getAuthToken()).toBe("tok-2");
         expect(newWs.closeCalls).toBe(0);
         expect(statuses.at(-1)).toBe(ConnectStatus.CONNECTING);
     });
@@ -584,13 +590,13 @@ describe("重连闭环", () => {
         await session.start("pw");
         expect(authEvents).toEqual([]);
         expect(session.isAuthFailed).toBe(false);
-        expect(session.authToken).toBeNull();
+        expect(session.pendingPassword).toBe("pw");
         expect(FakeWebSocket.instances).toHaveLength(0);
         expect(statuses.at(-1)).toBe(ConnectStatus.CLOSED);
         vi.stubGlobal("fetch", workingFetch);
         await vi.advanceTimersByTimeAsync(3000);
         expect(FakeWebSocket.instances).toHaveLength(1);
-        expect(FakeWebSocket.instances[0].protocols).toEqual(["vistrel", "tok-1"]);
+        expect(FakeWebSocket.instances[0].protocols).toBeUndefined();
         expect(statuses.at(-1)).toBe(ConnectStatus.CONNECTING);
     });
 
@@ -613,20 +619,20 @@ describe("重连闭环", () => {
                     },
                 };
             }
-            return { ok: true, token: "tok-1" };
+            return { ok: true };
         });
         await session.start("pw");
         expect(errors).toEqual(["认证请求过于频繁，请稍后重试"]);
         expect(statuses.at(-1)).toBe(ConnectStatus.DISCONNECTED);
         expect(session.isAuthFailed).toBe(false);
-        expect(session.currentPassword).toBe("pw");
+        expect(session.pendingPassword).toBe("pw");
         expect(FakeWebSocket.instances).toHaveLength(0);
         await vi.advanceTimersByTimeAsync(2999);
         expect(FakeWebSocket.instances).toHaveLength(0);
         await vi.advanceTimersByTimeAsync(1);
         await flushMicrotasks();
         expect(FakeWebSocket.instances).toHaveLength(1);
-        expect(FakeWebSocket.instances[0].protocols).toEqual(["vistrel", "tok-1"]);
+        expect(FakeWebSocket.instances[0].protocols).toBeUndefined();
     });
 });
 
@@ -777,38 +783,57 @@ describe("统计轮询", () => {
     });
 });
 
-// ---------- 会话访问令牌 ----------
+// ---------- 会话 Cookie 认证 ----------
 
-describe("会话访问令牌", () => {
-    it("口令换得的令牌随 Sec-WebSocket-Protocol 建立连接，登录失败清空令牌", async () => {
+describe("会话 Cookie 认证", () => {
+    it("无口令启动先检查已有 Cookie，WS 不再协商子协议", async () => {
         const { session } = makeSession();
-        expect(session.getAuthToken()).toBeNull();
-        await session.start("pw");
-        expect(session.getAuthToken()).toBe("tok-1");
-        expect(session.ws.protocols).toEqual(["vistrel", "tok-1"]);
-
-        setAuthHandler(async () => ({ ok: false, message: "密码错误，请重新输入" }));
-        await session.start("pw");
-        expect(session.getAuthToken()).toBeNull();
-        expect(FakeWebSocket.instances).toHaveLength(1);
+        await session.start();
+        expect(globalThis.fetch).toHaveBeenCalledWith("/api/auth", {
+            method: "GET",
+            credentials: "same-origin",
+        });
+        expect(session.ws).not.toBeNull();
+        expect(session.ws.protocols).toBeUndefined();
     });
 
-    it("连接关闭与重新启动都会清空旧令牌", async () => {
+    it("口令登录走 POST /api/auth，成功后不在 JS 侧保留口令", async () => {
         const { session } = makeSession();
         await session.start("pw");
-        const first = session.ws;
-        expect(session.getAuthToken()).toBe("tok-1");
-        first.onclose({ code: 1006 });
-        expect(session.getAuthToken()).toBeNull();
+        expect(globalThis.fetch).toHaveBeenCalledWith("/api/auth", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ password: "pw" }),
+        });
+        expect(session.pendingPassword).toBe("");
+        expect(session.ws.protocols).toBeUndefined();
+    });
 
+    it("已有 Cookie 失效时清状态并弹出密码框", async () => {
+        setAuthCheckHandler(async () => ({
+            response: {
+                ok: false,
+                status: 401,
+                json: async () => ({ ok: false, code: "unauthorized", message: "尚未认证，请输入访问密码" }),
+            },
+        }));
+        const { session } = makeSession();
+        const authEvents = collect(session, "auth");
+        await session.start();
+        expect(authEvents).toEqual([{ ok: false, message: "尚未认证，请输入访问密码" }]);
+        expect(FakeWebSocket.instances).toHaveLength(0);
+    });
+
+    it("4003 认证失效关闭不重连并要求重新输入密码", async () => {
+        const { session } = makeSession();
+        const authEvents = collect(session, "auth");
         await session.start("pw");
-        const second = session.ws;
-        expect(session.getAuthToken()).toBe("tok-2");
-        expect(second.protocols).toEqual(["vistrel", "tok-2"]);
-        await session.start("pw");
-        expect(session.getAuthToken()).toBe("tok-3");
-        expect(session.ws.protocols).toEqual(["vistrel", "tok-3"]);
-        expect(second.closeCalls).toBe(1);
+        session.ws.onclose({ code: 4003 });
+        expect(authEvents).toEqual([{ ok: false, message: "认证已失效，请重新输入密码" }]);
+        expect(session.isAuthFailed).toBe(true);
+        await vi.advanceTimersByTimeAsync(10000);
+        expect(FakeWebSocket.instances).toHaveLength(1);
     });
 });
 

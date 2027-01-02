@@ -15,7 +15,7 @@ import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.http.HttpWire;
 
 /**
- * 受会话访问令牌保护的通用下载端点：按文件名在一组受控根目录内定位并返回
+ * 受会话 Cookie 保护的通用下载端点：按文件名在一组受控根目录内定位并返回
  *
  * <p>路径形如 {@code /api/downloads/<URL 编码的文件名>}；客户端只能给出文件名，
  * 目录由注册期固定，配合文件名白名单与目录归属校验防止任意文件读取。

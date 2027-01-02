@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
@@ -35,7 +36,11 @@ public final class OpenH264HttpEndpoint {
         OpenH264Loader.InstallResult install(byte[] data);
     }
 
+    // 运行中 + 排队中的安装上限：超出的请求立即 429，避免长队列长期占住连接
+    private static final int MAX_PENDING_INSTALLS = 2;
     private final Library library;
+    private final Object installLock = new Object();
+    private final AtomicInteger pendingInstalls = new AtomicInteger();
 
     /**
      * 以系统 OpenH264 安装器构造端点
@@ -70,7 +75,7 @@ public final class OpenH264HttpEndpoint {
         );
     }
 
-    private synchronized HttpResponse handleStatus(HttpRequest request) {
+    private HttpResponse handleStatus(HttpRequest request) {
         return statusResponse(library.status());
     }
 
@@ -83,12 +88,26 @@ public final class OpenH264HttpEndpoint {
         return HttpWire.json(HttpResponseStatus.OK, body);
     }
 
-    private synchronized HttpResponse handleInstall(HttpRequest request) {
+    private HttpResponse handleInstall(HttpRequest request) {
         return request.withBody(data -> {
             if (data.length == 0) {
                 return HttpWire.error(HttpResponseStatus.BAD_REQUEST, "empty_body", "请求体为空");
             }
-            return installResponse(library.install(data));
+            if (pendingInstalls.incrementAndGet() > MAX_PENDING_INSTALLS) {
+                pendingInstalls.decrementAndGet();
+                return HttpWire.error(
+                        HttpResponseStatus.TOO_MANY_REQUESTS,
+                        "too_many_requests",
+                        "OpenH264 安装任务繁忙，请稍后重试"
+                );
+            }
+            try {
+                synchronized (installLock) {
+                    return installResponse(library.install(data));
+                }
+            } finally {
+                pendingInstalls.decrementAndGet();
+            }
         });
     }
 

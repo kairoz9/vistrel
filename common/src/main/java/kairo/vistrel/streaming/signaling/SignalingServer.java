@@ -175,15 +175,21 @@ public final class SignalingServer extends SimpleChannelInboundHandler<TextWebSo
     }
 
     /**
-     * 向活跃 WebSocket 发送优雅关闭帧并释放活跃会话引用；由传输宿主在断连前调用
+     * 按原因关闭当前活跃连接：停服发送 1001 并先摘除活跃引用；认证吊销发送 4003 并保留引用，
+     * 由通道收尾按常规通知会话结束
+     *
+     * @param reason 关闭原因
      */
-    public void closeActiveSession() {
-        Channel cur = activeChannel.getAndSet(null);
-        if (cur != null && cur.isActive()) {
-            cur.writeAndFlush(new CloseWebSocketFrame(1001, "Server shutting down")).addListener(
-                    ChannelFutureListener.CLOSE
-            );
+    public void closeActiveSession(SessionServer.CloseReason reason) {
+        boolean shutdown = reason == SessionServer.CloseReason.SHUTDOWN;
+        Channel cur = shutdown ? activeChannel.getAndSet(null) : activeChannel.get();
+        if (cur == null || !cur.isActive()) {
+            return;
         }
+        CloseWebSocketFrame frame = shutdown
+                ? new CloseWebSocketFrame(1001, "Server shutting down")
+                : new CloseWebSocketFrame(4003, "Authentication revoked");
+        cur.writeAndFlush(frame).addListener(ChannelFutureListener.CLOSE);
     }
 
     /**

@@ -5,7 +5,7 @@ import com.google.gson.JsonParser;
 import kairo.vistrel.streaming.ClientEvent;
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.SessionServer;
-import kairo.vistrel.streaming.http.AccessTokens;
+import kairo.vistrel.streaming.http.SessionCookies;
 import kairo.vistrel.streaming.http.endpoints.AuthHttpEndpoint;
 import kairo.vistrel.streaming.http.endpoints.DownloadHttpEndpoint;
 import kairo.vistrel.streaming.http.endpoints.HttpEndpoints;
@@ -17,9 +17,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.embedded.EmbeddedChannel;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -119,12 +117,6 @@ public abstract class SignalingTestSupport {
     protected final AtomicReference<String> password = new AtomicReference<>("");
     protected final AuthHttpEndpoint auth = new AuthHttpEndpoint(password::get);
 
-    @BeforeEach
-    @AfterEach
-    protected void resetStaticTokens() {
-        AccessTokens.rotateKey();
-    }
-
     protected void setPassword(String newPassword) {
         password.set(newPassword.trim());
     }
@@ -148,7 +140,8 @@ public abstract class SignalingTestSupport {
             worker.addListener(signaling::onSessionStateChanged);
             ChannelPipelineFactory pipelineFactory = new ChannelPipelineFactory(routeTable);
             handlerFactory = () -> pipelineFactory.pipeline(signaling);
-            http = new EmbeddedHttpServer(handlerFactory, signaling::closeActiveSession);
+            Runnable closeOnShutdown = () -> signaling.closeActiveSession(SessionServer.CloseReason.SHUTDOWN);
+            http = new EmbeddedHttpServer(handlerFactory, closeOnShutdown);
         }
 
         public ChannelHandler[] newChannelHandler() {
@@ -177,6 +170,10 @@ public abstract class SignalingTestSupport {
 
         public void pushEvent(ClientEvent event) {
             signaling.pushEvent(event);
+        }
+
+        public void closeActiveSession(SessionServer.CloseReason reason) {
+            signaling.closeActiveSession(reason);
         }
     }
 
@@ -225,7 +222,7 @@ public abstract class SignalingTestSupport {
         }
     }
 
-    protected static String wsHandshake(String host, String origin, String token) {
+    protected static String wsHandshake(String host, String origin, String cookieValue) {
         return "GET /ws HTTP/1.1\r\n"
                 + "Host: "
                 + host
@@ -235,8 +232,10 @@ public abstract class SignalingTestSupport {
                 + "Connection: Upgrade\r\n"
                 + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
                 + "Sec-WebSocket-Version: 13\r\n"
-                + "Sec-WebSocket-Protocol: vistrel, "
-                + token
+                + "Cookie: "
+                + SessionCookies.COOKIE_NAME
+                + "="
+                + cookieValue
                 + "\r\n\r\n";
     }
 
@@ -244,18 +243,17 @@ public abstract class SignalingTestSupport {
      * 经 EmbeddedChannel 完成 WebSocket 升级握手，返回已就绪的通道
      */
     protected EmbeddedChannel openWebSocket(TestServer server) {
-        return openWebSocket(server, auth.issueToken());
+        return openWebSocket(server, SessionCookies.issueValue());
     }
 
-    protected static EmbeddedChannel openWebSocket(TestServer server, String token) {
+    protected static EmbeddedChannel openWebSocket(TestServer server, String cookieValue) {
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
-        String handshake = wsHandshake("embedded", null, token);
+        String handshake = wsHandshake("embedded", null, cookieValue);
         ch.writeInbound(Unpooled.wrappedBuffer(handshake.getBytes(StandardCharsets.ISO_8859_1)));
         ByteBuf resp = ch.readOutbound();
         Assertions.assertNotNull(resp, "握手必须产生 101 响应");
         String response = resp.toString(StandardCharsets.ISO_8859_1);
         Assertions.assertTrue(response.startsWith("HTTP/1.1 101 Switching Protocols"), response);
-        Assertions.assertTrue(hasHeader(response, "sec-websocket-protocol: vistrel"), response);
         resp.release();
         return ch;
     }
@@ -276,7 +274,7 @@ public abstract class SignalingTestSupport {
      */
     protected String handshakeWith(TestServer server, String hostHeader, String originHeader) {
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
-        String handshake = wsHandshake(hostHeader, originHeader, auth.issueToken());
+        String handshake = wsHandshake(hostHeader, originHeader, SessionCookies.issueValue());
         ch.writeInbound(Unpooled.wrappedBuffer(handshake.getBytes(StandardCharsets.ISO_8859_1)));
         ByteBuf resp = ch.readOutbound();
         Assertions.assertNotNull(resp, "握手必须产生响应");
@@ -314,20 +312,20 @@ public abstract class SignalingTestSupport {
     /**
      * 开好 WebSocket 并完成认证，返回已就绪的通道（Answer 已消费）
      */
-    public record AuthSession(EmbeddedChannel channel, String token) {}
+    public record AuthSession(EmbeddedChannel channel, String cookie) {}
 
     protected EmbeddedChannel authenticatedWebSocket(TestServer server) {
         return authenticatedSession(server).channel();
     }
 
     protected AuthSession authenticatedSession(TestServer server) {
-        String token = auth.issueToken();
-        EmbeddedChannel ch = openWebSocket(server, token);
+        String cookie = SessionCookies.issueValue();
+        EmbeddedChannel ch = openWebSocket(server, cookie);
         sendOffer(ch);
         ByteBuf answer = ch.readOutbound();
         Assertions.assertNotNull(answer);
         answer.release();
-        return new AuthSession(ch, token);
+        return new AuthSession(ch, cookie);
     }
 
     /**
@@ -429,9 +427,9 @@ public abstract class SignalingTestSupport {
     }
 
     /**
-     * 原始 socket HTTP GET，读完整个响应
+     * 原始 socket HTTP GET，携带会话 Cookie 并读完整个响应
      */
-    protected static byte[] rawHttpGet(int port, String uri, String token) throws IOException {
+    protected static byte[] rawHttpGet(int port, String uri, String cookieValue) throws IOException {
         try (Socket socket = new Socket("127.0.0.1", port)) {
             socket.setSoTimeout(3000);
             socket
@@ -440,8 +438,10 @@ public abstract class SignalingTestSupport {
                         + uri
                         + " HTTP/1.1\r\nHost: 127.0.0.1:"
                         + port
-                        + "\r\nAuthorization: Bearer "
-                        + token
+                        + "\r\nCookie: "
+                        + SessionCookies.COOKIE_NAME
+                        + "="
+                        + cookieValue
                         + "\r\nConnection: close\r\n\r\n")
                     .getBytes(StandardCharsets.ISO_8859_1)
                 );
@@ -459,10 +459,16 @@ public abstract class SignalingTestSupport {
         return -1;
     }
 
-    protected static String bearerGet(TestServer server, String uri, String token) {
+    protected static String cookieGet(TestServer server, String uri, String cookieValue) {
         return httpRaw(
                 server,
-                "GET " + uri + " HTTP/1.1\r\nHost: embedded\r\nAuthorization: Bearer " + token + "\r\n\r\n"
+                "GET "
+                + uri
+                + " HTTP/1.1\r\nHost: embedded\r\nCookie: "
+                + SessionCookies.COOKIE_NAME
+                + "="
+                + cookieValue
+                + "\r\n\r\n"
         );
     }
 
@@ -498,11 +504,31 @@ public abstract class SignalingTestSupport {
         return httpRaw(server, method + " " + uri + " HTTP/1.1\r\nHost: embedded\r\n\r\n");
     }
 
-    protected static String httpGetWithToken(TestServer server, String token) {
+    protected static String httpGetWithCookie(TestServer server, String cookieValue) {
         return httpRaw(
                 server,
-                "GET /api/token HTTP/1.1\r\nHost: embedded\r\nAuthorization: Bearer " + token + "\r\n\r\n"
+                "GET /api/token HTTP/1.1\r\nHost: embedded\r\nCookie: " + SessionCookies.COOKIE_NAME + "=" + cookieValue + "\r\n\r\n"
         );
+    }
+
+    /**
+     * 从 Set-Cookie 响应头提取认证 Cookie 的值
+     */
+    protected static String cookieFromSetCookie(String response) {
+        String prefix = SessionCookies.COOKIE_NAME + "=";
+        for (String line : response.split("\r\n")) {
+            int colon = line.indexOf(':');
+            if (colon < 0 || !line.substring(0, colon).equalsIgnoreCase("set-cookie")) {
+                continue;
+            }
+            String value = line.substring(colon + 1).trim();
+            if (!value.startsWith(prefix)) {
+                return null;
+            }
+            int semicolon = value.indexOf(';');
+            return semicolon < 0 ? value.substring(prefix.length()) : value.substring(prefix.length(), semicolon);
+        }
+        return null;
     }
 
     protected static String authPost(String password) {

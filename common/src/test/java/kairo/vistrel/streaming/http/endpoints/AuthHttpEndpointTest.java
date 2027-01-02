@@ -1,17 +1,32 @@
 package kairo.vistrel.streaming.http.endpoints;
 
-import kairo.vistrel.streaming.signaling.SignalingTestSupport;
 import io.netty.buffer.ByteBuf;
-import org.junit.jupiter.api.Assertions;
-import org.junit.jupiter.api.Test;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Map;
+import kairo.vistrel.streaming.http.HttpRequest;
+import kairo.vistrel.streaming.http.HttpResponse;
+import kairo.vistrel.streaming.http.SessionCookies;
+import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
+import kairo.vistrel.streaming.signaling.SignalingTestSupport;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 
 /**
- * 认证端点测试：口令换令牌、429 节流与改密语义
+ * 认证端点测试：口令换 Cookie、登录态查询、429 节流与改密语义
  */
 class AuthHttpEndpointTest extends SignalingTestSupport {
+    private static String cookieGetRequest(String path, String cookie) {
+        return "GET "
+                + path
+                + " HTTP/1.1\r\nHost: embedded\r\nCookie: "
+                + SessionCookies.COOKIE_NAME
+                + "="
+                + cookie
+                + "\r\n\r\n";
+    }
+
     @Test
     void testWrongPasswordExchangeReturns401AndThrottles() {
         TestServer server = newTestServer(new RecordingDelegate());
@@ -31,25 +46,77 @@ class AuthHttpEndpointTest extends SignalingTestSupport {
     }
 
     @Test
-    void testAuthEndpointPasswordExchange() {
+    void testAuthEndpointPasswordExchangeAndSessionCheck() {
         TestServer server = newTestServer(new RecordingDelegate());
         setPassword("pass123");
         String denied = httpRaw(server, authPost(""));
         Assertions.assertTrue(denied.startsWith("HTTP/1.1 401"), "启用口令时空口令须 401: " + denied);
 
+        String unauthenticatedCheck = httpGet(server, "/api/auth");
+        Assertions.assertTrue(
+                unauthenticatedCheck.startsWith("HTTP/1.1 401"),
+                "无 Cookie 查询登录态必须 401: " + unauthenticatedCheck
+        );
+
         String exchange = httpRaw(server, authPost("pass123"));
-        Assertions.assertTrue(exchange.startsWith("HTTP/1.1 200"), "正确口令应换得令牌: " + exchange);
+        Assertions.assertTrue(exchange.startsWith("HTTP/1.1 200"), "正确口令应换得 Cookie: " + exchange);
         Assertions.assertTrue(exchange.contains("\"ok\":true"), exchange);
-        Assertions.assertTrue(exchange.contains("\"token\":\""), exchange);
+        Assertions.assertFalse(exchange.contains("\"token\""), "响应体不得再返回令牌: " + exchange);
+        String setCookie = exchange.substring(exchange.toLowerCase().indexOf("set-cookie:"));
+        Assertions.assertTrue(setCookie.contains(SessionCookies.COOKIE_NAME + "="), setCookie);
+        Assertions.assertTrue(setCookie.contains("HttpOnly"), setCookie);
+        Assertions.assertTrue(setCookie.contains("SameSite=Strict"), setCookie);
+        Assertions.assertTrue(setCookie.contains("Path=/"), setCookie);
+        Assertions.assertTrue(setCookie.contains("Max-Age=604800"), setCookie);
+        String cookie = cookieFromSetCookie(exchange);
+        Assertions.assertNotNull(cookie, "必须下发 vistrel_auth Cookie: " + exchange);
+
+        String authenticatedCheck = httpRaw(server, cookieGetRequest("/api/auth", cookie));
+        Assertions.assertTrue(
+                authenticatedCheck.startsWith("HTTP/1.1 200"),
+                "有效 Cookie 查询登录态应 200: " + authenticatedCheck
+        );
+        Assertions.assertTrue(authenticatedCheck.contains("\"ok\":true"), authenticatedCheck);
 
         setPassword("   ");
         String open = httpRaw(server, authPost(""));
         Assertions.assertTrue(open.startsWith("HTTP/1.1 200"), "空口令即免认证: " + open);
-        Assertions.assertTrue(open.contains("\"token\":\""), open);
+        Assertions.assertNotNull(cookieFromSetCookie(open), "空口令登录也应下发 Cookie");
+
+        String disabledCheck = httpGet(server, "/api/auth");
+        Assertions.assertTrue(disabledCheck.startsWith("HTTP/1.1 200"), "禁用口令时无 Cookie 查询应直接放行: " + disabledCheck);
+        Assertions.assertNotNull(cookieFromSetCookie(disabledCheck), "禁用口令时查询应补发 Cookie");
     }
 
     @Test
-    void testPasswordChangeKeepsActiveSessionAndRequiresNewPassword() throws Exception {
+    void testSecureRequestIssuesSecureCookie() {
+        AuthHttpEndpoint auth = new AuthHttpEndpoint(() -> "pass123");
+        HttpRoute exchange =
+                auth
+            .routes()
+            .stream()
+            .filter(route -> route.matches("POST", "/api/auth"))
+            .findFirst()
+            .orElseThrow();
+        byte[] body = "{\"password\":\"pass123\"}".getBytes(StandardCharsets.UTF_8);
+        HttpResponse response = exchange.handle(
+                new HttpRequest("POST", "/api/auth", Map.of("origin", "https://embedded"), body, null, true)
+        );
+        Assertions.assertInstanceOf(HttpResponse.Bytes.class, response);
+        String setCookie = ((HttpResponse.Bytes) response).headers().get("set-cookie");
+        Assertions.assertNotNull(setCookie, "HTTPS 请求必须签发 Set-Cookie");
+        Assertions.assertTrue(setCookie.contains("; Secure"), "可信 HTTPS 代理请求必须追加 Secure 属性: " + setCookie);
+
+        HttpResponse plain = exchange.handle(
+                new HttpRequest("POST", "/api/auth", Map.of("origin", "http://embedded"), body, null, false)
+        );
+        String plainCookie = ((HttpResponse.Bytes) plain).headers().get("set-cookie");
+        Assertions.assertNotNull(plainCookie, "HTTP 请求也必须签发 Set-Cookie");
+        Assertions.assertFalse(plainCookie.contains("; Secure"), "明文 HTTP 请求不得带 Secure 属性: " + plainCookie);
+    }
+
+    @Test
+    void testPasswordChangeRotatesCookiesAndRequiresNewPassword() throws Exception {
         TestServer server = newTestServer(new RecordingDelegate());
         setPassword("pass123");
         AuthSession session = authenticatedSession(server);
@@ -57,19 +124,25 @@ class AuthHttpEndpointTest extends SignalingTestSupport {
             Path file = tempDir.resolve("shot.png");
             Files.write(file, new byte[] {1, 2, 3});
             String url = publishAndReadDownloadEvent(server, session.channel(), file).get("url").getAsString();
-            Assertions.assertTrue(bearerGet(server, url, session.token()).startsWith("HTTP/1.1 200 OK"), "有效令牌应能下载");
-            setPassword("changed");
-            Assertions.assertTrue(session.channel().isActive(), "改密不得切断当前活跃 WS 会话");
             Assertions.assertTrue(
-                    bearerGet(server, url, session.token()).startsWith("HTTP/1.1 200 OK"),
-                    "改密不得使既有会话令牌失效"
+                    cookieGet(server, url, session.cookie()).startsWith("HTTP/1.1 200 OK"),
+                    "有效 Cookie 应能下载"
             );
-            sendOffer(session.channel());
-            ByteBuf answer = session.channel().readOutbound();
-            Assertions.assertNotNull(answer, "改密后既有活跃会话仍可协商 offer");
-            answer.release();
-            Assertions.assertTrue(httpRaw(server, authPost("pass123")).startsWith("HTTP/1.1 401"), "旧口令不得再换取令牌");
-            Assertions.assertTrue(httpRaw(server, authPost("changed")).startsWith("HTTP/1.1 200"), "新口令应可换取令牌");
+            setPassword("changed");
+            SessionCookies.rotateKey();
+            Assertions.assertTrue(
+                    cookieGet(server, url, session.cookie()).startsWith("HTTP/1.1 401"),
+                    "改密轮换密钥后旧 Cookie 必须失效"
+            );
+            Assertions.assertTrue(httpRaw(server, authPost("pass123")).startsWith("HTTP/1.1 401"), "旧口令不得再换取 Cookie");
+            String login = httpRaw(server, authPost("changed"));
+            Assertions.assertTrue(login.startsWith("HTTP/1.1 200"), "新口令应可换取 Cookie: " + login);
+            String freshCookie = cookieFromSetCookie(login);
+            Assertions.assertNotNull(freshCookie, "新登录必须下发 Cookie");
+            Assertions.assertTrue(
+                    cookieGet(server, url, freshCookie).startsWith("HTTP/1.1 200 OK"),
+                    "新 Cookie 应能访问受保护下载接口"
+            );
         } finally {
             session.channel().finishAndReleaseAll();
         }

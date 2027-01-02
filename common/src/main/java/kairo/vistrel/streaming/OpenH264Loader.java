@@ -239,7 +239,8 @@ public final class OpenH264Loader {
             moveAtomic(temp, finalLib);
             return new InstallResult(InstallStatus.INSTALLED, "OpenH264 库已安装，重启后生效");
         } catch (IOException e) {
-            return new InstallResult(InstallStatus.IO_ERROR, "写入 OpenH264 库失败: " + e.getMessage());
+            Constants.LOG.warn("写入 OpenH264 库失败: {}", e.toString());
+            return new InstallResult(InstallStatus.IO_ERROR, "写入 OpenH264 库失败");
         } finally {
             if (temp != null) {
                 try {

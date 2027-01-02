@@ -73,20 +73,19 @@ function backendLabel(backend) {
 }
 
 /**
- * 下载文件：携带会话访问令牌拉取受保护下载路径并以指定文件名保存
+ * 下载文件：经同源会话 Cookie 拉取受保护下载路径并以指定文件名保存
  *
  * @param {string} url 同源受保护下载路径
  * @param {string} name 下载文件名
- * @param {string|null} token 会话访问令牌
  * @param {{fetchImpl?: typeof fetch, saveBlob?: (blob: Blob, filename: string) => void}} [deps]
  * @returns {Promise<boolean>} 成功为 true；HTTP 失败、网络异常或读取失败为 false
  */
-export async function downloadFile(url, name, token, deps) {
+export async function downloadFile(url, name, deps) {
     const { fetchImpl = fetch, saveBlob = downloadBlob } = deps || {};
     try {
         const response = await fetchImpl(url, {
             cache: "no-store",
-            headers: token ? { Authorization: `Bearer ${token}` } : {},
+            credentials: "same-origin",
         });
         if (!response.ok) return false;
         const blob = await response.blob();
@@ -293,7 +292,6 @@ export class UIManager {
             fileInput: root.querySelector("#openh264FileInput"),
             hint: root.querySelector("#openh264Hint"),
         };
-        this.openH264TokenProvider = null;
         /** 最近一次成功的状态响应；选择器变化时据此重渲染，不重复请求 */
         this.openH264Status = null;
         if (this.openH264.fileInput) {
@@ -350,19 +348,6 @@ export class UIManager {
         }
     }
 
-    /** 注入当前会话访问令牌读取函数（设置面板的安装操作统一携带它的 Bearer 凭据） */
-    bindAuthTokenProvider(provider) {
-        this.openH264TokenProvider = provider;
-    }
-
-    currentAuthToken() {
-        try {
-            return this.openH264TokenProvider ? this.openH264TokenProvider() : null;
-        } catch (_) {
-            return null;
-        }
-    }
-
     /** 设置状态徽标文案与色调（pending / ok / warn / error / muted） */
     setOpenH264Status(text, tone = "muted") {
         const els = this.openH264;
@@ -388,7 +373,7 @@ export class UIManager {
         if (!visible) els.downloadLink.hidden = true;
     }
 
-    /** 查询并渲染安装状态；令牌缺失时只提示，不发请求 */
+    /** 查询并渲染安装状态 */
     async refreshOpenH264() {
         const els = this.openH264;
         if (!els?.status) return;
@@ -396,15 +381,7 @@ export class UIManager {
         this.setOpenH264Hint("");
         this.setOpenH264ActionsVisible(false);
         this.setOpenH264InputEnabled(false);
-        const token = this.currentAuthToken();
-        if (!token) {
-            this.openH264Status = null;
-            this.setOpenH264Status("未认证", "muted");
-            this.setOpenH264Hint("连接并完成认证后，可在此安装软件编码库。");
-            this.updateOpenH264Visibility();
-            return;
-        }
-        const result = await fetchOpenH264Status(token);
+        const result = await fetchOpenH264Status();
         if (!result.ok) {
             this.openH264Status = null;
             const unauthorized = result.code === "unauthorized";
@@ -439,7 +416,7 @@ export class UIManager {
             els.downloadLink.href = data.downloadUrl;
             els.downloadLink.hidden = false;
         }
-        this.setOpenH264InputEnabled(summary.showActions && !!this.currentAuthToken());
+        this.setOpenH264InputEnabled(summary.showActions);
     }
 
     setOpenH264InputEnabled(enabled) {
@@ -455,15 +432,10 @@ export class UIManager {
     /** 选定文件后上传：成功刷新状态，失败就地保留原因 */
     async handleOpenH264File(file) {
         if (!file) return;
-        const token = this.currentAuthToken();
-        if (!token) {
-            await this.refreshOpenH264();
-            return;
-        }
         this.setOpenH264Status("上传中…", "pending");
         this.setOpenH264Hint(`正在上传 ${file.name}…`);
         this.setOpenH264InputEnabled(false);
-        const result = await installOpenH264(token, file);
+        const result = await installOpenH264(file);
         if (result.ok) {
             this.showToast(result.message || "OpenH264 已安装");
             await this.refreshOpenH264();
@@ -991,7 +963,7 @@ export class UIManager {
                     label: "下载",
                     onClick: async () => {
                         dismiss();
-                        const ok = await downloadFile(url, name, this.currentAuthToken());
+                        const ok = await downloadFile(url, name);
                         if (!ok) {
                             this.showToast("下载失败：认证失效或文件已被移除");
                         }
