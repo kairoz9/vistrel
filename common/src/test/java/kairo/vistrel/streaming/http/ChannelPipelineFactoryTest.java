@@ -1,5 +1,6 @@
 package kairo.vistrel.streaming.http;
 
+import com.google.common.net.InetAddresses;
 import kairo.vistrel.streaming.signaling.SignalingTestSupport;
 import kairo.vistrel.streaming.http.endpoints.DownloadHttpEndpoint;
 import kairo.vistrel.streaming.http.HttpResponse;
@@ -11,6 +12,8 @@ import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -314,18 +317,13 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
     }
 
     /**
-     * B1：Transfer-Encoding、TE+CL、重复 Content-Length 与解码失败必须在正文到达前 400，且不触达路由
+     * B1：TE+CL、非单层 chunked、重复 Content-Length 与解码失败必须在正文到达前 400，且不触达路由
      */
     @Test
-    void testHttpRejectsTransferEncodingAndDecoderFailuresBeforeBody() {
+    void testHttpRejectsInvalidTransferEncodingAndDecoderFailuresBeforeBody() {
         AtomicInteger invoked = new AtomicInteger();
         TestServer server = newPostProbeServer(invoked);
 
-        Assertions.assertTrue(
-                httpRaw(server, "POST /api/x HTTP/1.1\r\nHost: embedded\r\nTransfer-Encoding: chunked\r\n\r\n")
-                    .startsWith("HTTP/1.1 400 Bad Request"),
-                "Transfer-Encoding 必须 400"
-        );
         Assertions.assertTrue(
                 httpRaw(
                         server,
@@ -333,6 +331,19 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
                 )
                     .startsWith("HTTP/1.1 400 Bad Request"),
                 "TE+CL 请求走私必须 400"
+        );
+        Assertions.assertTrue(
+                httpRaw(server, "POST /api/x HTTP/1.1\r\nHost: embedded\r\nTransfer-Encoding: gzip\r\n\r\n")
+                    .startsWith("HTTP/1.1 400 Bad Request"),
+                "非 chunked Transfer-Encoding 必须 400"
+        );
+        Assertions.assertTrue(
+                httpRaw(
+                        server,
+                        "POST /api/x HTTP/1.1\r\nHost: embedded\r\nTransfer-Encoding: chunked\r\n" + "Transfer-Encoding: chunked\r\n\r\n"
+                )
+                    .startsWith("HTTP/1.1 400 Bad Request"),
+                "重复 Transfer-Encoding 必须 400"
         );
         Assertions.assertTrue(
                 httpRaw(
@@ -351,10 +362,58 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
     }
 
     /**
-     * B1：chunked 头部到达后拒绝，不进入 15s 正文等待，也不残留定时器
+     * B1：合法单层 chunked 请求体跨包聚合后正常派发路由
      */
     @Test
-    void testChunkedRequestRejectedWithoutBodyWait() {
+    void testChunkedRequestAcceptedAndBodyAggregated() {
+        AtomicReference<String> seen = new AtomicReference<>();
+        TestServer server = newRouteServer(List.of(HttpRoute.post("/api/echo", request -> {
+            seen.set(new String(request.body(), StandardCharsets.UTF_8));
+            return textResponse("echoed");
+        })));
+        EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
+        ch.writeInbound(Unpooled.wrappedBuffer(("POST /api/echo HTTP/1.1\r\nHost: embedded\r\n"
+                + "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+            .getBytes(StandardCharsets.ISO_8859_1)
+        ));
+        Assertions.assertNull(ch.readOutbound(), "chunked 正文未收全前不得派发路由");
+        ch.writeInbound(Unpooled.wrappedBuffer("6\r\n world\r\n0\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1)));
+        ByteBuf resp = awaitResponse(ch);
+        Assertions.assertNotNull(resp, "chunked 正文收全后必须派发并写出响应");
+        String response = resp.toString(StandardCharsets.ISO_8859_1);
+        resp.release();
+        Assertions.assertTrue(response.startsWith("HTTP/1.1 200 OK"), response);
+        Assertions.assertTrue(response.endsWith("echoed"), response);
+        Assertions.assertEquals("hello world", seen.get(), "chunked 请求体必须完整到达路由");
+        ch.finishAndReleaseAll();
+    }
+
+    /**
+     * B1：chunked 请求正文长期不收全时，15s 正文等待定时器必须断开连接且不触达路由
+     */
+    @Test
+    void testChunkedRequestTimesOutWithoutTerminatingChunk() {
+        AtomicInteger invoked = new AtomicInteger();
+        TestServer server = newPostProbeServer(invoked);
+        EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
+        ch.writeInbound(Unpooled.wrappedBuffer(("POST /api/x HTTP/1.1\r\nHost: embedded\r\n"
+                + "Transfer-Encoding: chunked\r\n\r\n5\r\nhe")
+            .getBytes(StandardCharsets.ISO_8859_1)
+        ));
+        Assertions.assertTrue(ch.isActive(), "chunked 正文未到齐时连接保持等待");
+        Assertions.assertTrue(ch.runScheduledPendingTasks() > 0, "chunked 正文未收全时必须挂载等待定时器");
+        ch.advanceTimeBy(15, TimeUnit.SECONDS);
+        ch.runScheduledPendingTasks();
+        Assertions.assertFalse(ch.isActive(), "chunked 等待正文超过上限必须断开");
+        Assertions.assertEquals(0, invoked.get(), "超时请求不得触达路由");
+        ch.finishAndReleaseAll();
+    }
+
+    /**
+     * B1：chunked 请求正文超过 8 MiB 上限时返回 413 且不触达路由
+     */
+    @Test
+    void testChunkedRequestOversizeRejected() {
         AtomicInteger invoked = new AtomicInteger();
         TestServer server = newPostProbeServer(invoked);
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
@@ -362,11 +421,23 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
                 + "Transfer-Encoding: chunked\r\n\r\n")
             .getBytes(StandardCharsets.ISO_8859_1)
         ));
-        Assertions.assertTrue(readHttpResponse(ch).startsWith("HTTP/1.1 400 Bad Request"), "chunked 请求必须被拒绝");
-        Assertions.assertEquals(-1, ch.runScheduledPendingTasks(), "拒绝后不得残留正文等待定时器");
-        ch.advanceTimeBy(20, TimeUnit.SECONDS);
-        ch.runScheduledPendingTasks();
-        Assertions.assertEquals(0, invoked.get(), "chunked 请求不得触达路由");
+        byte[] chunkHead = "100000\r\n".getBytes(StandardCharsets.ISO_8859_1);
+        byte[] chunkBody = new byte[1024 * 1024];
+        byte[] chunkEnd = "\r\n".getBytes(StandardCharsets.ISO_8859_1);
+        for (int i = 0; i < 9; i++) {
+            for (byte[] part : List.of(chunkHead, chunkBody, chunkEnd)) {
+                if (!ch.isActive()) {
+                    break;
+                }
+                ch.writeInbound(Unpooled.wrappedBuffer(part));
+            }
+        }
+        String response = readHttpResponse(ch);
+        Assertions.assertTrue(
+                response.startsWith("HTTP/1.1 413 Request Entity Too Large"),
+                "超限 chunked 正文必须 413: " + response
+        );
+        Assertions.assertEquals(0, invoked.get(), "超限 chunked 请求不得触达路由");
         ch.finishAndReleaseAll();
     }
 
@@ -566,6 +637,98 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
         Assertions.assertEquals(0x88, closeReply.readUnsignedByte(), "应答必须为 Close 操作码");
         closeReply.release();
         ch.finishAndReleaseAll();
+    }
+
+    /**
+     * 心跳：服务端周期发 Ping，Pong 保持连接，连续无 Pong 主动发 Close 并关闭连接
+     */
+    @Test
+    void testWebSocketHeartbeatPingPongAndTimeout() {
+        TestServer server = newTestServer(new RecordingDelegate());
+        EmbeddedChannel ch = openWebSocket(server);
+        Assertions.assertNull(ch.readOutbound(), "握手后首个心跳周期前不得发送控制帧");
+
+        ch.advanceTimeBy(30, TimeUnit.SECONDS);
+        ch.runScheduledPendingTasks();
+        ByteBuf ping = ch.readOutbound();
+        Assertions.assertNotNull(ping, "心跳周期到达必须发送 Ping");
+        Assertions.assertEquals(0x89, ping.readUnsignedByte() & 0xFF, "心跳帧必须为 Ping");
+        ping.release();
+
+        ch.writeInbound(Unpooled.wrappedBuffer(maskedFrame(0xA, new byte[0])));
+        ch.advanceTimeBy(30, TimeUnit.SECONDS);
+        ch.runScheduledPendingTasks();
+        ByteBuf secondPing = ch.readOutbound();
+        Assertions.assertNotNull(secondPing, "收到 Pong 后下一周期必须继续发送 Ping");
+        secondPing.release();
+        Assertions.assertTrue(ch.isActive(), "收到 Pong 的心跳连接必须保持活跃");
+
+        ch.advanceTimeBy(30, TimeUnit.SECONDS);
+        ch.runScheduledPendingTasks();
+        ch.runPendingTasks();
+        Assertions.assertFalse(ch.isActive(), "连续未收到 Pong 必须关闭连接");
+        ByteBuf close = ch.readOutbound();
+        if (close != null) {
+            Assertions.assertEquals(0x88, close.readUnsignedByte() & 0xFF, "超时关闭前必须发送 Close 帧");
+            close.release();
+        }
+        ch.finishAndReleaseAll();
+    }
+
+    /**
+     * 限流客户端地址解析：非回环对端忽略转发头，回环代理取最右非回环 IP，非法值回退对端地址
+     */
+    @Test
+    void testClientIpResolutionRespectsLoopbackProxyBoundary() {
+        Assertions.assertEquals(
+                "203.0.113.5",
+                ChannelPipelineFactory.ClientIpResolver.resolve(peer("203.0.113.5"), "198.51.100.7"),
+                "非回环对端不得采信 X-Forwarded-For"
+        );
+        Assertions.assertEquals(
+                "203.0.113.9",
+                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), "198.51.100.7, 203.0.113.9"),
+                "必须取右侧最近代理写入的客户端地址，忽略左侧伪造值"
+        );
+        Assertions.assertEquals(
+                "203.0.113.9",
+                ChannelPipelineFactory.ClientIpResolver.resolve(peer("::1"), "198.51.100.7, 203.0.113.9, ::1"),
+                "多跳本机代理应跳过回环地址继续向左取真实客户端"
+        );
+        Assertions.assertEquals(
+                "2001:db8::1",
+                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), "203.0.113.9, 2001:db8:0:0:0:0:0:1"),
+                "IPv6 客户端地址必须按标准压缩格式返回"
+        );
+        Assertions.assertEquals(
+                "127.0.0.1",
+                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), null),
+                "缺少转发头时回退为回环对端"
+        );
+        Assertions.assertEquals(
+                "127.0.0.1",
+                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), "   "),
+                "空白转发头时回退为回环对端"
+        );
+        Assertions.assertEquals(
+                "127.0.0.1",
+                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), "203.0.113.9, proxy.example"),
+                "主机名不是合法 IP 字面量，必须回退"
+        );
+        Assertions.assertEquals(
+                "127.0.0.1",
+                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), "127.0.0.1, ::1"),
+                "全部为回环地址时回退为回环对端"
+        );
+        Assertions.assertEquals(
+                "unknown",
+                ChannelPipelineFactory.ClientIpResolver.resolve(null, "203.0.113.9"),
+                "缺少对端地址时返回 unknown"
+        );
+    }
+
+    private static SocketAddress peer(String ip) {
+        return new InetSocketAddress(InetAddresses.forString(ip), 12345);
     }
 
     /**
