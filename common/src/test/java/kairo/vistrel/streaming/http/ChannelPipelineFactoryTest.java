@@ -806,9 +806,13 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
                 ),
                 "最靠服务端元素声明 http 时必须按明文处理"
         );
-        Assertions.assertFalse(
+        Assertions.assertTrue(
                 ProxyHeaderResolver.RequestSchemeResolver.isSecure(peer("127.0.0.1"), "proto=http", "https"),
-                "显式 Forwarded 必须优先于 X-Forwarded-Proto"
+                "X-Forwarded-Proto 必须优先于客户端可伪造的 Forwarded"
+        );
+        Assertions.assertFalse(
+                ProxyHeaderResolver.RequestSchemeResolver.isSecure(peer("127.0.0.1"), "proto=https", "http"),
+                "X-Forwarded-Proto 为 http 时必须按明文处理，不得采信 Forwarded proto=https"
         );
         Assertions.assertTrue(
                 ProxyHeaderResolver.RequestSchemeResolver.isSecure(
@@ -816,11 +820,11 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
                         "for=192.0.2.60;by=203.0.113.43",
                         "https"
                 ),
-                "Forwarded 未携带 proto 时退回 X-Forwarded-Proto"
+                "缺失 X-Forwarded-Proto 时退回 Forwarded proto"
         );
         Assertions.assertTrue(
-                ProxyHeaderResolver.RequestSchemeResolver.isSecure(peer("127.0.0.1"), " ", "https"),
-                "空白 Forwarded 应退回 X-Forwarded-Proto"
+                ProxyHeaderResolver.RequestSchemeResolver.isSecure(peer("127.0.0.1"), "proto=https", " "),
+                "X-Forwarded-Proto 为空白时退回 Forwarded proto"
         );
     }
 
@@ -874,9 +878,14 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
                 "右侧回环节点应跳过并继续向左取真实客户端"
         );
         Assertions.assertEquals(
-                "203.0.113.9",
+                "198.51.100.7",
                 ProxyHeaderResolver.ClientIpResolver.resolve(peer("127.0.0.1"), "for=203.0.113.9", "198.51.100.7"),
-                "Forwarded 带 for 时必须优先于 X-Forwarded-For"
+                "X-Forwarded-For 必须优先于客户端可伪造的 Forwarded for"
+        );
+        Assertions.assertEquals(
+                "203.0.113.9",
+                ProxyHeaderResolver.ClientIpResolver.resolve(peer("127.0.0.1"), "for=203.0.113.9", " "),
+                "X-Forwarded-For 为空白时退回 Forwarded for"
         );
         Assertions.assertEquals(
                 "198.51.100.7",
@@ -885,12 +894,17 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
                         "proto=https;by=203.0.113.43",
                         "198.51.100.7"
                 ),
-                "Forwarded 未携带 for 时退回 X-Forwarded-For"
+                "Forwarded 未携带 for 时使用 X-Forwarded-For"
+        );
+        Assertions.assertEquals(
+                "198.51.100.7",
+                ProxyHeaderResolver.ClientIpResolver.resolve(peer("127.0.0.1"), "for=unknown", "198.51.100.7"),
+                "X-Forwarded-For 合法时必须优先，不受非法 Forwarded 影响"
         );
         Assertions.assertEquals(
                 "127.0.0.1",
-                ProxyHeaderResolver.ClientIpResolver.resolve(peer("127.0.0.1"), "for=unknown", "198.51.100.7"),
-                "非法或混淆的 for 节点必须 fail-closed 回退对端地址"
+                ProxyHeaderResolver.ClientIpResolver.resolve(peer("127.0.0.1"), "for=203.0.113.9", "proxy.example"),
+                "非法的 X-Forwarded-For 必须 fail-closed 回退对端地址"
         );
         Assertions.assertEquals(
                 "127.0.0.1",

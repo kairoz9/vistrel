@@ -14,7 +14,7 @@ import kairo.vistrel.util.Addresses;
 /**
  * 反向代理转发头解析：仅信任回环代理写入的 RFC 7239 {@code Forwarded} 与 {@code X-Forwarded-*}
  *
- * <p>标准 {@code Forwarded} 存在对应参数时优先，否则退回 {@code X-Forwarded-*}；
+ * <p>优先采信反向代理会覆盖清洗的 {@code X-Forwarded-*}，缺失时再退回 {@code Forwarded}；
  * 非回环对端一律按直连请求处理。
  */
 final class ProxyHeaderResolver {
@@ -145,9 +145,8 @@ final class ProxyHeaderResolver {
 
     /**
      * 限流用客户端地址解析：仅当 TCP 对端是回环代理时信任 {@code Forwarded}（RFC 7239）与
-     * {@code X-Forwarded-For}。{@code Forwarded} 存在 {@code for} 参数时优先，从右向左跳过回环
-     * 节点取第一个合法非回环 IP；未声明 {@code for} 时退回 {@code X-Forwarded-For} 的同类规则。
-     * 非回环对端、空值或非法条目均回退为 TCP 对端地址
+     * {@code X-Forwarded-For}。优先使用 {@code X-Forwarded-For}，缺失时退回 {@code Forwarded} 的
+     * {@code for} 参数；均从右向左跳过回环节点取第一个合法非回环 IP。非回环对端、空值或非法条目均回退为 TCP 对端地址
      */
     static final class ClientIpResolver {
         static final String FORWARDED_FOR_HEADER = "x-forwarded-for";
@@ -163,11 +162,15 @@ final class ProxyHeaderResolver {
             if (!peer.isLoopbackAddress()) {
                 return Addresses.host(peer);
             }
+            List<String> tokens = forwardedForTokens(forwardedFor);
+            if (!tokens.isEmpty()) {
+                return selectClientAddress(tokens, peer, ClientIpResolver::parseIpLiteral);
+            }
             List<String> nodes = forwardedParameterNodes(forwarded);
             if (nodes != null) {
                 return selectClientAddress(nodes, peer, ClientIpResolver::parseNode);
             }
-            return selectClientAddress(forwardedForTokens(forwardedFor), peer, ClientIpResolver::parseIpLiteral);
+            return Addresses.host(peer);
         }
 
         private static List<String> forwardedParameterNodes(String forwarded) {
@@ -282,8 +285,8 @@ final class ProxyHeaderResolver {
 
     /**
      * 请求协议解析：仅当 TCP 对端是回环代理时信任 {@code Forwarded}（RFC 7239）与
-     * {@code X-Forwarded-Proto}。优先取最靠服务端的 {@code Forwarded} 元素中的 {@code proto} 参数；
-     * 未声明时退回 {@code X-Forwarded-Proto} 最靠服务端的非空值。非回环对端、空值与非法条目均按明文处理
+     * {@code X-Forwarded-Proto}。优先取 {@code X-Forwarded-Proto} 最靠服务端的非空值；
+     * 缺失时退回最靠服务端的 {@code Forwarded} 元素中的 {@code proto} 参数。非回环对端、空值与非法条目均按明文处理
      */
     static final class RequestSchemeResolver {
         static final String FORWARDED_PROTO_HEADER = "x-forwarded-proto";
@@ -295,9 +298,9 @@ final class ProxyHeaderResolver {
             if (!ClientIpResolver.isLoopbackPeer(remoteAddress)) {
                 return false;
             }
-            String proto = forwardedProtoParam(forwarded);
+            String proto = lastNonEmptyToken(forwardedProto);
             if (proto == null) {
-                proto = lastNonEmptyToken(forwardedProto);
+                proto = forwardedProtoParam(forwarded);
             }
             return "https".equalsIgnoreCase(proto);
         }

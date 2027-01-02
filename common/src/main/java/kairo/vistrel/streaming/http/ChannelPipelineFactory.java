@@ -121,21 +121,18 @@ public final class ChannelPipelineFactory {
     }
 
     /**
-     * 校验 Origin：浏览器一定携带 Origin，跨站连接必须拒绝；非浏览器客户端不带 Origin 时放行
+     * 校验 Origin：浏览器一定携带 Origin，跨站连接必须拒绝；非浏览器客户端不带 Origin 时放行。
+     * Origin 必须与请求到达时使用的 scheme 及 Host 完全一致，HTTPS 下拒绝 {@code http://} 来源
      */
-    private static boolean isSameOrigin(String origin, String host) {
+    private static boolean isSameOrigin(String origin, String host, boolean secure) {
         if (origin == null || origin.isEmpty()) {
             return true;
         }
         if (host == null || host.isEmpty() || "null".equals(origin)) {
             return false;
         }
-        String authority = origin;
-        int schemeEnd = authority.indexOf("://");
-        if (schemeEnd >= 0) {
-            authority = authority.substring(schemeEnd + 3);
-        }
-        return authority.equalsIgnoreCase(host);
+        String expected = (secure ? "https" : "http") + "://" + host;
+        return origin.equalsIgnoreCase(expected);
     }
 
     private static final class ConnectionLimiter {
@@ -340,7 +337,7 @@ public final class ChannelPipelineFactory {
             }
             String origin = req.headers().get(HttpHeaderNames.ORIGIN);
             String host = req.headers().get(HttpHeaderNames.HOST);
-            if (!isSameOrigin(origin, host)) {
+            if (!isSameOrigin(origin, host, ProxyHeaderResolver.isSecure(req, ctx.channel()))) {
                 Constants.LOG.warn("拒绝跨站 WebSocket 连接: Origin={} Host={}", origin, host);
                 reject(req, ctx, HttpResponseStatus.FORBIDDEN);
                 return;
@@ -428,7 +425,8 @@ public final class ChannelPipelineFactory {
             }
             String origin = req.headers().get(HttpHeaderNames.ORIGIN);
             String host = req.headers().get(HttpHeaderNames.HOST);
-            if (!"GET".equals(method) && !isSameOrigin(origin, host)) {
+            boolean secure = ProxyHeaderResolver.isSecure(req, ctx.channel());
+            if (!"GET".equals(method) && !isSameOrigin(origin, host, secure)) {
                 HttpResponse.sendError(ctx, HttpResponseStatus.FORBIDDEN);
                 return;
             }
@@ -449,7 +447,7 @@ public final class ChannelPipelineFactory {
                             headers,
                             body,
                             ProxyHeaderResolver.clientIp(req, ctx.channel()),
-                            ProxyHeaderResolver.isSecure(req, ctx.channel())
+                            secure
                     )
             );
         }

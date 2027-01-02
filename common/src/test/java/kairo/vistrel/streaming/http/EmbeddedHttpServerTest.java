@@ -87,6 +87,53 @@ class EmbeddedHttpServerTest extends SignalingTestSupport {
         }
     }
 
+    @Test
+    void testSameOriginMustMatchSchemeBehindTrustedProxy() throws Exception {
+        TestServer server = newRouteServer(List.of(HttpRoute.post("/api/probe", request -> new HttpResponse.Bytes(
+                HttpResponseStatus.OK,
+                "text/plain",
+                new byte[] {'o', 'k'}
+        ))));
+        try {
+            server.start("127.0.0.1", 0);
+            Assertions.assertTrue(
+                    rawOriginPost(server.boundPort(), "http://embedded", "X-Forwarded-Proto: https\r\n").startsWith(
+                            "HTTP/1.1 403"
+                    ),
+                    "HTTPS 到达的请求不得接受 http:// Origin"
+            );
+            Assertions.assertTrue(
+                    rawOriginPost(server.boundPort(), "https://embedded", "X-Forwarded-Proto: https\r\n").startsWith(
+                            "HTTP/1.1 200"
+                    ),
+                    "HTTPS 到达的请求必须接受 https:// 同源 Origin"
+            );
+            Assertions.assertTrue(
+                    rawOriginPost(server.boundPort(), "http://embedded", "").startsWith("HTTP/1.1 200"),
+                    "明文直连请求必须接受 http:// 同源 Origin"
+            );
+        } finally {
+            server.stop();
+        }
+    }
+
+    private static String rawOriginPost(int port, String origin, String extraHeaders) throws Exception {
+        try (Socket socket = new Socket("127.0.0.1", port)) {
+            socket.setSoTimeout(3000);
+            socket
+                .getOutputStream()
+                .write(("POST /api/probe HTTP/1.1\r\nHost: embedded\r\nOrigin: "
+                        + origin
+                        + "\r\n"
+                        + extraHeaders
+                        + "Content-Length: 0\r\nConnection: close\r\n\r\n")
+                    .getBytes(StandardCharsets.ISO_8859_1)
+                );
+            socket.getOutputStream().flush();
+            return new String(socket.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+        }
+    }
+
     private static String rawSchemeRequest(int port, String extraHeaders) throws Exception {
         try (Socket socket = new Socket("127.0.0.1", port)) {
             socket.setSoTimeout(3000);
