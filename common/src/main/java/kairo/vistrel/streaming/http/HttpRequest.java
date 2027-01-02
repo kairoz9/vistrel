@@ -68,10 +68,10 @@ public record HttpRequest(String method, String path, Map<String, String> header
      * @param name 头名
      * @return 头值；不存在时为 {@code null}
      */
-    public String header(String name) {
+    public String header(CharSequence name) {
         if (name == null) {
             return null;
         }
-        return headers.get(name.toLowerCase(Locale.ROOT));
+        return headers.get(name.toString().toLowerCase(Locale.ROOT));
     }
 }

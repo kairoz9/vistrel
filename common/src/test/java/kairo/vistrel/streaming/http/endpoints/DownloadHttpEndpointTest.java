@@ -2,6 +2,7 @@ package kairo.vistrel.streaming.http.endpoints;
 
 import kairo.vistrel.streaming.signaling.SignalingTestSupport;
 import com.google.gson.JsonObject;
+import kairo.vistrel.streaming.http.SessionCookies;
 import kairo.vistrel.streaming.http.endpoints.DownloadHttpEndpoint;
 import kairo.vistrel.streaming.http.HttpResponse;
 import io.netty.buffer.Unpooled;
@@ -20,11 +21,11 @@ import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * 受保护下载端点测试：Bearer 准入、文件名白名单、软链逃逸与文件流释放
+ * 受保护下载端点测试：会话 Cookie 准入、文件名白名单、软链逃逸与文件流释放
  */
 class DownloadHttpEndpointTest extends SignalingTestSupport {
     @Test
-    void testDownloadEventPushesRelativeUrlAndStreamsFileWithBearer() throws Exception {
+    void testDownloadEventPushesRelativeUrlAndStreamsFileWithCookie() throws Exception {
         TestServer server = newTestServer(new RecordingDelegate());
         setPassword("pass123");
         server.start("127.0.0.1", 0);
@@ -32,7 +33,7 @@ class DownloadHttpEndpointTest extends SignalingTestSupport {
         try {
             AuthSession session = authenticatedSession(server);
             ws = session.channel();
-            String token = session.token();
+            String cookie = session.cookie();
             Path file = tempDir.resolve("2026-12-16_12.34.56.png");
             byte[] png = new byte[] {(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 1, 2, 3, (byte) 0xff};
             Files.write(file, png);
@@ -47,7 +48,7 @@ class DownloadHttpEndpointTest extends SignalingTestSupport {
                     "URL 必须是同源相对截图路径: " + url
             );
 
-            byte[] raw = rawHttpGet(server.boundPort(), url, token);
+            byte[] raw = rawHttpGet(server.boundPort(), url, cookie);
             int end = headerEnd(raw);
             Assertions.assertTrue(end > 0, "响应必须包含完整 HTTP 头部");
             String head = new String(raw, 0, end, StandardCharsets.ISO_8859_1);
@@ -65,12 +66,12 @@ class DownloadHttpEndpointTest extends SignalingTestSupport {
             Assertions.assertArrayEquals(png, body, "响应体必须与文件字节一致");
 
             String noAuth = httpGet(server, url);
-            Assertions.assertTrue(noAuth.startsWith("HTTP/1.1 401"), "缺少 Bearer 令牌必须 401: " + noAuth);
+            Assertions.assertTrue(noAuth.startsWith("HTTP/1.1 401"), "缺少会话 Cookie 必须 401: " + noAuth);
             String wrongAuth =
                     httpRaw(server, "GET "
                     + url
-                    + " HTTP/1.1\r\nHost: embedded\r\nAuthorization: Bearer wrong\r\n\r\n");
-            Assertions.assertTrue(wrongAuth.startsWith("HTTP/1.1 401"), "错误 Bearer 令牌必须 401: " + wrongAuth);
+                    + " HTTP/1.1\r\nHost: embedded\r\nCookie: vistrel_auth=wrong\r\n\r\n");
+            Assertions.assertTrue(wrongAuth.startsWith("HTTP/1.1 401"), "错误会话 Cookie 必须 401: " + wrongAuth);
         } finally {
             if (ws != null) {
                 ws.finishAndReleaseAll();
@@ -80,7 +81,7 @@ class DownloadHttpEndpointTest extends SignalingTestSupport {
     }
 
     @Test
-    void testDownloadRevokedOnCloseAndPreemption() throws Exception {
+    void testDownloadCookieSurvivesPreemptionAndCloseUntilKeyRotation() throws Exception {
         TestServer server = newTestServer(new RecordingDelegate());
         setPassword("pass123");
         AuthSession first = authenticatedSession(server);
@@ -90,15 +91,21 @@ class DownloadHttpEndpointTest extends SignalingTestSupport {
 
         AuthSession second = authenticatedSession(server);
         try {
-            String afterPreempt = bearerGet(server, url, first.token());
-            Assertions.assertTrue(afterPreempt.startsWith("HTTP/1.1 401"), "被新 offer 抢占后旧令牌必须 401: " + afterPreempt);
-            Assertions.assertTrue(bearerGet(server, url, second.token()).startsWith("HTTP/1.1 200 OK"), "新会话令牌应能下载");
+            String afterPreempt = cookieGet(server, url, first.cookie());
+            Assertions.assertTrue(afterPreempt.startsWith("HTTP/1.1 200 OK"), "抢占不得吊销浏览器 Cookie: " + afterPreempt);
+            Assertions.assertTrue(
+                    cookieGet(server, url, second.cookie()).startsWith("HTTP/1.1 200 OK"),
+                    "新会话 Cookie 应能下载"
+            );
         } finally {
             first.channel().finishAndReleaseAll();
             second.channel().finishAndReleaseAll();
         }
-        String afterClose = bearerGet(server, url, second.token());
-        Assertions.assertTrue(afterClose.startsWith("HTTP/1.1 401"), "会话关闭后令牌必须 401: " + afterClose);
+        String afterClose = cookieGet(server, url, second.cookie());
+        Assertions.assertTrue(afterClose.startsWith("HTTP/1.1 200 OK"), "连接关闭不得吊销 Cookie: " + afterClose);
+        SessionCookies.rotateKey();
+        String afterRotate = cookieGet(server, url, second.cookie());
+        Assertions.assertTrue(afterRotate.startsWith("HTTP/1.1 401"), "签名密钥轮换后旧 Cookie 必须 401: " + afterRotate);
     }
 
     @Test
@@ -107,29 +114,29 @@ class DownloadHttpEndpointTest extends SignalingTestSupport {
         setPassword("pass123");
         AuthSession session = authenticatedSession(server);
         try {
-            String token = session.token();
+            String cookie = session.cookie();
             String prefix = DownloadHttpEndpoint.PATH_PREFIX;
-            Assertions.assertTrue(httpGet(server, prefix + "shot.png").startsWith("HTTP/1.1 401"), "缺少 Bearer 令牌必须 401");
+            Assertions.assertTrue(httpGet(server, prefix + "shot.png").startsWith("HTTP/1.1 401"), "缺少会话 Cookie 必须 401");
             Assertions.assertTrue(
-                    bearerGet(server, prefix + "missing.png", token).startsWith("HTTP/1.1 404"),
+                    cookieGet(server, prefix + "missing.png", cookie).startsWith("HTTP/1.1 404"),
                     "不存在的文件必须 404"
             );
             Assertions.assertTrue(
-                    bearerGet(server, prefix + "%ZZ.png", token).startsWith("HTTP/1.1 404"),
+                    cookieGet(server, prefix + "%ZZ.png", cookie).startsWith("HTTP/1.1 404"),
                     "非法百分号编码必须 404"
             );
             Assertions.assertTrue(
-                    bearerGet(server, prefix + "%2e%2e%2fsecret.png", token).startsWith("HTTP/1.1 404"),
+                    cookieGet(server, prefix + "%2e%2e%2fsecret.png", cookie).startsWith("HTTP/1.1 404"),
                     "路径穿越必须 404"
             );
             Files.write(tempDir.resolve("archive.zip"), new byte[] {1, 2, 3});
-            String zip = bearerGet(server, prefix + "archive.zip", token);
+            String zip = cookieGet(server, prefix + "archive.zip", cookie);
             Assertions.assertTrue(zip.startsWith("HTTP/1.1 200 OK"), "通用端点应支持其他文件类型: " + zip);
             Assertions.assertTrue(
                     hasHeader(zip, "Content-Type: application/octet-stream"),
                     "未知扩展名应回落 octet-stream: " + zip
             );
-            String injected = bearerGet(server, prefix + "bad%22%0d%0aX-Injected%3a%201.png", token);
+            String injected = cookieGet(server, prefix + "bad%22%0d%0aX-Injected%3a%201.png", cookie);
             Assertions.assertTrue(injected.startsWith("HTTP/1.1 404"), "含控制字符的文件名必须 404: " + injected);
             Assertions.assertFalse(injected.contains("X-Injected"), "响应头不得被文件名注入: " + injected);
         } finally {
@@ -144,13 +151,13 @@ class DownloadHttpEndpointTest extends SignalingTestSupport {
         AuthSession session = authenticatedSession(server);
         Path outsideDir = Files.createTempDirectory("vistrel-outside");
         try {
-            String token = session.token();
+            String cookie = session.cookie();
             Path outside = outsideDir.resolve("secret.txt");
             Files.writeString(outside, "secret");
             Path escapingLink = tempDir.resolve("escaping.txt");
             Files.createSymbolicLink(escapingLink, outside);
             Assertions.assertTrue(
-                    bearerGet(server, DownloadHttpEndpoint.PATH_PREFIX + "escaping.txt", token).startsWith(
+                    cookieGet(server, DownloadHttpEndpoint.PATH_PREFIX + "escaping.txt", cookie).startsWith(
                             "HTTP/1.1 404"
                     ),
                     "指向受控目录外的符号链接必须 404"
@@ -161,13 +168,13 @@ class DownloadHttpEndpointTest extends SignalingTestSupport {
             Path internalLink = tempDir.resolve("internal.txt");
             Files.createSymbolicLink(internalLink, target);
             Assertions.assertTrue(
-                    bearerGet(server, DownloadHttpEndpoint.PATH_PREFIX + "internal.txt", token).startsWith(
+                    cookieGet(server, DownloadHttpEndpoint.PATH_PREFIX + "internal.txt", cookie).startsWith(
                             "HTTP/1.1 404"
                     ),
                     "目录内指向其它文件的符号链接必须 404"
             );
             Assertions.assertTrue(
-                    bearerGet(server, DownloadHttpEndpoint.PATH_PREFIX + "real.txt", token).startsWith(
+                    cookieGet(server, DownloadHttpEndpoint.PATH_PREFIX + "real.txt", cookie).startsWith(
                             "HTTP/1.1 200 OK"
                     ),
                     "普通文件仍可下载"

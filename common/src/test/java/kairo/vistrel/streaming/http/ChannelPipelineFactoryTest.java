@@ -2,6 +2,7 @@ package kairo.vistrel.streaming.http;
 
 import com.google.common.net.InetAddresses;
 import kairo.vistrel.streaming.signaling.SignalingTestSupport;
+import kairo.vistrel.streaming.http.SessionCookies;
 import kairo.vistrel.streaming.http.endpoints.DownloadHttpEndpoint;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
@@ -59,13 +60,13 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
     }
 
     @Test
-    void testInvalidTokenRejectedOnWebSocketUpgrade() {
+    void testInvalidCookieRejectedOnWebSocketUpgrade() {
         List<String> received = new CopyOnWriteArrayList<>();
         TestServer server = newTestServer(new RecordingDelegate(), received::add);
         setPassword("pass123");
 
-        String response = httpRaw(server, wsHandshake("embedded", null, "wrong-token"));
-        Assertions.assertTrue(response.startsWith("HTTP/1.1 401"), "无效令牌的升级必须 401: " + response);
+        String response = httpRaw(server, wsHandshake("embedded", null, "wrong-cookie"));
+        Assertions.assertTrue(response.startsWith("HTTP/1.1 401"), "无效 Cookie 的升级必须 401: " + response);
         Assertions.assertTrue(received.isEmpty(), "未认证会话的输入文本必须丢弃");
     }
 
@@ -530,7 +531,7 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
     }
 
     /**
-     * 畸形升级请求（缺 vistrel 子协议、不支持的版本、非法方法、缺密钥）不得抢占活跃会话或吊销令牌
+     * 畸形升级请求（缺 Cookie、不支持的版本、非法方法、缺密钥）不得抢占活跃会话或影响 Cookie
      */
     @Test
     void testMalformedWebSocketUpgradeDoesNotPreemptActiveSession() throws Exception {
@@ -540,10 +541,10 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
         Path file = tempDir.resolve("active.png");
         Files.write(file, new byte[] {1, 2, 3});
         try {
-            String token = active.token();
-            String valid = wsHandshake("embedded", null, token);
+            String cookie = active.cookie();
+            String valid = wsHandshake("embedded", null, cookie);
             List<String> malformed = List.of(
-                    valid.replace("vistrel, ", ""),
+                    valid.replace("Cookie: vistrel_auth=", "Cookie: other="),
                     valid.replace("Sec-WebSocket-Version: 13", "Sec-WebSocket-Version: 9"),
                     valid.replace("GET /ws", "POST /ws"),
                     valid.replace("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", "")
@@ -554,10 +555,10 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
                 Assertions.assertTrue(active.channel().isActive(), "畸形升级不得抢占活跃会话");
                 Assertions.assertNull(active.channel().readOutbound(), "活跃会话不得收到抢占关闭帧");
                 Assertions.assertTrue(
-                        bearerGet(server, DownloadHttpEndpoint.PATH_PREFIX + "active.png", token).startsWith(
+                        cookieGet(server, DownloadHttpEndpoint.PATH_PREFIX + "active.png", cookie).startsWith(
                                 "HTTP/1.1 200 OK"
                         ),
-                        "畸形升级不得吊销活跃令牌"
+                        "畸形升级不得影响已签发的认证 Cookie"
                 );
             }
         } finally {
@@ -571,7 +572,7 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
     @Test
     void testMalformedWebSocketHandshakeDoesNotBlockNextUpgrade() {
         TestServer server = newTestServer(new RecordingDelegate());
-        String malformed = wsHandshake("embedded", null, auth.issueToken())
+        String malformed = wsHandshake("embedded", null, SessionCookies.issueValue())
             .replace("Sec-WebSocket-Version: 13", "Sec-WebSocket-Version: 9");
         String response = httpRaw(server, malformed);
         Assertions.assertTrue(response.startsWith("HTTP/1.1 426 Upgrade Required"), "不支持的 WS 版本必须 426: " + response);
@@ -596,7 +597,11 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
         ch.finishAndReleaseAll();
 
         EmbeddedChannel rejected = new EmbeddedChannel(server.newChannelHandler());
-        rejected.writeInbound(Unpooled.wrappedBuffer(wsHandshake("embedded", "http://evil.example", auth.issueToken())
+        rejected.writeInbound(Unpooled.wrappedBuffer(wsHandshake(
+                "embedded",
+                "http://evil.example",
+                SessionCookies.issueValue()
+        )
             .getBytes(StandardCharsets.ISO_8859_1)
         ));
         String forbidden = readHttpResponse(rejected);
@@ -612,7 +617,7 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
     void testWebSocketAcceptHeaderAndControlFrames() {
         TestServer server = newTestServer(new RecordingDelegate());
         EmbeddedChannel ch = new EmbeddedChannel(server.newChannelHandler());
-        ch.writeInbound(Unpooled.wrappedBuffer(wsHandshake("embedded", null, auth.issueToken())
+        ch.writeInbound(Unpooled.wrappedBuffer(wsHandshake("embedded", null, SessionCookies.issueValue())
             .getBytes(StandardCharsets.ISO_8859_1)
         ));
         String accept = readHttpResponse(ch);

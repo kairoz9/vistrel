@@ -6,12 +6,8 @@ import { StreamingSession, ConnectStatus, SESSION_EVENTS } from "./streaming/ses
 import { RecordingController } from "./streaming/recorder.js";
 import { ReplayClipController } from "./streaming/recorder.js";
 
-const VISTREL_PASSWORD_KEY = "vistrel_password";
-
 window.addEventListener("DOMContentLoaded", () => {
     const ui = new UIManager();
-
-    let currentPassword = (sessionStorage.getItem(VISTREL_PASSWORD_KEY) || "").trim();
 
     let recordingController = null;
     let inputController = null;
@@ -30,9 +26,6 @@ window.addEventListener("DOMContentLoaded", () => {
         },
         getViewport: () => ui.videoViewport(),
     });
-    // 设置面板的 HTTP 管理请求携带 WS 认证后下发的会话令牌
-    ui.bindAuthTokenProvider(() => session.getAuthToken());
-
     // 自定义编码偏好在当前环境不可行时：临时改用自动偏好并重试一次
     const resetPreferenceRecovery = () => {
         preferenceRecoveryAttempted = false;
@@ -41,7 +34,7 @@ window.addEventListener("DOMContentLoaded", () => {
         if (!preferenceRecoveryAttempted && ui.hasCustomEncodingPreferences()) {
             preferenceRecoveryAttempted = true;
             ui.showToast(`所选编码配置当前不可用，已临时改用自动配置重试：${message}`);
-            session.start(currentPassword);
+            session.start();
             return;
         }
         ui.showRejectedModal(message);
@@ -80,13 +73,8 @@ window.addEventListener("DOMContentLoaded", () => {
     session.on(SESSION_EVENTS.AUTH, (result) => {
         if (result.ok) {
             ui.hidePasswordModal();
-            if (currentPassword) {
-                sessionStorage.setItem(VISTREL_PASSWORD_KEY, currentPassword);
-            }
             return;
         }
-        currentPassword = "";
-        sessionStorage.removeItem(VISTREL_PASSWORD_KEY);
         ui.showPasswordModal(result.message);
     });
     session.on(SESSION_EVENTS.KICKED, () => ui.modals.kicked.show());
@@ -200,17 +188,16 @@ window.addEventListener("DOMContentLoaded", () => {
     // 绑定认证提交与断开重连
     ui.bindPasswordSubmit((password) => {
         tryUnmuteAudio(ui.audio);
-        currentPassword = password;
         resetPreferenceRecovery();
-        session.start(currentPassword);
+        session.start(password);
     });
 
     ui.bindReconnect(() => {
         resetPreferenceRecovery();
         session.resetKicked();
-        session.start(currentPassword);
+        session.start();
     });
 
-    // 直接以已存口令（无则空口令）尝试换令牌；主机启用口令时认证失败会弹出密码框
-    session.start(currentPassword || "");
+    // 先以已有会话 Cookie 检查登录态；主机启用口令时认证失败会弹出密码框
+    session.start();
 });

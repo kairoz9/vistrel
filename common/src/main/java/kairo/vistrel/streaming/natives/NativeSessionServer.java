@@ -11,7 +11,7 @@ import kairo.vistrel.streaming.SessionServer;
 import kairo.vistrel.streaming.http.EmbeddedHttpServer;
 import kairo.vistrel.streaming.http.ChannelPipelineFactory;
 import kairo.vistrel.streaming.http.HttpRouteTable;
-import kairo.vistrel.streaming.http.AccessTokens;
+import kairo.vistrel.streaming.http.SessionCookies;
 import kairo.vistrel.streaming.signaling.OfferResult;
 import kairo.vistrel.streaming.signaling.SignalingDelegate;
 import kairo.vistrel.streaming.signaling.SignalingServer;
@@ -49,18 +49,24 @@ public final class NativeSessionServer implements SessionServer {
     }
 
     @Override
-    public synchronized void start(String address, int port) {
+    public synchronized boolean start(String address, int port) {
         if (running) {
-            return;
+            return true;
         }
-        NativeBridge.load();
+        try {
+            NativeBridge.load();
+        } catch (RuntimeException e) {
+            Constants.LOG.error("启动 NativeSessionServer 失败: {}", e.getMessage());
+            return false;
+        }
         try {
             SessionCollaborators.Snapshot snapshot = collaborators.current();
             SignalingServer signaling =
                     new SignalingServer(signalingDelegate(), snapshot.profile(), snapshot.textInput(), List.of());
             ChannelPipelineFactory pipeline = new ChannelPipelineFactory(routeTable);
-            EmbeddedHttpServer http =
-                    new EmbeddedHttpServer(() -> pipeline.pipeline(signaling), signaling::closeActiveSession);
+            EmbeddedHttpServer http = new EmbeddedHttpServer(() -> pipeline.pipeline(signaling), () -> signaling.closeActiveSession(
+                    SessionServer.CloseReason.SHUTDOWN
+            ));
             signalingServer = signaling;
             pipelineFactory = pipeline;
             httpServer = http;
@@ -76,10 +82,12 @@ public final class NativeSessionServer implements SessionServer {
             );
             http.start(address, port);
             running = true;
+            return true;
         } catch (Throwable t) {
             Constants.LOG.error("启动 NativeSessionServer 失败: {}", t.getMessage(), t);
             shutdownComponents();
             NativeBridge.stopEngine();
+            return false;
         }
     }
 
@@ -89,13 +97,21 @@ public final class NativeSessionServer implements SessionServer {
             return;
         }
         try {
-            AccessTokens.rotateKey();
+            SessionCookies.rotateKey();
             shutdownComponents();
             NativeBridge.stopEngine();
         } catch (Throwable t) {
             Constants.LOG.warn("停止 NativeSessionServer 时发生异常: {}", t.getMessage());
         } finally {
             running = false;
+        }
+    }
+
+    @Override
+    public void closeActiveSession(SessionServer.CloseReason reason) {
+        SignalingServer signaling = signalingServer;
+        if (signaling != null) {
+            signaling.closeActiveSession(reason);
         }
     }
 
@@ -161,11 +177,6 @@ public final class NativeSessionServer implements SessionServer {
                 NativeBridge.closeSession();
             }
         };
-    }
-
-    @Override
-    public boolean isRunning() {
-        return running;
     }
 
     /**

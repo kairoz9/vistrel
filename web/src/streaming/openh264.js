@@ -1,7 +1,7 @@
 /**
  * OpenH264 软件编码库管理客户端：状态查询与文件导入安装
  *
- * 两个请求都携带同源 WS 认证下发的会话令牌（Authorization: Bearer），
+ * 两个请求都依赖浏览器自动携带的 HttpOnly 会话 Cookie（由 /api/auth 下发），
  * 模组侧不发起任何向外的下载请求；浏览器只负责把选中的本地文件上传到游戏实例。
  */
 
@@ -71,26 +71,22 @@ async function parseJsonResponse(response, fallbackMessage) {
 }
 
 /**
- * 携带会话令牌向游戏实例发起一次 OpenH264 管理请求
+ * 向游戏实例发起一次 OpenH264 管理请求
  *
- * @param {string|null} token 会话访问令牌；缺失时不发请求
  * @param {string} path 请求路径
- * @param {RequestInit} init 请求方法与头（Authorization 由本函数补齐）
+ * @param {RequestInit} init 请求方法与头
  * @param {string} fallbackMessage 非 2xx 且服务端未给文案时的兜底说明
  * @param {string} networkMessage 网络异常时的说明
  * @param {{fetchImpl?: typeof fetch}} [deps]
  * @returns {Promise<object>} 服务端 JSON 或归一化的 { ok:false, code, message }
  */
-async function requestOpenH264(token, path, init, fallbackMessage, networkMessage, deps) {
+async function requestOpenH264(path, init, fallbackMessage, networkMessage, deps) {
     const { fetchImpl = fetch } = deps || {};
-    if (!token) {
-        return { ok: false, code: "unauthorized", message: "尚未完成连接认证" };
-    }
     try {
         const response = await fetchImpl(path, {
             ...init,
             cache: "no-store",
-            headers: { ...init.headers, Authorization: `Bearer ${token}` },
+            credentials: "same-origin",
         });
         return await parseJsonResponse(response, fallbackMessage);
     } catch (_) {
@@ -101,13 +97,11 @@ async function requestOpenH264(token, path, init, fallbackMessage, networkMessag
 /**
  * 查询游戏实例的 OpenH264 安装状态
  *
- * @param {string|null} token 会话访问令牌
  * @param {{fetchImpl?: typeof fetch}} [deps]
  * @returns {Promise<object>} 成功时携带 status / downloadUrl / licenseUrl 等字段
  */
-export function fetchOpenH264Status(token, deps) {
+export function fetchOpenH264Status(deps) {
     return requestOpenH264(
-        token,
         OPENH264_STATUS_PATH,
         { method: "GET" },
         "状态查询失败",
@@ -119,14 +113,12 @@ export function fetchOpenH264Status(token, deps) {
 /**
  * 上传选中的 OpenH264 文件到游戏实例（服务端经校验器校验通过后原子落盘）
  *
- * @param {string|null} token 会话访问令牌
  * @param {File|Blob} file 从 Cisco 官方下载的归档或解压后的库文件
  * @param {{fetchImpl?: typeof fetch}} [deps]
  * @returns {Promise<object>} 成功时 ok=true 并携带 message；失败时携带 code / message
  */
-export function installOpenH264(token, file, deps) {
+export function installOpenH264(file, deps) {
     return requestOpenH264(
-        token,
         OPENH264_INSTALL_PATH,
         {
             method: "POST",

@@ -3,6 +3,7 @@ package kairo.vistrel.streaming.http.endpoints;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -12,17 +13,18 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
-import kairo.vistrel.streaming.http.AccessTokens;
 import kairo.vistrel.streaming.http.HttpRequest;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
 import kairo.vistrel.streaming.http.HttpWire;
+import kairo.vistrel.streaming.http.SessionCookies;
 
 /**
- * 认证端点：负责口令核验与口令换令牌
+ * 认证端点：负责口令核验、会话 Cookie 签发与登录态查询
  *
- * <p>{@code POST /api/auth} 校验口令、节流并签发令牌；未启用口令时空口令直接通过。
- * 口令由外部供应者提供，改密即吊销既有令牌；令牌准入核验由 {@link HttpEndpoints.AuthMiddleware} 执行。
+ * <p>{@code POST /api/auth} 校验口令、节流并下发签名 Cookie；{@code GET /api/auth} 仅检查
+ * 既有 Cookie（禁用口令时补发 Cookie）。口令由外部供应者提供，改密后轮换 {@link SessionCookies}
+ * 签名密钥立即吊销既有 Cookie；Cookie 准入核验由 {@link HttpEndpoints.AuthMiddleware} 执行。
  */
 public final class AuthHttpEndpoint {
     private final Supplier<String> password;
@@ -36,24 +38,28 @@ public final class AuthHttpEndpoint {
     }
 
     /**
-     * 认证路由：口令换令牌
+     * 认证路由：登录态查询与口令换 Cookie
      *
-     * @return 精确 POST 路由定义
+     * @return 精确 GET / POST 路由定义
      */
     public List<HttpRoute> routes() {
-        return List.of(HttpRoute.post("/api/auth", this::exchangeToken));
+        return List.of(
+                HttpRoute.get("/api/auth", this::checkSession),
+                HttpRoute.post("/api/auth", this::exchangeCookie)
+        );
     }
 
-    /**
-     * 签发会话令牌；此前令牌立即失效
-     *
-     * @return 令牌明文
-     */
-    public String issueToken() {
-        return AccessTokens.issue(AccessTokens.newSessionId());
+    private HttpResponse checkSession(HttpRequest request) {
+        if (SessionCookies.verifyRequestCookie(request.header(HttpHeaderNames.COOKIE))) {
+            return sessionResponse(null);
+        }
+        if (isPasswordDisabled()) {
+            return sessionResponse(SessionCookies.issueSetCookie());
+        }
+        return HttpWire.error(HttpResponseStatus.UNAUTHORIZED, "unauthorized", "尚未认证，请输入访问密码");
     }
 
-    private HttpResponse exchangeToken(HttpRequest request) {
+    private HttpResponse exchangeCookie(HttpRequest request) {
         String ip = Objects.requireNonNullElse(request.clientIp(), "unknown");
         AuthThrottle.Attempt attempt = throttle.tryBegin(ip);
         if (attempt == null) {
@@ -91,11 +97,21 @@ public final class AuthHttpEndpoint {
             throttle.onFailure(ip);
             return HttpWire.error(HttpResponseStatus.UNAUTHORIZED, "unauthorized", "密码错误，请重新输入");
         }
+        throttle.onSuccess(ip);
+        return sessionResponse(SessionCookies.issueSetCookie());
+    }
+
+    private static HttpResponse sessionResponse(String setCookie) {
         JsonObject body = new JsonObject();
         body.addProperty("ok", true);
-        body.addProperty("token", issueToken());
-        throttle.onSuccess(ip);
-        return HttpWire.json(HttpResponseStatus.OK, body);
+        return setCookie == null
+                ? HttpWire.json(HttpResponseStatus.OK, body)
+                : HttpWire.json(HttpResponseStatus.OK, body, Map.of(HttpHeaderNames.SET_COOKIE.toString(), setCookie));
+    }
+
+    private boolean isPasswordDisabled() {
+        String expected = password.get();
+        return expected == null || expected.isEmpty();
     }
 
     private boolean verifyPassword(String candidate) {

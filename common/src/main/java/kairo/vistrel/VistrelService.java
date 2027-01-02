@@ -16,6 +16,7 @@ import kairo.vistrel.streaming.EncoderCaps;
 import kairo.vistrel.streaming.EncoderChannel;
 import kairo.vistrel.streaming.SessionCollaborators;
 import kairo.vistrel.streaming.SessionServer;
+import kairo.vistrel.streaming.http.SessionCookies;
 import kairo.vistrel.streaming.http.HttpRouteTable;
 import kairo.vistrel.streaming.http.endpoints.AuthHttpEndpoint;
 import kairo.vistrel.streaming.http.endpoints.DownloadHttpEndpoint;
@@ -198,10 +199,7 @@ public final class VistrelService {
             );
             SESSION_COLLABORATORS.bind(profileCoordinator, injector::enqueueText);
             profileCoordinator.start();
-            server.start(cfg.bindAddress(), cfg.port());
-            if (!server.isRunning()) {
-                // 实现内部吞掉了启动异常（端口被占 / 引擎拒启等）：在此显式失败，
-                // 避免顶着未启动的网络服务宣称运行中
+            if (!server.start(cfg.bindAddress(), cfg.port())) {
                 throw new IllegalStateException("网络服务未能启动");
             }
             // 解析只在启动线程做一次，status 展示只读缓存
@@ -234,6 +232,18 @@ public final class VistrelService {
         if (tornDown != null && !awaitTeardown(tornDown)) {
             Constants.LOG.warn("停机拆除 {}s 内未完成，端口与引擎可能尚未释放", TEARDOWN_AWAIT_SECONDS);
         }
+    }
+
+    /**
+     * 口令变更后轮换 Cookie 签名密钥并踢掉当前活跃串流
+     */
+    public static void onPasswordChanged() {
+        StreamingRuntime rt = runtime;
+        if (rt == null) {
+            return;
+        }
+        SessionCookies.rotateKey();
+        rt.server().closeActiveSession(SessionServer.CloseReason.AUTH_REVOKED);
     }
 
     /**

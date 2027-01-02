@@ -55,15 +55,7 @@ describe("describeOpenH264Status", () => {
 });
 
 describe("fetchOpenH264Status", () => {
-    it("无令牌时直接返回未认证，不发请求", async () => {
-        const fetchImpl = vi.fn();
-        const result = await fetchOpenH264Status(null, { fetchImpl });
-        expect(result.ok).toBe(false);
-        expect(result.code).toBe("unauthorized");
-        expect(fetchImpl).not.toHaveBeenCalled();
-    });
-
-    it("携带 Bearer 令牌查询并原样返回状态字段", async () => {
+    it("携带同源 Cookie 查询并原样返回状态字段", async () => {
         const fetchImpl = vi.fn(async () =>
             jsonResponse(200, {
                 ok: true,
@@ -71,11 +63,11 @@ describe("fetchOpenH264Status", () => {
                 downloadUrl: "https://ciscobinary.openh264.org/example.bz2",
             }),
         );
-        const result = await fetchOpenH264Status("tok-1", { fetchImpl });
+        const result = await fetchOpenH264Status({ fetchImpl });
         expect(fetchImpl).toHaveBeenCalledWith(OPENH264_STATUS_PATH, {
             method: "GET",
             cache: "no-store",
-            headers: { Authorization: "Bearer tok-1" },
+            credentials: "same-origin",
         });
         expect(result.ok).toBe(true);
         expect(result.status).toBe("NOT_INSTALLED");
@@ -84,34 +76,34 @@ describe("fetchOpenH264Status", () => {
 
     it("HTTP 401 时映射为错误结果", async () => {
         const fetchImpl = vi.fn(async () =>
-            jsonResponse(401, { ok: false, code: "unauthorized", message: "认证失效，请重新连接" }),
+            jsonResponse(401, { ok: false, code: "unauthorized", message: "认证失效，请重新输入密码" }),
         );
-        const result = await fetchOpenH264Status("stale", { fetchImpl });
+        const result = await fetchOpenH264Status({ fetchImpl });
         expect(result.ok).toBe(false);
         expect(result.code).toBe("unauthorized");
-        expect(result.message).toBe("认证失效，请重新连接");
+        expect(result.message).toBe("认证失效，请重新输入密码");
     });
 
     it("网络异常返回 network_error", async () => {
         const fetchImpl = vi.fn(async () => {
             throw new Error("offline");
         });
-        const result = await fetchOpenH264Status("tok", { fetchImpl });
+        const result = await fetchOpenH264Status({ fetchImpl });
         expect(result.ok).toBe(false);
         expect(result.code).toBe("network_error");
     });
 });
 
 describe("installOpenH264", () => {
-    it("POST 上传文件并带 Bearer 令牌", async () => {
+    it("POST 上传文件并依赖同源 Cookie", async () => {
         const file = new Blob(["BZh-test"]);
         const fetchImpl = vi.fn(async () => jsonResponse(200, { ok: true, message: "OpenH264 库已安装，重启后生效" }));
-        const result = await installOpenH264("tok-2", file, { fetchImpl });
+        const result = await installOpenH264(file, { fetchImpl });
         expect(fetchImpl).toHaveBeenCalledWith(OPENH264_INSTALL_PATH, {
             method: "POST",
             cache: "no-store",
+            credentials: "same-origin",
             headers: {
-                Authorization: "Bearer tok-2",
                 "Content-Type": "application/octet-stream",
             },
             body: file,
@@ -123,17 +115,9 @@ describe("installOpenH264", () => {
         const fetchImpl = vi.fn(async () =>
             jsonResponse(422, { ok: false, code: "invalid_file", message: "文件校验未通过" }),
         );
-        const result = await installOpenH264("tok", new Blob(["bad"]), { fetchImpl });
+        const result = await installOpenH264(new Blob(["bad"]), { fetchImpl });
         expect(result.ok).toBe(false);
         expect(result.code).toBe("invalid_file");
         expect(result.message).toBe("文件校验未通过");
-    });
-
-    it("无令牌时不上传", async () => {
-        const fetchImpl = vi.fn();
-        const result = await installOpenH264("", new Blob(["x"]), { fetchImpl });
-        expect(result.ok).toBe(false);
-        expect(result.code).toBe("unauthorized");
-        expect(fetchImpl).not.toHaveBeenCalled();
     });
 });

@@ -5,6 +5,9 @@
 // 被新连接抢占时服务端下发的 WebSocket 关闭码 (SignalingServer 的 4001 Preempted 帧)
 export const KICKED_CODE = 4001;
 
+// 认证已失效时服务端下发的 WebSocket 关闭码 (SignalingServer 的 4003 Authentication revoked 帧)
+export const AUTH_REVOKED_CODE = 4003;
+
 // 画质档位（bits per pixel per frame）——BPP 是 Remote Player 唯一的质量旋钮：
 // 分辨率与帧率由游戏实例决定（Content Resolution / Streaming Framerate）
 export const BPP_TIERS = [];
@@ -32,7 +35,7 @@ export const WS_OUT = {
 // 的应答 JSON，字段形状 width/height/fps/bpp/bitrate/codec/backend/backends/sdp，
 // 其中 backends 是编码能力清单 [{kind, codecs}]（硬编按服务端优先级序，软件编码收尾）；
 // answer 的 width/height 是显示几何初值，变化经 display_geometry 推送。
-// 认证在 POST /api/auth 与 WS 升级阶段完成，不在下行信令帧内
+// 认证在 /api/auth 与 WS 升级阶段完成，不在下行信令帧内
 export const WS_IN = {
     ANSWER: "answer",
     CANDIDATE: "candidate",

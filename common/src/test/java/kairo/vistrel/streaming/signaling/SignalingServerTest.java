@@ -2,6 +2,7 @@ package kairo.vistrel.streaming.signaling;
 
 import kairo.vistrel.streaming.ProfileCoordinator;
 import kairo.vistrel.streaming.SessionServer;
+import kairo.vistrel.streaming.http.SessionCookies;
 import kairo.vistrel.streaming.http.endpoints.HttpEndpoints;
 import kairo.vistrel.streaming.http.HttpResponse;
 import kairo.vistrel.streaming.http.HttpRouteTable.HttpRoute;
@@ -119,7 +120,7 @@ class SignalingServerTest extends SignalingTestSupport {
             java.io.OutputStream out = socket.getOutputStream();
             java.io.InputStream in = socket.getInputStream();
             // 1. WebSocket 升级握手
-            String handshake = wsHandshake("127.0.0.1:" + port, null, auth.issueToken());
+            String handshake = wsHandshake("127.0.0.1:" + port, null, SessionCookies.issueValue());
             out.write(handshake.getBytes(StandardCharsets.ISO_8859_1));
             out.flush();
 
@@ -390,10 +391,10 @@ class SignalingServerTest extends SignalingTestSupport {
     }
 
     /**
-     * 会话访问令牌：口令换令牌后由 WS 与 HTTP 携带；抢占与断开即时吊销
+     * 会话 Cookie：同一 Cookie 可访问受保护 HTTP 与 WS；抢占、断开不吊销，密钥轮换即全员失效
      */
     @Test
-    void testSessionTokenIssuedOnAuthAndRevokedOnPreemptAndClose() {
+    void testSessionCookieAdmitsHttpAndWsAcrossPreemptAndClose() {
         TestServer server = newRouteServer(List.of(HttpRoute
             .get("/api/token", request -> new HttpResponse.Bytes(
                     HttpResponseStatus.OK,
@@ -404,30 +405,49 @@ class SignalingServerTest extends SignalingTestSupport {
         ));
         setPassword("pass123");
 
-        String firstToken = auth.issueToken();
-        EmbeddedChannel first = openWebSocket(server, firstToken);
+        String cookie = SessionCookies.issueValue();
+        EmbeddedChannel first = openWebSocket(server, cookie);
         sendOffer(first);
         ByteBuf firstAnswer = first.readOutbound();
         firstAnswer.release();
-        Assertions.assertTrue(httpGetWithToken(server, firstToken).endsWith("valid"), "认证成功后的令牌应可调用受保护接口");
-        Assertions.assertTrue(httpGetWithToken(server, "wrong").startsWith("HTTP/1.1 401"), "错误令牌不得通过");
+        Assertions.assertTrue(httpGetWithCookie(server, cookie).endsWith("valid"), "认证后的 Cookie 应可调用受保护接口");
+        Assertions.assertTrue(httpGetWithCookie(server, "wrong").startsWith("HTTP/1.1 401"), "错误 Cookie 不得通过");
 
-        String secondToken = auth.issueToken();
-        EmbeddedChannel second = openWebSocket(server, secondToken);
+        EmbeddedChannel second = openWebSocket(server, cookie);
         sendOffer(second);
         ByteBuf secondAnswer = second.readOutbound();
         secondAnswer.release();
-        Assertions.assertNotEquals(firstToken, secondToken, "每次认证应签发新令牌");
-        Assertions.assertTrue(httpGetWithToken(server, firstToken).startsWith("HTTP/1.1 401"), "抢占后旧会话令牌必须失效");
-        Assertions.assertTrue(httpGetWithToken(server, secondToken).endsWith("valid"));
+        Assertions.assertTrue(httpGetWithCookie(server, cookie).endsWith("valid"), "抢占后既有 Cookie 仍有效");
 
         first.finishAndReleaseAll();
         first.runPendingTasks();
-        Assertions.assertTrue(httpGetWithToken(server, secondToken).endsWith("valid"), "被抢占连接收尾不得吊销新会话令牌");
+        Assertions.assertTrue(httpGetWithCookie(server, cookie).endsWith("valid"), "被抢占连接收尾不得影响 Cookie");
 
         second.close();
         second.runPendingTasks();
-        Assertions.assertTrue(httpGetWithToken(server, secondToken).startsWith("HTTP/1.1 401"), "连接断开后令牌必须失效");
+        Assertions.assertTrue(httpGetWithCookie(server, cookie).endsWith("valid"), "连接断开不得吊销 Cookie");
+
+        SessionCookies.rotateKey();
+        server.closeActiveSession(SessionServer.CloseReason.AUTH_REVOKED);
+        Assertions.assertTrue(httpGetWithCookie(server, cookie).startsWith("HTTP/1.1 401"), "吊销认证后 Cookie 必须失效");
         second.finishAndReleaseAll();
+    }
+
+    @Test
+    void testCloseActiveSessionAuthRevokedClosesWith4003() {
+        TestServer server = newTestServer(new RecordingDelegate());
+        setPassword("pass123");
+        EmbeddedChannel ch = authenticatedWebSocket(server);
+        server.closeActiveSession(SessionServer.CloseReason.AUTH_REVOKED);
+        ch.runPendingTasks();
+        ByteBuf close = ch.readOutbound();
+        Assertions.assertNotNull(close, "口令变更踢出必须下发 Close 帧");
+        Assertions.assertEquals(0x88, close.readUnsignedByte(), "应为 Close 操作码");
+        close.readUnsignedByte();
+        Assertions.assertEquals(4003, close.readUnsignedShort(), "认证失效关闭码必须是 4003");
+        close.release();
+        ch.runPendingTasks();
+        Assertions.assertFalse(ch.isActive(), "认证失效关闭后连接必须断开");
+        ch.finishAndReleaseAll();
     }
 }

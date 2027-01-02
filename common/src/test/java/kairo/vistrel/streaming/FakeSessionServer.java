@@ -70,14 +70,16 @@ public class FakeSessionServer implements SessionServer {
      * start 调用计数：重启用例用它证明自愈真的拆装过（而非冷却期空转）
      */
     public final java.util.concurrent.atomic.AtomicInteger startCount = new java.util.concurrent.atomic.AtomicInteger();
+    public final java.util.concurrent.atomic.AtomicInteger closeCount = new java.util.concurrent.atomic.AtomicInteger();
 
     @Override
-    public synchronized void start(String address, int port) {
+    public synchronized boolean start(String address, int port) {
         SessionCollaborators.Snapshot snapshot = collaborators.current();
         this.profile = snapshot.profile();
         this.textInput = snapshot.textInput();
         this.running = true;
         startCount.incrementAndGet();
+        return true;
     }
 
     @Override
@@ -86,6 +88,13 @@ public class FakeSessionServer implements SessionServer {
     }
 
     @Override
+    public void closeActiveSession(SessionServer.CloseReason reason) {
+        closeCount.incrementAndGet();
+    }
+
+    /**
+     * 测试辅助：控制面替身当前是否处于运行态
+     */
     public boolean isRunning() {
         return running;
     }
