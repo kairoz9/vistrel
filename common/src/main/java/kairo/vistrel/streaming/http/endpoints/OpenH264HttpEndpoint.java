@@ -14,8 +14,7 @@ import kairo.vistrel.streaming.OpenH264Loader;
  * OpenH264 软件编码库的管理 HTTP 端点：状态查询与文件导入安装
  *
  * <p>
- * 状态查询与安装按端点实例串行；上传文件只经 {@link OpenH264Loader} 的 SHA-256 白名单校验后原子落盘，
- * 端点不发起任何网络请求。
+ * 状态查询与安装按端点实例串行；上传文件经校验器校验通过后原子落盘，端点不发起任何网络请求。
  */
 public final class OpenH264HttpEndpoint {
     /**
@@ -31,7 +30,7 @@ public final class OpenH264HttpEndpoint {
      * 库操作后端：生产实现直连 {@link OpenH264Loader} 静态入口，测试可注入替身
      */
     interface Library {
-        OpenH264Loader.Status status();
+        OpenH264Loader.InstallStatus status();
 
         OpenH264Loader.InstallResult install(byte[] data);
     }
@@ -44,7 +43,7 @@ public final class OpenH264HttpEndpoint {
     public OpenH264HttpEndpoint() {
         this(new Library() {
             @Override
-            public OpenH264Loader.Status status() {
+            public OpenH264Loader.InstallStatus status() {
                 return OpenH264Loader.status();
             }
 
@@ -75,15 +74,11 @@ public final class OpenH264HttpEndpoint {
         return statusResponse(library.status());
     }
 
-    private static HttpResponse statusResponse(OpenH264Loader.Status status) {
+    private static HttpResponse statusResponse(OpenH264Loader.InstallStatus status) {
         JsonObject body = new JsonObject();
         body.addProperty("ok", true);
-        body.addProperty("installed", status.installed());
-        body.addProperty("loaded", status.loaded());
-        body.addProperty("enabled", status.enabled());
-        body.addProperty("platform", status.platform());
-        body.addProperty("archiveName", status.archiveName());
-        body.addProperty("downloadUrl", status.downloadUrl());
+        body.addProperty("status", status.name());
+        body.addProperty("downloadUrl", OpenH264Loader.downloadUrl());
         body.addProperty("licenseUrl", OpenH264Loader.LICENSE_URL);
         return HttpWire.json(HttpResponseStatus.OK, body);
     }
@@ -103,9 +98,9 @@ public final class OpenH264HttpEndpoint {
                 JsonObject body = new JsonObject();
                 body.addProperty("ok", true);
                 body.addProperty("message", result.message());
-                body.addProperty("restartRequired", !library.status().loaded());
                 yield HttpWire.json(HttpResponseStatus.OK, body);
             }
+            case DISABLED -> HttpWire.error(HttpResponseStatus.UNPROCESSABLE_ENTITY, "disabled", result.message());
             case INVALID_FILE -> HttpWire.error(
                     HttpResponseStatus.UNPROCESSABLE_ENTITY,
                     "invalid_file",
@@ -117,6 +112,11 @@ public final class OpenH264HttpEndpoint {
                     result.message()
             );
             case IO_ERROR -> HttpWire.error(HttpResponseStatus.INTERNAL_SERVER_ERROR, "io_error", result.message());
+            case NOT_INSTALLED -> HttpWire.error(
+                    HttpResponseStatus.INTERNAL_SERVER_ERROR,
+                    "not_installed",
+                    result.message()
+            );
         };
     }
 }

@@ -28,7 +28,7 @@ class OpenH264HttpEndpointTest {
         AccessTokens.rotateKey();
         token = new AuthHttpEndpoint(() -> "").issueToken();
         library = new FakeLibrary();
-        library.status = status(false, false);
+        library.status = OpenH264Loader.InstallStatus.NOT_INSTALLED;
         endpoint = new OpenH264HttpEndpoint(library);
     }
 
@@ -38,14 +38,14 @@ class OpenH264HttpEndpointTest {
     }
 
     private static final class FakeLibrary implements OpenH264HttpEndpoint.Library {
-        OpenH264Loader.Status status;
+        OpenH264Loader.InstallStatus status;
         OpenH264Loader.InstallResult installResult;
         byte[] installedBytes;
         int statusCalls;
         int installCalls;
 
         @Override
-        public OpenH264Loader.Status status() {
+        public OpenH264Loader.InstallStatus status() {
             statusCalls++;
             return status;
         }
@@ -56,17 +56,6 @@ class OpenH264HttpEndpointTest {
             installedBytes = data;
             return installResult;
         }
-    }
-
-    private static OpenH264Loader.Status status(boolean installed, boolean loaded) {
-        return new OpenH264Loader.Status(
-                installed,
-                loaded,
-                true,
-                "linux",
-                "libopenh264-2.6.0-linux64.8.so.bz2",
-                "https://ciscobinary.openh264.org/libopenh264-2.6.0-linux64.8.so.bz2"
-        );
     }
 
     private static HttpRoute route(OpenH264HttpEndpoint endpoint, String method, String path) {
@@ -102,7 +91,7 @@ class OpenH264HttpEndpointTest {
 
     @Test
     void testBothEndpointsRequireValidBearerToken() {
-        library.status = status(false, false);
+        library.status = OpenH264Loader.InstallStatus.NOT_INSTALLED;
         HttpRoute statusRoute = route(endpoint, "GET", OpenH264HttpEndpoint.STATUS_PATH);
         HttpRoute installRoute = route(endpoint, "POST", OpenH264HttpEndpoint.INSTALL_PATH);
 
@@ -125,8 +114,8 @@ class OpenH264HttpEndpointTest {
     }
 
     @Test
-    void testStatusReturnsLibrarySnapshot() {
-        library.status = status(true, false);
+    void testStatusReturnsInstallStatusAndDownloadEntry() {
+        library.status = OpenH264Loader.InstallStatus.INSTALLED;
 
         HttpResponse response = route(endpoint, "GET", OpenH264HttpEndpoint.STATUS_PATH)
             .handle(request("GET", OpenH264HttpEndpoint.STATUS_PATH, "bearer " + token, new byte[0]));
@@ -134,19 +123,17 @@ class OpenH264HttpEndpointTest {
         Assertions.assertEquals(HttpResponseStatus.OK, ((HttpResponse.Bytes) response).status());
         JsonObject obj = json(response);
         Assertions.assertTrue(obj.get("ok").getAsBoolean());
-        Assertions.assertTrue(obj.get("installed").getAsBoolean());
-        Assertions.assertFalse(obj.get("loaded").getAsBoolean());
-        Assertions.assertTrue(obj.get("enabled").getAsBoolean());
-        Assertions.assertEquals("linux", obj.get("platform").getAsString());
-        Assertions.assertEquals("libopenh264-2.6.0-linux64.8.so.bz2", obj.get("archiveName").getAsString());
-        Assertions.assertTrue(obj.get("downloadUrl").getAsString().startsWith("https://ciscobinary.openh264.org/"));
+        Assertions.assertEquals("INSTALLED", obj.get("status").getAsString());
+        Assertions.assertEquals(OpenH264Loader.downloadUrl(), obj.get("downloadUrl").getAsString());
         Assertions.assertEquals(OpenH264Loader.LICENSE_URL, obj.get("licenseUrl").getAsString());
     }
 
     @Test
-    void testInstallSuccessForwardsBodyAndReportsRestartRequirement() {
-        library.status = status(true, false);
-        library.installResult = new OpenH264Loader.InstallResult(OpenH264Loader.InstallStatus.INSTALLED, "OpenH264 已安装");
+    void testInstallSuccessForwardsBodyAndReturnsMessage() {
+        library.installResult = new OpenH264Loader.InstallResult(
+                OpenH264Loader.InstallStatus.INSTALLED,
+                "OpenH264 库已安装，重启后生效"
+        );
 
         HttpResponse response = route(endpoint, "POST", OpenH264HttpEndpoint.INSTALL_PATH)
             .handle(request("POST", OpenH264HttpEndpoint.INSTALL_PATH, "Bearer " + token, BODY));
@@ -155,12 +142,7 @@ class OpenH264HttpEndpointTest {
         Assertions.assertArrayEquals(BODY, library.installedBytes);
         JsonObject obj = json(response);
         Assertions.assertTrue(obj.get("ok").getAsBoolean());
-        Assertions.assertTrue(obj.get("restartRequired").getAsBoolean(), "library 尚未 loaded 时必须提示重启生效");
-
-        library.status = status(true, true);
-        HttpResponse ready = route(endpoint, "POST", OpenH264HttpEndpoint.INSTALL_PATH)
-            .handle(request("POST", OpenH264HttpEndpoint.INSTALL_PATH, "Bearer " + token, BODY));
-        Assertions.assertFalse(json(ready).get("restartRequired").getAsBoolean(), "已加载时无需再提示重启");
+        Assertions.assertEquals("OpenH264 库已安装，重启后生效", obj.get("message").getAsString());
     }
 
     @Test
@@ -193,6 +175,12 @@ class OpenH264HttpEndpointTest {
         Assertions.assertEquals(HttpResponseStatus.UNPROCESSABLE_ENTITY, ((HttpResponse.Bytes) unsupported).status());
         Assertions.assertEquals("unsupported_platform", json(unsupported).get("code").getAsString());
 
+        library.installResult = new OpenH264Loader.InstallResult(OpenH264Loader.InstallStatus.DISABLED, "软件编码已禁用");
+        HttpResponse disabled =
+                installRoute.handle(request("POST", OpenH264HttpEndpoint.INSTALL_PATH, "Bearer " + token, BODY));
+        Assertions.assertEquals(HttpResponseStatus.UNPROCESSABLE_ENTITY, ((HttpResponse.Bytes) disabled).status());
+        Assertions.assertEquals("disabled", json(disabled).get("code").getAsString());
+
         library.installResult = new OpenH264Loader.InstallResult(OpenH264Loader.InstallStatus.IO_ERROR, "写入失败");
         HttpResponse ioError =
                 installRoute.handle(request("POST", OpenH264HttpEndpoint.INSTALL_PATH, "Bearer " + token, BODY));
@@ -202,7 +190,7 @@ class OpenH264HttpEndpointTest {
 
     @Test
     void testTokenRevocationImmediatelyRejectsRequests() {
-        library.status = status(false, false);
+        library.status = OpenH264Loader.InstallStatus.NOT_INSTALLED;
         HttpRoute statusRoute = route(endpoint, "GET", OpenH264HttpEndpoint.STATUS_PATH);
 
         Assertions.assertEquals(

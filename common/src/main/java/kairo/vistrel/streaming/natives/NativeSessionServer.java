@@ -54,7 +54,6 @@ public final class NativeSessionServer implements SessionServer {
             return;
         }
         NativeBridge.load();
-        String loadedCodecs = "";
         try {
             SessionCollaborators.Snapshot snapshot = collaborators.current();
             SignalingServer signaling =
@@ -70,7 +69,7 @@ public final class NativeSessionServer implements SessionServer {
             // 软编库由 Native 在 natives 目录内按 codec 注册表解析（文件经网页设置导入），
             // 不发起网络下载
             // 媒体面与信令共用监听地址与端口号：固定端口，防火墙一条 TCP+UDP 规则就能放行
-            loadedCodecs = NativeBridge.startEngine(
+            NativeBridge.startEngine(
                     OpenH264Loader.libDir(),
                     mediaBindAddress(address, port),
                     VistrelConfig.current().softwareEncoder()
@@ -81,10 +80,6 @@ public final class NativeSessionServer implements SessionServer {
             Constants.LOG.error("启动 NativeSessionServer 失败: {}", t.getMessage(), t);
             shutdownComponents();
             NativeBridge.stopEngine();
-        } finally {
-            // 以 Native 回执为准：解压/二次校验失败时状态接口必须如实报告未加载；
-            // 启动失败的引擎已被拆除，不能沿用回执
-            OpenH264Loader.confirmLoaded(running ? loadedCodecs : "");
         }
     }
 

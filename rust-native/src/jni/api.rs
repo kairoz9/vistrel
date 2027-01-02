@@ -40,9 +40,8 @@ const _: jni::NativeMethod = native_method! {
 /// 启动媒体引擎
 ///
 /// 软编外部库由 Native 按 [`encode::software`] 的注册表在 `software_lib_dir` 内自行解析
-/// （库文件优先，其次官方归档），Java 只负责安装与展示。返回本次成功注入的软编 codec
-/// 令牌 JSON 数组（如 `["H264"]`）：配置禁用或目录里没有可用库时为空数组，Java 侧据此
-/// 刷新「已加载」状态，避免在库实际不可用时仍报告就绪并收起导入入口。
+/// （只加载校验通过的库文件），Java 只负责安装与展示。返回本次成功注入的软编 codec
+/// 令牌 JSON 数组（如 `["H264"]`）：配置禁用或目录里没有可用库时为空数组。
 fn start_engine<'caller>(
     env: &mut Env<'caller>,
     class: JClass<'caller>,
@@ -122,7 +121,7 @@ fn start_engine<'caller>(
 
     state.streaming_engine.store(Some(Arc::clone(&engine)));
 
-    // 启动回执：只报告本次真正可用的软编 codec，Java 侧据此决定是否显示「已就绪」
+    // 启动回执：只报告本次真正可用的软编 codec，供调用方诊断
     let receipt = serde_json::to_string(
         &loaded
             .iter()
@@ -153,6 +152,36 @@ fn stop_engine<'caller>(
         state.runtime.block_on(engine.stop());
     }
     Ok(())
+}
+
+const _: jni::NativeMethod = native_method! {
+    java_type = "kairo.vistrel.streaming.natives.NativeBridge",
+    export = "Java_kairo_vistrel_streaming_natives_NativeBridge_validateOpenH264",
+    error_policy = LogErrorAndDefault,
+    static fn validate_open_h264(path: JString) -> JString,
+};
+
+/// 校验候选 OpenH264 库文件是否被 `openh264-sys2` 内置哈希白名单接受
+///
+/// Java 安装流程在原子落盘前调用，状态查询也经此判断磁盘文件是否可用。
+/// 校验通过返回统一信封 `ok`，否则返回 `fatal` 及具体原因。
+fn validate_open_h264<'caller>(
+    env: &mut Env<'caller>,
+    _class: JClass<'caller>,
+    path: JString<'caller>,
+) -> jni::errors::Result<JString<'caller>> {
+    let path = path.try_to_string(env).unwrap_or_default();
+    env.new_string(validate_open_h264_reply(&path).encode())
+}
+
+fn validate_open_h264_reply(path: &str) -> Reply {
+    if path.trim().is_empty() {
+        return Reply::fatal("OpenH264 库文件路径为空");
+    }
+    match encode::software::validate_library_file(std::path::Path::new(path)) {
+        Ok(()) => Reply::ok(serde_json::Value::Null),
+        Err(e) => Reply::fatal(e),
+    }
 }
 
 const _: jni::NativeMethod = native_method! {
@@ -878,6 +907,18 @@ mod tests {
         let reply = negotiate(None, true, (1920, 1080, 60), None, None).await;
         assert!(reply.message().contains("未启动"));
         assert!(reply.retryable(), "引擎启动后同一 offer 可重试");
+    }
+
+    /// 软编库校验入口：空路径与不存在的文件返回 fatal 信封，不触发加载
+    #[test]
+    fn test_validate_open_h264_rejects_missing_file() {
+        let empty = validate_open_h264_reply("  ");
+        assert!(!empty.retryable(), "空路径不可重试");
+        assert!(empty.data().is_none());
+
+        let missing = validate_open_h264_reply("/nonexistent/vistrel/openh264.dll");
+        assert!(!missing.retryable(), "文件缺失不可重试");
+        assert!(missing.message().contains("不存在"));
     }
 
     #[tokio::test]

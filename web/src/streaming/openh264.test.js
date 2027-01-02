@@ -16,39 +16,17 @@ function jsonResponse(status, body) {
 }
 
 describe("describeOpenH264Status", () => {
-    it("已加载就绪且启用时给出可用提示并收起操作", () => {
-        const result = describeOpenH264Status({
-            platform: "linux",
-            installed: true,
-            loaded: true,
-            enabled: true,
-        });
-        expect(result.statusText).toBe("已就绪");
-        expect(result.hint).toContain("可用");
+    it("已安装时收起操作且不常驻重启提示", () => {
+        const result = describeOpenH264Status({ status: "INSTALLED" });
+        expect(result.statusText).toBe("已安装");
+        expect(result.hint).toBe("");
         expect(result.tone).toBe("ok");
         expect(result.supported).toBe(true);
         expect(result.showActions).toBe(false);
     });
 
-    it("已安装未加载时提示重启生效并收起操作", () => {
-        const result = describeOpenH264Status({
-            platform: "windows",
-            installed: true,
-            loaded: false,
-            enabled: true,
-        });
-        expect(result.statusText).toBe("已安装，重启后生效");
-        expect(result.hint).toContain("重启");
-        expect(result.tone).toBe("warn");
-        expect(result.showActions).toBe(false);
-    });
-
     it("未安装时状态为未安装、不附带提示并展示操作", () => {
-        const result = describeOpenH264Status({
-            platform: "linux",
-            installed: false,
-            loaded: false,
-        });
+        const result = describeOpenH264Status({ status: "NOT_INSTALLED" });
         expect(result.statusText).toBe("未安装");
         expect(result.hint).toBe("");
         expect(result.tone).toBe("muted");
@@ -56,13 +34,15 @@ describe("describeOpenH264Status", () => {
         expect(result.showActions).toBe(true);
     });
 
+    it("禁用时不可选软编且不展示操作", () => {
+        const result = describeOpenH264Status({ status: "DISABLED" });
+        expect(result.statusText).toBe("已禁用");
+        expect(result.supported).toBe(false);
+        expect(result.showActions).toBe(false);
+    });
+
     it("不支持平台给出明确结论且不展示操作", () => {
-        const result = describeOpenH264Status({
-            platform: "unsupported",
-            installed: false,
-            loaded: false,
-            enabled: true,
-        });
+        const result = describeOpenH264Status({ status: "UNSUPPORTED_PLATFORM" });
         expect(result.statusText).toBe("当前平台不支持");
         expect(result.hint).toContain("Windows x64");
         expect(result.supported).toBe(false);
@@ -87,12 +67,8 @@ describe("fetchOpenH264Status", () => {
         const fetchImpl = vi.fn(async () =>
             jsonResponse(200, {
                 ok: true,
-                installed: true,
-                loaded: false,
-                enabled: true,
-                platform: "linux",
-                archiveName: "libopenh264-2.6.0-linux64.8.so.bz2",
-                downloadUrl: "https://ciscobinary.openh264.org/libopenh264-2.6.0-linux64.8.so.bz2",
+                status: "NOT_INSTALLED",
+                downloadUrl: "https://ciscobinary.openh264.org/example.bz2",
             }),
         );
         const result = await fetchOpenH264Status("tok-1", { fetchImpl });
@@ -102,7 +78,7 @@ describe("fetchOpenH264Status", () => {
             headers: { Authorization: "Bearer tok-1" },
         });
         expect(result.ok).toBe(true);
-        expect(result.platform).toBe("linux");
+        expect(result.status).toBe("NOT_INSTALLED");
         expect(result.downloadUrl).toContain("ciscobinary.openh264.org");
     });
 
@@ -129,7 +105,7 @@ describe("fetchOpenH264Status", () => {
 describe("installOpenH264", () => {
     it("POST 上传文件并带 Bearer 令牌", async () => {
         const file = new Blob(["BZh-test"]);
-        const fetchImpl = vi.fn(async () => jsonResponse(200, { ok: true, restartRequired: true, message: "已安装" }));
+        const fetchImpl = vi.fn(async () => jsonResponse(200, { ok: true, message: "OpenH264 库已安装，重启后生效" }));
         const result = await installOpenH264("tok-2", file, { fetchImpl });
         expect(fetchImpl).toHaveBeenCalledWith(OPENH264_INSTALL_PATH, {
             method: "POST",
@@ -140,7 +116,7 @@ describe("installOpenH264", () => {
             },
             body: file,
         });
-        expect(result).toEqual({ ok: true, restartRequired: true, message: "已安装" });
+        expect(result).toEqual({ ok: true, message: "OpenH264 库已安装，重启后生效" });
     });
 
     it("校验失败时保留服务端错误码与文案", async () => {

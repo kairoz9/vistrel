@@ -8,54 +8,51 @@
 export const OPENH264_STATUS_PATH = "/api/openh264/status";
 export const OPENH264_INSTALL_PATH = "/api/openh264/install";
 
-const SUPPORTED_PLATFORMS = new Set(["windows", "linux"]);
-
 /**
  * 把状态查询结果映射为设置面板的状态徽标文案、提示、色调与操作可见性
  *
- * 平台判定只在这里发生：`supported` 供调用方决定是否把软编后端并入选择器，
- * `showActions` 表示下载与导入入口是否展示（支持平台且尚未安装或就绪）。
+ * 服务端以单个 `status` 枚举描述软件编码库状态：只有 `NOT_INSTALLED` 展示下载与导入入口，
+ * `INSTALLED` 收起操作；`DISABLED` / `UNSUPPORTED_PLATFORM` 表示软编不可用（`supported=false`
+ * 供调用方决定是否把软件编码并入后端选择器）。重启生效提示只在安装响应中给出一次，不常驻面板。
  *
  * @param {object} status GET /api/openh264/status 的响应体
  * @returns {{statusText: string, hint: string, tone: string, supported: boolean, showActions: boolean}}
  */
 export function describeOpenH264Status(status) {
-    const supported = !!status && SUPPORTED_PLATFORMS.has(status.platform);
-    if (!supported) {
-        return {
-            statusText: "当前平台不支持",
-            hint: "软件编码仅支持 Windows x64 与 Linux x86_64。",
-            tone: "muted",
-            supported: false,
-            showActions: false,
-        };
+    switch (status?.status) {
+        case "INSTALLED":
+            return {
+                statusText: "已安装",
+                hint: "",
+                tone: "ok",
+                supported: true,
+                showActions: false,
+            };
+        case "NOT_INSTALLED":
+            return {
+                statusText: "未安装",
+                hint: "",
+                tone: "muted",
+                supported: true,
+                showActions: true,
+            };
+        case "DISABLED":
+            return {
+                statusText: "已禁用",
+                hint: "配置项 softwareEncoder 已关闭。",
+                tone: "muted",
+                supported: false,
+                showActions: false,
+            };
+        default:
+            return {
+                statusText: "当前平台不支持",
+                hint: "软件编码仅支持 Windows x64 与 Linux x86_64。",
+                tone: "muted",
+                supported: false,
+                showActions: false,
+            };
     }
-    const showActions = !status.installed && !status.loaded;
-    if (status.loaded) {
-        return {
-            statusText: "已就绪",
-            hint: "软件编码可用。",
-            tone: "ok",
-            supported: true,
-            showActions: false,
-        };
-    }
-    if (status.installed) {
-        return {
-            statusText: "已安装，重启后生效",
-            hint: "重启 Minecraft，或执行 /vistrel stop 后再 /vistrel start。",
-            tone: "warn",
-            supported: true,
-            showActions: false,
-        };
-    }
-    return {
-        statusText: "未安装",
-        hint: "",
-        tone: "muted",
-        supported: true,
-        showActions,
-    };
 }
 
 /**
@@ -106,7 +103,7 @@ async function requestOpenH264(token, path, init, fallbackMessage, networkMessag
  *
  * @param {string|null} token 会话访问令牌
  * @param {{fetchImpl?: typeof fetch}} [deps]
- * @returns {Promise<object>} 成功时携带 installed / loaded / enabled / platform / archiveName / downloadUrl 等字段
+ * @returns {Promise<object>} 成功时携带 status / downloadUrl / licenseUrl 等字段
  */
 export function fetchOpenH264Status(token, deps) {
     return requestOpenH264(
@@ -120,12 +117,12 @@ export function fetchOpenH264Status(token, deps) {
 }
 
 /**
- * 上传选中的 OpenH264 文件到游戏实例（服务端按 SHA-256 白名单校验后落盘）
+ * 上传选中的 OpenH264 文件到游戏实例（服务端经校验器校验通过后原子落盘）
  *
  * @param {string|null} token 会话访问令牌
  * @param {File|Blob} file 从 Cisco 官方下载的归档或解压后的库文件
  * @param {{fetchImpl?: typeof fetch}} [deps]
- * @returns {Promise<object>} 成功时 ok=true 并携带 restartRequired；失败时携带 code / message
+ * @returns {Promise<object>} 成功时 ok=true 并携带 message；失败时携带 code / message
  */
 export function installOpenH264(token, file, deps) {
     return requestOpenH264(
