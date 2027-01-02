@@ -181,13 +181,15 @@ public final class SignalingServer extends SimpleChannelInboundHandler<TextWebSo
      * @param reason 关闭原因
      */
     public void closeActiveSession(SessionServer.CloseReason reason) {
-        Channel cur = reason == SessionServer.CloseReason.SHUTDOWN ? activeChannel.getAndSet(null) : activeChannel.get();
-        if (cur != null && cur.isActive()) {
-            CloseWebSocketFrame frame = reason == SessionServer.CloseReason.SHUTDOWN
-                    ? new CloseWebSocketFrame(1001, "Server shutting down")
-                    : new CloseWebSocketFrame(4003, "Authentication revoked");
-            cur.writeAndFlush(frame).addListener(ChannelFutureListener.CLOSE);
+        boolean shutdown = reason == SessionServer.CloseReason.SHUTDOWN;
+        Channel cur = shutdown ? activeChannel.getAndSet(null) : activeChannel.get();
+        if (cur == null || !cur.isActive()) {
+            return;
         }
+        CloseWebSocketFrame frame = shutdown
+                ? new CloseWebSocketFrame(1001, "Server shutting down")
+                : new CloseWebSocketFrame(4003, "Authentication revoked");
+        cur.writeAndFlush(frame).addListener(ChannelFutureListener.CLOSE);
     }
 
     /**

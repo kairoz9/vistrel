@@ -140,9 +140,8 @@ public abstract class SignalingTestSupport {
             worker.addListener(signaling::onSessionStateChanged);
             ChannelPipelineFactory pipelineFactory = new ChannelPipelineFactory(routeTable);
             handlerFactory = () -> pipelineFactory.pipeline(signaling);
-            http = new EmbeddedHttpServer(handlerFactory, () -> signaling.closeActiveSession(
-                    SessionServer.CloseReason.SHUTDOWN
-            ));
+            Runnable closeOnShutdown = () -> signaling.closeActiveSession(SessionServer.CloseReason.SHUTDOWN);
+            http = new EmbeddedHttpServer(handlerFactory, closeOnShutdown);
         }
 
         public ChannelHandler[] newChannelHandler() {

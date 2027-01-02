@@ -46,8 +46,7 @@ public final class HttpEndpoints {
             HttpRoute... featureRoutes
     ) {
         List<HttpRoute> routes = new ArrayList<>();
-        Objects.requireNonNull(auth, "auth");
-        routes.addAll(auth.routes());
+        routes.addAll(Objects.requireNonNull(auth, "auth").routes());
         routes.add(HttpRoute.fallback(HttpEndpoints::staticFile));
         routes.add(Objects.requireNonNull(download, "download").route().with(COOKIE_GUARD));
         for (HttpRoute route : new OpenH264HttpEndpoint().routes()) {

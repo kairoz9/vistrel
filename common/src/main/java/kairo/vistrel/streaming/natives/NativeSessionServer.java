@@ -64,9 +64,8 @@ public final class NativeSessionServer implements SessionServer {
             SignalingServer signaling =
                     new SignalingServer(signalingDelegate(), snapshot.profile(), snapshot.textInput(), List.of());
             ChannelPipelineFactory pipeline = new ChannelPipelineFactory(routeTable);
-            EmbeddedHttpServer http = new EmbeddedHttpServer(() -> pipeline.pipeline(signaling), () -> signaling.closeActiveSession(
-                    SessionServer.CloseReason.SHUTDOWN
-            ));
+            Runnable closeOnShutdown = () -> signaling.closeActiveSession(SessionServer.CloseReason.SHUTDOWN);
+            EmbeddedHttpServer http = new EmbeddedHttpServer(() -> pipeline.pipeline(signaling), closeOnShutdown);
             signalingServer = signaling;
             pipelineFactory = pipeline;
             httpServer = http;

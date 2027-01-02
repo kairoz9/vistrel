@@ -60,6 +60,7 @@ public sealed interface HttpResponse permits HttpResponse.Bytes, HttpResponse.Fi
      * @param status      状态码与原因短语（100–599，短语无控制字符）
      * @param contentType Content-Type（非空、无控制字符）
      * @param body        响应体字节，不得为 {@code null}
+     * @param headers     附加响应头（名与值均须合法且非空）
      * @throws IllegalArgumentException 状态码越界或头字段为空/含控制字符时抛出
      * @throws NullPointerException     status 或 body 为 {@code null} 时抛出
      */

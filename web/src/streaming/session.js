@@ -217,19 +217,15 @@ export class StreamingSession {
 
         let response;
         try {
-            if (this.pendingPassword) {
-                response = await fetch("/api/auth", {
-                    method: "POST",
-                    credentials: "same-origin",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ password: this.pendingPassword }),
-                });
-            } else {
-                response = await fetch("/api/auth", {
-                    method: "GET",
-                    credentials: "same-origin",
-                });
-            }
+            const authRequest = this.pendingPassword
+                ? {
+                      method: "POST",
+                      credentials: "same-origin",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ password: this.pendingPassword }),
+                  }
+                : { method: "GET", credentials: "same-origin" };
+            response = await fetch("/api/auth", authRequest);
         } catch {
             if (startId !== this.startId) return;
             this.setStatus(ConnectStatus.CLOSED);
