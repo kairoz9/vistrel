@@ -419,9 +419,9 @@ export class UIManager {
         this.renderOpenH264(result);
     }
 
-    /** 服务端启用软编且平台受支持时，把 software 条目并入能力清单；Answer 到达后由真实清单覆盖 */
+    /** 状态允许软编时，把 software 条目并入能力清单；Answer 到达后由真实清单覆盖 */
     ensureSoftwareBackend(status) {
-        if (!describeOpenH264Status(status).supported || !status.enabled) return;
+        if (!describeOpenH264Status(status).supported) return;
         if (this.encoderOptions?.some((b) => b.kind === "software")) return;
         this.encoderOptions = [...(this.encoderOptions ?? []), { kind: "software", codecs: ["H264"], gpu: "" }];
         this.renderEncoderOptions();
@@ -465,7 +465,7 @@ export class UIManager {
         this.setOpenH264InputEnabled(false);
         const result = await installOpenH264(token, file);
         if (result.ok) {
-            this.showToast(result.restartRequired ? "OpenH264 已安装，重启游戏后生效" : "OpenH264 已就绪");
+            this.showToast(result.message || "OpenH264 已安装");
             await this.refreshOpenH264();
             return;
         }

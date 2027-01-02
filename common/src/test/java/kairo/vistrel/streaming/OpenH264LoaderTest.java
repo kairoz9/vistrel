@@ -1,37 +1,52 @@
 package kairo.vistrel.streaming;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
-import java.util.HexFormat;
+import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+import org.apache.commons.compress.compressors.bzip2.BZip2CompressorOutputStream;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * OpenH264 本地安装器的白名单校验、原子落盘与解析优先级
+ * OpenH264 本地安装器的校验委托、归档解压、原子落盘与库解析
  */
 class OpenH264LoaderTest {
-    private static final byte[] ARCHIVE_BYTES = "BZh-fake-official-archive".getBytes(StandardCharsets.UTF_8);
     private static final byte[] LIB_BYTES = "fake-openssl-library-binary".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] ARCHIVE_BYTES = bzip2(LIB_BYTES);
     @TempDir
     Path tempDir;
 
     private static OpenH264Loader.PlatformSpec spec() {
-        return new OpenH264Loader.PlatformSpec(
-                "windows",
-                "openh264-test.dll.bz2",
-                sha(ARCHIVE_BYTES),
-                "openh264.dll",
-                sha(LIB_BYTES)
-        );
+        return new OpenH264Loader.PlatformSpec("openh264-test.dll.bz2", "openh264.dll");
     }
 
-    private static String sha(byte[] data) {
+    private static OpenH264Loader.LibraryValidator accepting(byte[] expected) {
+        return file -> {
+            try {
+                return Arrays.equals(expected, Files.readAllBytes(file)) ? "" : "库内容与预期不符";
+            } catch (IOException e) {
+                return "读取候选库失败: " + e.getMessage();
+            }
+        };
+    }
+
+    private static OpenH264Loader.LibraryValidator rejecting(String reason) {
+        return file -> reason;
+    }
+
+    private static byte[] bzip2(byte[] data) {
         try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            try (var compressor = new BZip2CompressorOutputStream(out)) {
+                compressor.write(data);
+            }
+            return out.toByteArray();
         } catch (Exception e) {
             throw new IllegalStateException(e);
         }
@@ -47,167 +62,200 @@ class OpenH264LoaderTest {
     }
 
     @Test
-    void testInstallArchiveStoresAsBz2AndResolvesToIt() throws Exception {
+    void testInstallArchiveDecompressesToLibrary() throws Exception {
         OpenH264Loader.PlatformSpec spec = spec();
-        OpenH264Loader.InstallResult result = OpenH264Loader.install(tempDir, spec, ARCHIVE_BYTES);
+        OpenH264Loader.LibraryValidator validator = accepting(LIB_BYTES);
+        OpenH264Loader.InstallResult result = OpenH264Loader.install(tempDir, spec, true, ARCHIVE_BYTES, validator);
 
         Assertions.assertTrue(result.ok());
         Assertions.assertEquals(OpenH264Loader.InstallStatus.INSTALLED, result.status());
-        Assertions.assertEquals(List.of("openh264.dll.bz2"), filesIn(tempDir), "归档应落为 <libName>.bz2 且不留临时文件");
-        Assertions.assertTrue(java.util.Arrays.equals(
-                ARCHIVE_BYTES,
-                Files.readAllBytes(tempDir.resolve("openh264.dll.bz2"))
-        ));
-        Assertions.assertEquals(
-                tempDir.resolve("openh264.dll.bz2").toAbsolutePath().toString(),
-                OpenH264Loader.resolveLibraryPath(tempDir, spec),
-                "只有归档时解析结果应交给 Rust 解压"
-        );
-    }
-
-    @Test
-    void testInstallFinalLibraryRemovesStaleArchive() throws Exception {
-        OpenH264Loader.PlatformSpec spec = spec();
-        Files.write(tempDir.resolve("openh264.dll.bz2"), ARCHIVE_BYTES);
-
-        OpenH264Loader.InstallResult result = OpenH264Loader.install(tempDir, spec, LIB_BYTES);
-
-        Assertions.assertTrue(result.ok());
-        Assertions.assertEquals(List.of("openh264.dll"), filesIn(tempDir), "装库文件后应删掉旧归档");
+        Assertions.assertEquals(List.of("openh264.dll"), filesIn(tempDir), "归档应解压为库文件且不留归档与临时文件");
+        Assertions.assertTrue(Arrays.equals(LIB_BYTES, Files.readAllBytes(tempDir.resolve("openh264.dll"))));
         Assertions.assertEquals(
                 tempDir.resolve("openh264.dll").toAbsolutePath().toString(),
-                OpenH264Loader.resolveLibraryPath(tempDir, spec)
+                OpenH264Loader.resolveLibraryPath(tempDir, spec, validator)
         );
     }
 
     @Test
-    void testFailedLibraryWriteKeepsStaleArchive() throws Exception {
+    void testFailedLibraryWriteReportsIoErrorWithoutPartialFiles() throws Exception {
         OpenH264Loader.PlatformSpec spec = spec();
-        Files.write(tempDir.resolve("openh264.dll.bz2"), ARCHIVE_BYTES);
         // 目标库路径被目录占住：原子改名必然失败，模拟磁盘/权限错误
         Files.createDirectory(tempDir.resolve("openh264.dll"));
 
-        OpenH264Loader.InstallResult result = OpenH264Loader.install(tempDir, spec, LIB_BYTES);
+        OpenH264Loader.InstallResult result =
+                OpenH264Loader.install(tempDir, spec, true, LIB_BYTES, accepting(LIB_BYTES));
 
         Assertions.assertEquals(OpenH264Loader.InstallStatus.IO_ERROR, result.status());
-        Assertions.assertTrue(Files.exists(tempDir.resolve("openh264.dll.bz2")), "写入失败不得销毁原有可用归档");
+        Assertions.assertEquals(List.of("openh264.dll"), filesIn(tempDir), "写入失败不得留下临时文件");
     }
 
     @Test
-    void testInstallArchiveRemovesStaleInvalidLibrary() throws Exception {
+    void testInstallArchiveReplacesInvalidLibrary() throws Exception {
         OpenH264Loader.PlatformSpec spec = spec();
         Files.write(tempDir.resolve("openh264.dll"), new byte[] {1, 2, 3});
 
-        OpenH264Loader.InstallResult result = OpenH264Loader.install(tempDir, spec, ARCHIVE_BYTES);
+        OpenH264Loader.InstallResult result =
+                OpenH264Loader.install(tempDir, spec, true, ARCHIVE_BYTES, accepting(LIB_BYTES));
 
         Assertions.assertTrue(result.ok());
-        Assertions.assertFalse(Files.exists(tempDir.resolve("openh264.dll")), "旧库必须先移除，避免下次启动优先加载旧文件");
-        Assertions.assertEquals(List.of("openh264.dll.bz2"), filesIn(tempDir));
+        Assertions.assertTrue(Arrays.equals(LIB_BYTES, Files.readAllBytes(tempDir.resolve("openh264.dll"))));
+        Assertions.assertEquals(List.of("openh264.dll"), filesIn(tempDir));
     }
 
     @Test
     void testInvalidAndEmptyFilesAreRejectedWithoutWrites() throws Exception {
         OpenH264Loader.PlatformSpec spec = spec();
 
-        OpenH264Loader.InstallResult invalid =
-                OpenH264Loader.install(tempDir, spec, "not-an-openh264-file".getBytes(StandardCharsets.UTF_8));
+        OpenH264Loader.InstallResult invalid = OpenH264Loader.install(
+                tempDir,
+                spec,
+                true,
+                "not-an-openh264-file".getBytes(StandardCharsets.UTF_8),
+                rejecting("白名单校验失败")
+        );
         Assertions.assertEquals(OpenH264Loader.InstallStatus.INVALID_FILE, invalid.status());
         Assertions.assertFalse(invalid.ok());
         Assertions.assertFalse(invalid.message().isEmpty());
 
-        OpenH264Loader.InstallResult empty = OpenH264Loader.install(tempDir, spec, new byte[0]);
+        OpenH264Loader.InstallResult empty =
+                OpenH264Loader.install(tempDir, spec, true, new byte[0], accepting(LIB_BYTES));
         Assertions.assertEquals(OpenH264Loader.InstallStatus.INVALID_FILE, empty.status());
 
         Assertions.assertTrue(filesIn(tempDir).isEmpty(), "校验失败不得留下任何文件");
     }
 
     @Test
+    void testCorruptOrRejectedUploadIsRejectedWithoutWrites() throws Exception {
+        OpenH264Loader.PlatformSpec spec = spec();
+        byte[] corrupt = "BZh9corrupt-bzip2-stream".getBytes(StandardCharsets.UTF_8);
+        Assertions.assertEquals(
+                OpenH264Loader.InstallStatus.INVALID_FILE,
+                OpenH264Loader.install(tempDir, spec, true, corrupt, accepting(LIB_BYTES)).status()
+        );
+
+        byte[] wrongLib = "another-library".getBytes(StandardCharsets.UTF_8);
+        Assertions.assertEquals(
+                OpenH264Loader.InstallStatus.INVALID_FILE,
+                OpenH264Loader.install(tempDir, spec, true, bzip2(wrongLib), accepting(LIB_BYTES)).status()
+        );
+        Assertions.assertTrue(filesIn(tempDir).isEmpty(), "解压或校验失败不得留下半成品库文件");
+    }
+
+    @Test
+    void testValidatorReceivesTemporaryFileAndRejectionLeavesNoFiles() throws Exception {
+        AtomicReference<Path> seen = new AtomicReference<>();
+        OpenH264Loader.LibraryValidator validator = file -> {
+            seen.set(file);
+            return "白名单校验失败: InvalidHash";
+        };
+
+        OpenH264Loader.InstallResult result = OpenH264Loader.install(tempDir, spec(), true, ARCHIVE_BYTES, validator);
+
+        Assertions.assertEquals(OpenH264Loader.InstallStatus.INVALID_FILE, result.status());
+        Assertions.assertTrue(result.message().contains("InvalidHash"), "应透出校验器给出的原因");
+        Assertions.assertNotNull(seen.get(), "校验器必须收到候选库文件路径");
+        Assertions.assertEquals(tempDir.toAbsolutePath(), seen.get().getParent());
+        Assertions.assertTrue(seen.get().getFileName().toString().startsWith(".openh264.dll-"), "校验对象应为同目录临时文件");
+        Assertions.assertTrue(filesIn(tempDir).isEmpty(), "校验失败不得留下临时文件");
+    }
+
+    @Test
     void testReinstallingSameLibraryIsIdempotent() throws Exception {
         OpenH264Loader.PlatformSpec spec = spec();
-        Assertions.assertTrue(OpenH264Loader.install(tempDir, spec, LIB_BYTES).ok());
-        OpenH264Loader.InstallResult again = OpenH264Loader.install(tempDir, spec, LIB_BYTES);
-        Assertions.assertTrue(again.ok(), "已就绪的同版本库重复安装应成功且不改写文件");
+        OpenH264Loader.LibraryValidator validator = accepting(LIB_BYTES);
+        Assertions.assertTrue(OpenH264Loader.install(tempDir, spec, true, LIB_BYTES, validator).ok());
+        OpenH264Loader.InstallResult again = OpenH264Loader.install(tempDir, spec, true, LIB_BYTES, validator);
+        Assertions.assertTrue(again.ok(), "已就绪的库重复安装应成功且不改写文件");
         Assertions.assertEquals(List.of("openh264.dll"), filesIn(tempDir));
     }
 
     @Test
     void testInstallArchiveWhenSameLibraryAlreadyPresentKeepsLibrary() throws Exception {
         OpenH264Loader.PlatformSpec spec = spec();
-        Assertions.assertTrue(OpenH264Loader.install(tempDir, spec, LIB_BYTES).ok());
-        Assertions.assertTrue(OpenH264Loader.install(tempDir, spec, ARCHIVE_BYTES).ok());
+        OpenH264Loader.LibraryValidator validator = accepting(LIB_BYTES);
+        Assertions.assertTrue(OpenH264Loader.install(tempDir, spec, true, LIB_BYTES, validator).ok());
+        Assertions.assertTrue(OpenH264Loader.install(tempDir, spec, true, ARCHIVE_BYTES, validator).ok());
         Assertions.assertEquals(List.of("openh264.dll"), filesIn(tempDir), "库已就绪时无需再落归档");
         Assertions.assertEquals(
                 tempDir.resolve("openh264.dll").toAbsolutePath().toString(),
-                OpenH264Loader.resolveLibraryPath(tempDir, spec)
+                OpenH264Loader.resolveLibraryPath(tempDir, spec, validator)
+        );
+    }
+
+    @Test
+    void testDisabledRejectsInstallAndReportsDisabledStatus() throws Exception {
+        OpenH264Loader.PlatformSpec spec = spec();
+        OpenH264Loader.LibraryValidator validator = accepting(LIB_BYTES);
+
+        OpenH264Loader.InstallResult result = OpenH264Loader.install(tempDir, spec, false, ARCHIVE_BYTES, validator);
+
+        Assertions.assertEquals(OpenH264Loader.InstallStatus.DISABLED, result.status());
+        Assertions.assertFalse(result.ok());
+        Assertions.assertTrue(filesIn(tempDir).isEmpty(), "禁用时不得落盘");
+        Assertions.assertEquals(
+                OpenH264Loader.InstallStatus.DISABLED,
+                OpenH264Loader.status(tempDir, spec, false, validator)
         );
     }
 
     @Test
     void testUnsupportedPlatformIsRejected() {
-        OpenH264Loader.InstallResult result = OpenH264Loader.install(tempDir, null, ARCHIVE_BYTES);
+        OpenH264Loader.InstallResult result =
+                OpenH264Loader.install(tempDir, null, true, ARCHIVE_BYTES, accepting(LIB_BYTES));
         Assertions.assertEquals(OpenH264Loader.InstallStatus.UNSUPPORTED_PLATFORM, result.status());
-
-        OpenH264Loader.Status status = OpenH264Loader.status(tempDir, null, true, false);
-        Assertions.assertEquals("unsupported", status.platform());
-        Assertions.assertFalse(status.installed());
-        Assertions.assertTrue(status.archiveName().isEmpty());
+        Assertions.assertEquals(
+                OpenH264Loader.InstallStatus.UNSUPPORTED_PLATFORM,
+                OpenH264Loader.status(tempDir, null, true, accepting(LIB_BYTES))
+        );
     }
 
     @Test
-    void testStatusTracksInstalledAndLoadedIndependently() throws Exception {
+    void testStatusTracksInstalledNotInstalledAndDisabled() throws Exception {
         OpenH264Loader.PlatformSpec spec = spec();
-
-        OpenH264Loader.Status missing = OpenH264Loader.status(tempDir, spec, true, false);
-        Assertions.assertFalse(missing.installed());
-        Assertions.assertFalse(missing.loaded());
-        Assertions.assertEquals("windows", missing.platform(), "平台名来自 spec 本身，而不是常量身份");
-        Assertions.assertEquals(spec.archiveName(), missing.archiveName());
-        Assertions.assertEquals(spec.archiveUrl(), missing.downloadUrl());
-
-        OpenH264Loader.install(tempDir, spec, ARCHIVE_BYTES);
-        OpenH264Loader.Status installed = OpenH264Loader.status(tempDir, spec, false, false);
-        Assertions.assertTrue(installed.installed());
-        Assertions.assertFalse(installed.loaded(), "未重启时 loaded 仍为 false");
-        Assertions.assertFalse(installed.enabled(), "配置开关原样透出");
-
-        OpenH264Loader.Status ready = OpenH264Loader.status(tempDir, spec, true, true);
-        Assertions.assertTrue(ready.installed());
-        Assertions.assertTrue(ready.loaded());
-    }
-
-    @Test
-    void testResolvePrefersValidFinalLibraryOverArchive() throws Exception {
-        OpenH264Loader.PlatformSpec spec = spec();
-        Files.write(tempDir.resolve("openh264.dll"), LIB_BYTES);
-        Files.write(tempDir.resolve("openh264.dll.bz2"), ARCHIVE_BYTES);
+        OpenH264Loader.LibraryValidator validator = accepting(LIB_BYTES);
 
         Assertions.assertEquals(
-                tempDir.resolve("openh264.dll").toAbsolutePath().toString(),
-                OpenH264Loader.resolveLibraryPath(tempDir, spec)
+                OpenH264Loader.InstallStatus.NOT_INSTALLED,
+                OpenH264Loader.status(tempDir, spec, true, validator)
         );
+
+        OpenH264Loader.install(tempDir, spec, true, ARCHIVE_BYTES, validator);
+        Assertions.assertEquals(
+                OpenH264Loader.InstallStatus.INSTALLED,
+                OpenH264Loader.status(tempDir, spec, true, validator)
+        );
+        Assertions.assertEquals(
+                OpenH264Loader.InstallStatus.DISABLED,
+                OpenH264Loader.status(tempDir, spec, false, validator),
+                "配置禁用优先于磁盘状态"
+        );
+    }
+
+    @Test
+    void testBz2FileOnDiskIsNotResolvedAsInstalledLibrary() throws Exception {
+        OpenH264Loader.PlatformSpec spec = spec();
+        OpenH264Loader.LibraryValidator validator = accepting(LIB_BYTES);
+        Files.write(tempDir.resolve("openh264.dll.bz2"), ARCHIVE_BYTES);
+
+        Assertions.assertNull(OpenH264Loader.resolveLibraryPath(tempDir, spec, validator), "只解析解压后的库文件");
+        Assertions.assertEquals(
+                OpenH264Loader.InstallStatus.NOT_INSTALLED,
+                OpenH264Loader.status(tempDir, spec, true, validator)
+        );
+        Assertions.assertEquals(List.of("openh264.dll.bz2"), filesIn(tempDir), "状态查询不得改动磁盘文件");
     }
 
     @Test
     void testTamperedLibraryIsIgnored() throws Exception {
         OpenH264Loader.PlatformSpec spec = spec();
+        OpenH264Loader.LibraryValidator validator = rejecting("白名单校验失败");
         Files.write(tempDir.resolve("openh264.dll"), "tampered".getBytes(StandardCharsets.UTF_8));
 
-        Assertions.assertNull(OpenH264Loader.resolveLibraryPath(tempDir, spec), "哈希不符的库不得被使用");
-        Assertions.assertFalse(OpenH264Loader.status(tempDir, spec, true, false).installed());
-    }
-
-    /**
-     * Native 启动回执：codec 令牌大小写不敏感，缺失或畸形输入按未加载处理
-     */
-    @Test
-    void testLoadedCodecReceiptParsing() {
-        Assertions.assertTrue(OpenH264Loader.containsCodec("[\"H264\"]", "h264"));
-        Assertions.assertTrue(OpenH264Loader.containsCodec("[\"av1\",\"h264\"]", "h264"));
-        Assertions.assertFalse(OpenH264Loader.containsCodec("[\"av1\"]", "h264"));
-        Assertions.assertFalse(OpenH264Loader.containsCodec("[]", "h264"));
-        Assertions.assertFalse(OpenH264Loader.containsCodec("", "h264"));
-        Assertions.assertFalse(OpenH264Loader.containsCodec(null, "h264"));
-        Assertions.assertFalse(OpenH264Loader.containsCodec("not json", "h264"), "畸形回执不得当成已加载");
-        Assertions.assertFalse(OpenH264Loader.containsCodec("{\"loaded\":[\"h264\"]}", "h264"), "只接受数组回执");
+        Assertions.assertNull(OpenH264Loader.resolveLibraryPath(tempDir, spec, validator), "校验不通过的库不得被使用");
+        Assertions.assertEquals(
+                OpenH264Loader.InstallStatus.NOT_INSTALLED,
+                OpenH264Loader.status(tempDir, spec, true, validator)
+        );
     }
 }

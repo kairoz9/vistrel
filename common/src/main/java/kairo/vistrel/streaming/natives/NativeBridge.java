@@ -36,6 +36,7 @@ public class NativeBridge {
                     + (Constants.IS_WINDOWS ? ".dll" : (Constants.IS_LINUX ? ".so" : ".dylib"));
             Path mainLib = Constants.NATIVE_LIB != null ? Path.of(Constants.NATIVE_LIB) : ensureNativeLib(libName);
             System.load(mainLib.toAbsolutePath().toString());
+            OpenH264Loader.setLibraryValidator(NativeBridge::validateOpenH264File);
             loaded = true;
         } catch (Throwable t) {
             Constants.LOG.error("Failed to load Vistrel native library: {}", t.getMessage());
@@ -145,16 +146,33 @@ public class NativeBridge {
     }
 
     /**
+     * 校验候选 OpenH264 库文件是否被 Rust 侧当前 {@code openh264-sys2} 白名单接受
+     *
+     * @param path 候选库文件的本地路径（安装时为同目录临时文件，状态查询时为已落盘的库文件）
+     * @return 统一信封；成功表示校验通过，失败 {@code message} 为具体原因
+     */
+    public static native String validateOpenH264(String path);
+
+    private static String validateOpenH264File(Path file) {
+        NativeResult result = NativeResult.parse(validateOpenH264(file.toAbsolutePath().toString()));
+        if (result.ok()) {
+            return "";
+        }
+        String message = result.message();
+        return message == null || message.isBlank() ? "OpenH264 库校验失败" : message;
+    }
+
+    /**
      * 初始化 Rust Native 多媒体编解码与 WebRTC 核心引擎
      *
      * @param libDir                软件编码外部库目录（{@code vistrel/natives/}）：Native 按 codec
-     *                              注册表自行解析解压后的库文件或官方归档，Java 只负责安装与展示
+     *                              注册表自行解析解压后的库文件，Java 只负责安装与展示
      * @param udpBindAddress        媒体面 UDP 绑定地址（`ip:port`）：复用信令的监听地址与端口号；
      *                              缺失或空白抛 {@link IllegalArgumentException}
      * @param softwareEncoderEnabled 配置项 {@code softwareEncoder}：false 时能力清单与协商候选
      *                               不包含软件编码后端，也不加载任何软编库
      * @return 本次成功注入的软件编码 codec 令牌 JSON 数组（如 {@code ["H264"]}）；禁用或全部缺失时
-     *         为空数组，调用方据此刷新 {@link OpenH264Loader} 的加载状态
+     *         为空数组
      */
     public static native String startEngine(String libDir, String udpBindAddress, boolean softwareEncoderEnabled);
 
