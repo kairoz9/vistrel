@@ -124,11 +124,11 @@ fn init_spec(spec: &SoftwareLibSpec, dir: &Path) -> bool {
 /// 校验通过后文件即可交给 [`load_api`] 加载；失败返回具体原因，调用方一律拒绝加载。
 pub fn validate_library_file(path: &Path) -> Result<(), String> {
     if !path.is_file() {
-        return Err(format!("OpenH264 库文件不存在: {path:?}"));
+        return Err("OpenH264 库文件不存在".to_string());
     }
     OpenH264API::from_blob_path(path)
         .map(|_| ())
-        .map_err(|e| format!("白名单校验失败 ({path:?}): {e:?}"))
+        .map_err(|e| format!("白名单校验失败: {e:?}"))
 }
 
 /// 常驻动态库句柄，避免编码器析构时卸载仍被工作线程使用的镜像

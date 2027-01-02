@@ -87,6 +87,7 @@ class OpenH264LoaderTest {
                 OpenH264Loader.install(tempDir, spec, true, LIB_BYTES, accepting(LIB_BYTES));
 
         Assertions.assertEquals(OpenH264Loader.InstallStatus.IO_ERROR, result.status());
+        Assertions.assertFalse(result.message().contains(tempDir.toAbsolutePath().toString()), "IO 失败原因不得泄露服务器绝对路径");
         Assertions.assertEquals(List.of("openh264.dll"), filesIn(tempDir), "写入失败不得留下临时文件");
     }
 

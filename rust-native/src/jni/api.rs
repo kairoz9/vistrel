@@ -919,6 +919,7 @@ mod tests {
         let missing = validate_open_h264_reply("/nonexistent/vistrel/openh264.dll");
         assert!(!missing.retryable(), "文件缺失不可重试");
         assert!(missing.message().contains("不存在"));
+        assert!(!missing.message().contains("/nonexistent"), "失败原因不得泄露绝对路径");
     }
 
     #[tokio::test]
