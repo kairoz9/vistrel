@@ -733,39 +733,94 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
     }
 
     /**
-     * 请求协议解析：仅回环代理的 X-Forwarded-Proto 可信，取最靠服务端的非空值
+     * 请求协议解析：仅回环代理的 Forwarded 与 X-Forwarded-Proto 可信，取最靠服务端的非空值
      */
     @Test
     void testRequestSchemeResolutionRespectsLoopbackProxyBoundary() {
         Assertions.assertFalse(
-                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("203.0.113.5"), "https"),
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("203.0.113.5"), null, "https"),
                 "非回环对端不得采信 X-Forwarded-Proto"
         );
+        Assertions.assertFalse(
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("203.0.113.5"), "proto=https", null),
+                "非回环对端不得采信 Forwarded"
+        );
         Assertions.assertTrue(
-                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("127.0.0.1"), "https"),
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("127.0.0.1"), null, "https"),
                 "回环代理声明 https 必须识别为安全请求"
         );
         Assertions.assertTrue(
-                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("::1"), "http, HTTPS"),
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("::1"), null, "http, HTTPS"),
                 "取最靠服务端的非空值并忽略大小写"
         );
         Assertions.assertFalse(
-                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("127.0.0.1"), "https, http"),
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("127.0.0.1"), null, "https, http"),
                 "最靠服务端的值为 http 时必须按明文处理"
         );
         Assertions.assertTrue(
-                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("127.0.0.1"), "https, "),
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("127.0.0.1"), null, "https, "),
                 "尾部空项应跳过并取左侧非空值"
         );
         Assertions.assertFalse(
-                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("127.0.0.1"), null),
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("127.0.0.1"), null, null),
                 "缺少转发协议头时按明文处理"
         );
         Assertions.assertFalse(
-                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("127.0.0.1"), "  "),
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("127.0.0.1"), null, "  "),
                 "空白转发协议头时按明文处理"
         );
-        Assertions.assertFalse(ChannelPipelineFactory.RequestSchemeResolver.isSecure(null, "https"), "缺少对端地址时按明文处理");
+        Assertions.assertFalse(
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(null, null, "https"),
+                "缺少对端地址时按明文处理"
+        );
+    }
+
+    @Test
+    void testForwardedHeaderSchemeResolutionAndPrecedence() {
+        Assertions.assertTrue(
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(
+                        peer("127.0.0.1"),
+                        "for=192.0.2.60;proto=https;by=203.0.113.43",
+                        null
+                ),
+                "RFC 7239 Forwarded proto=https 必须识别为安全请求"
+        );
+        Assertions.assertTrue(
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("::1"), "Proto=\"HTTPS\"", null),
+                "Forwarded 参数名与引号值大小写不敏感"
+        );
+        Assertions.assertTrue(
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(
+                        peer("127.0.0.1"),
+                        "for=192.0.2.60;ext=\"a,b\", for=198.51.100.7;proto=https",
+                        null
+                ),
+                "引号内逗号不得拆错元素，取最靠服务端元素"
+        );
+        Assertions.assertFalse(
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(
+                        peer("127.0.0.1"),
+                        "for=192.0.2.60;proto=https, for=198.51.100.7;proto=http",
+                        null
+                ),
+                "最靠服务端元素声明 http 时必须按明文处理"
+        );
+        Assertions.assertFalse(
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("127.0.0.1"), "proto=http", "https"),
+                "显式 Forwarded 必须优先于 X-Forwarded-Proto"
+        );
+        Assertions.assertTrue(
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(
+                        peer("127.0.0.1"),
+                        "for=192.0.2.60;by=203.0.113.43",
+                        "https"
+                ),
+                "Forwarded 未携带 proto 时退回 X-Forwarded-Proto"
+        );
+        Assertions.assertTrue(
+                ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("127.0.0.1"), " ", "https"),
+                "空白 Forwarded 应退回 X-Forwarded-Proto"
+        );
     }
 
     private static SocketAddress peer(String ip) {

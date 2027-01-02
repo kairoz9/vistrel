@@ -61,6 +61,10 @@ class EmbeddedHttpServerTest extends SignalingTestSupport {
         try {
             server.start("127.0.0.1", 0);
             Assertions.assertEquals("https", rawSchemeRequest(server.boundPort(), "X-Forwarded-Proto: https\r\n"));
+            Assertions.assertEquals(
+                    "https",
+                    rawSchemeRequest(server.boundPort(), "Forwarded: for=127.0.0.1;proto=https\r\n")
+            );
             Assertions.assertEquals("http", rawSchemeRequest(server.boundPort(), ""));
             Assertions.assertEquals("http", rawSchemeRequest(server.boundPort(), "X-Forwarded-Proto: http\r\n"));
         } finally {

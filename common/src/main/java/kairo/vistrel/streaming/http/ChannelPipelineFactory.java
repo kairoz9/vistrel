@@ -27,6 +27,7 @@ import io.netty.util.concurrent.Future;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -201,30 +202,109 @@ public final class ChannelPipelineFactory {
     }
 
     /**
-     * 请求协议解析：仅当 TCP 对端是回环代理时信任 {@code X-Forwarded-Proto}，取逗号列表最靠服务端的
-     * 非空值是否为 https；非回环对端、空值或非法条目均按明文 HTTP 处理
+     * 请求协议解析：仅当 TCP 对端是回环代理时信任 {@code Forwarded}（RFC 7239）与
+     * {@code X-Forwarded-Proto}。优先取最靠服务端的 {@code Forwarded} 元素中的 {@code proto} 参数；
+     * 未声明时退回 {@code X-Forwarded-Proto} 最靠服务端的非空值。非回环对端、空值与非法条目均按明文处理
      */
     static final class RequestSchemeResolver {
+        static final String FORWARDED_HEADER = "forwarded";
         static final String FORWARDED_PROTO_HEADER = "x-forwarded-proto";
 
         private RequestSchemeResolver() {
         }
 
-        static boolean isSecure(SocketAddress remoteAddress, String forwardedProto) {
-            if (forwardedProto == null
-                    || forwardedProto.isEmpty()
-                    || !ClientIpResolver.isLoopbackPeer(remoteAddress)) {
+        static boolean isSecure(SocketAddress remoteAddress, String forwarded, String forwardedProto) {
+            if (!ClientIpResolver.isLoopbackPeer(remoteAddress)) {
                 return false;
             }
-            String[] entries = forwardedProto.split(",", -1);
-            for (int i = entries.length - 1; i >= 0; i--) {
-                String token = entries[i].trim();
-                if (token.isEmpty()) {
+            String proto = forwardedProtoParam(forwarded);
+            if (proto == null) {
+                proto = lastNonEmptyToken(forwardedProto);
+            }
+            return "https".equalsIgnoreCase(proto);
+        }
+
+        private static String forwardedProtoParam(String forwarded) {
+            if (forwarded == null || forwarded.isEmpty()) {
+                return null;
+            }
+            List<String> elements = splitOutsideQuotes(forwarded, ',');
+            for (int i = elements.size() - 1; i >= 0; i--) {
+                String element = elements.get(i).trim();
+                if (element.isEmpty()) {
                     continue;
                 }
-                return "https".equalsIgnoreCase(token);
+                for (String param : splitOutsideQuotes(element, ';')) {
+                    int eq = param.indexOf('=');
+                    if (eq <= 0) {
+                        continue;
+                    }
+                    String key = param.substring(0, eq).trim();
+                    if ("proto".equalsIgnoreCase(key)) {
+                        return unquote(param.substring(eq + 1).trim());
+                    }
+                }
+                return null;
             }
-            return false;
+            return null;
+        }
+
+        private static String lastNonEmptyToken(String value) {
+            if (value == null || value.isEmpty()) {
+                return null;
+            }
+            String[] entries = value.split(",", -1);
+            for (int i = entries.length - 1; i >= 0; i--) {
+                String token = entries[i].trim();
+                if (!token.isEmpty()) {
+                    return token;
+                }
+            }
+            return null;
+        }
+
+        private static List<String> splitOutsideQuotes(String value, char separator) {
+            List<String> parts = new ArrayList<>();
+            StringBuilder current = new StringBuilder();
+            boolean quoted = false;
+            boolean escaped = false;
+            for (int i = 0; i < value.length(); i++) {
+                char c = value.charAt(i);
+                if (escaped) {
+                    current.append(c);
+                    escaped = false;
+                } else if (quoted && c == '\\') {
+                    current.append(c);
+                    escaped = true;
+                } else if (c == '"') {
+                    quoted = !quoted;
+                    current.append(c);
+                } else if (!quoted && c == separator) {
+                    parts.add(current.toString());
+                    current.setLength(0);
+                } else {
+                    current.append(c);
+                }
+            }
+            parts.add(current.toString());
+            return parts;
+        }
+
+        private static String unquote(String value) {
+            if (value.length() < 2 || value.charAt(0) != '"' || value.charAt(value.length() - 1) != '"') {
+                return value;
+            }
+            String inner = value.substring(1, value.length() - 1);
+            StringBuilder result = new StringBuilder(inner.length());
+            for (int i = 0; i < inner.length(); i++) {
+                char c = inner.charAt(i);
+                if (c == '\\' && i + 1 < inner.length()) {
+                    result.append(inner.charAt(++i));
+                } else {
+                    result.append(c);
+                }
+            }
+            return result.toString();
         }
     }
 
@@ -550,10 +630,11 @@ public final class ChannelPipelineFactory {
         }
 
         private static boolean secure(FullHttpRequest req, io.netty.channel.Channel channel) {
+            String forwarded = String.join(",", req.headers().getAll(RequestSchemeResolver.FORWARDED_HEADER));
             String forwardedProto = String.join(",", req
                 .headers()
                 .getAll(RequestSchemeResolver.FORWARDED_PROTO_HEADER));
-            return RequestSchemeResolver.isSecure(channel.remoteAddress(), forwardedProto);
+            return RequestSchemeResolver.isSecure(channel.remoteAddress(), forwarded, forwardedProto);
         }
 
         private void handleRoute(ChannelHandlerContext ctx, HttpRoute route, HttpRequest request) {
