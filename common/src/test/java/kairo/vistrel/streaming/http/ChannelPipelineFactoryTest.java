@@ -687,47 +687,51 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
     void testClientIpResolutionRespectsLoopbackProxyBoundary() {
         Assertions.assertEquals(
                 "203.0.113.5",
-                ChannelPipelineFactory.ClientIpResolver.resolve(peer("203.0.113.5"), "198.51.100.7"),
+                ChannelPipelineFactory.ClientIpResolver.resolve(peer("203.0.113.5"), null, "198.51.100.7"),
                 "非回环对端不得采信 X-Forwarded-For"
         );
         Assertions.assertEquals(
                 "203.0.113.9",
-                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), "198.51.100.7, 203.0.113.9"),
+                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), null, "198.51.100.7, 203.0.113.9"),
                 "必须取右侧最近代理写入的客户端地址，忽略左侧伪造值"
         );
         Assertions.assertEquals(
                 "203.0.113.9",
-                ChannelPipelineFactory.ClientIpResolver.resolve(peer("::1"), "198.51.100.7, 203.0.113.9, ::1"),
+                ChannelPipelineFactory.ClientIpResolver.resolve(peer("::1"), null, "198.51.100.7, 203.0.113.9, ::1"),
                 "多跳本机代理应跳过回环地址继续向左取真实客户端"
         );
         Assertions.assertEquals(
                 "2001:db8::1",
-                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), "203.0.113.9, 2001:db8:0:0:0:0:0:1"),
+                ChannelPipelineFactory.ClientIpResolver.resolve(
+                        peer("127.0.0.1"),
+                        null,
+                        "203.0.113.9, 2001:db8:0:0:0:0:0:1"
+                ),
                 "IPv6 客户端地址必须按标准压缩格式返回"
         );
         Assertions.assertEquals(
                 "127.0.0.1",
-                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), null),
+                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), null, null),
                 "缺少转发头时回退为回环对端"
         );
         Assertions.assertEquals(
                 "127.0.0.1",
-                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), "   "),
+                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), null, "   "),
                 "空白转发头时回退为回环对端"
         );
         Assertions.assertEquals(
                 "127.0.0.1",
-                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), "203.0.113.9, proxy.example"),
+                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), null, "203.0.113.9, proxy.example"),
                 "主机名不是合法 IP 字面量，必须回退"
         );
         Assertions.assertEquals(
                 "127.0.0.1",
-                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), "127.0.0.1, ::1"),
+                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), null, "127.0.0.1, ::1"),
                 "全部为回环地址时回退为回环对端"
         );
         Assertions.assertEquals(
                 "unknown",
-                ChannelPipelineFactory.ClientIpResolver.resolve(null, "203.0.113.9"),
+                ChannelPipelineFactory.ClientIpResolver.resolve(null, null, "203.0.113.9"),
                 "缺少对端地址时返回 unknown"
         );
     }
@@ -820,6 +824,85 @@ class ChannelPipelineFactoryTest extends SignalingTestSupport {
         Assertions.assertTrue(
                 ChannelPipelineFactory.RequestSchemeResolver.isSecure(peer("127.0.0.1"), " ", "https"),
                 "空白 Forwarded 应退回 X-Forwarded-Proto"
+        );
+    }
+
+    @Test
+    void testForwardedHeaderClientIpResolutionAndPrecedence() {
+        Assertions.assertEquals(
+                "203.0.113.5",
+                ChannelPipelineFactory.ClientIpResolver.resolve(peer("203.0.113.5"), "for=198.51.100.7", null),
+                "非回环对端不得采信 Forwarded"
+        );
+        Assertions.assertEquals(
+                "198.51.100.7",
+                ChannelPipelineFactory.ClientIpResolver.resolve(
+                        peer("127.0.0.1"),
+                        "for=198.51.100.7;proto=https;by=203.0.113.43",
+                        null
+                ),
+                "回环代理的 Forwarded for 必须解析为客户端地址"
+        );
+        Assertions.assertEquals(
+                "203.0.113.9",
+                ChannelPipelineFactory.ClientIpResolver.resolve(
+                        peer("127.0.0.1"),
+                        "for=198.51.100.7, for=203.0.113.9",
+                        null
+                ),
+                "多元素 Forwarded 取最靠服务端的 for"
+        );
+        Assertions.assertEquals(
+                "2001:db8::17",
+                ChannelPipelineFactory.ClientIpResolver.resolve(
+                        peer("::1"),
+                        "for=\"[2001:db8::17]:4711\";proto=https",
+                        null
+                ),
+                "带端口与引号的 IPv6 for 节点必须正确解析"
+        );
+        Assertions.assertEquals(
+                "203.0.113.9",
+                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), "for=203.0.113.9:47011", null),
+                "带端口的 IPv4 for 节点必须去掉端口"
+        );
+        Assertions.assertEquals(
+                "203.0.113.9",
+                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), "for=203.0.113.9;ext=\"a,b\"", null),
+                "引号内逗号不得拆错元素"
+        );
+        Assertions.assertEquals(
+                "203.0.113.9",
+                ChannelPipelineFactory.ClientIpResolver.resolve(
+                        peer("127.0.0.1"),
+                        "for=203.0.113.9, for=127.0.0.1",
+                        null
+                ),
+                "右侧回环节点应跳过并继续向左取真实客户端"
+        );
+        Assertions.assertEquals(
+                "203.0.113.9",
+                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), "for=203.0.113.9", "198.51.100.7"),
+                "Forwarded 带 for 时必须优先于 X-Forwarded-For"
+        );
+        Assertions.assertEquals(
+                "198.51.100.7",
+                ChannelPipelineFactory.ClientIpResolver.resolve(
+                        peer("127.0.0.1"),
+                        "proto=https;by=203.0.113.43",
+                        "198.51.100.7"
+                ),
+                "Forwarded 未携带 for 时退回 X-Forwarded-For"
+        );
+        Assertions.assertEquals(
+                "127.0.0.1",
+                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), "for=unknown", "198.51.100.7"),
+                "非法或混淆的 for 节点必须 fail-closed 回退对端地址"
+        );
+        Assertions.assertEquals(
+                "127.0.0.1",
+                ChannelPipelineFactory.ClientIpResolver.resolve(peer("127.0.0.1"), "for=127.0.0.1, for=::1", null),
+                "全部为回环节点时回退对端回环地址"
         );
     }
 

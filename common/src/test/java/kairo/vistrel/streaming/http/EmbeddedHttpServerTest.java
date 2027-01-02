@@ -47,6 +47,21 @@ class EmbeddedHttpServerTest extends SignalingTestSupport {
                 Assertions.assertTrue(response.endsWith("203.0.113.9"), response);
             }
             Assertions.assertEquals("203.0.113.9", seen.get(), "回环代理请求必须使用 X-Forwarded-For 最右非回环地址");
+            try (Socket socket = new Socket("127.0.0.1", server.boundPort())) {
+                socket.setSoTimeout(3000);
+                socket
+                    .getOutputStream()
+                    .write(("GET /api/client-ip HTTP/1.1\r\nHost: embedded\r\n"
+                            + "Forwarded: for=198.51.100.7;proto=https\r\n"
+                            + "Connection: close\r\n\r\n")
+                        .getBytes(StandardCharsets.ISO_8859_1)
+                    );
+                socket.getOutputStream().flush();
+                String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+                Assertions.assertTrue(response.startsWith("HTTP/1.1 200 OK"), response);
+                Assertions.assertTrue(response.endsWith("198.51.100.7"), response);
+            }
+            Assertions.assertEquals("198.51.100.7", seen.get(), "回环代理请求必须支持 Forwarded for");
         } finally {
             server.stop();
         }
